@@ -1,5 +1,7 @@
 # SceneMacOS
 
+**简体中文** | [English](README_EN.md)
+
 一个运行在 macOS 上的开源 Wallpaper Engine 兼容播放器，专注于 Scene
 壁纸，并提供原生壁纸窗口、视频播放、脚本、音频响应和 MetalFX 实验性
 渲染功能。
