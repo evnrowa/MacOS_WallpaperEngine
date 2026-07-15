@@ -286,6 +286,8 @@ if(SCENE_MACOS_ADHOC_SIGN)
                 "$<TARGET_FILE:scene_macos>.d"
                 "$<TARGET_FILE:scene_macos>.dSYM"
                 "$<TARGET_FILE:scene_macos>.emit-module.d"
+            COMMAND "${CMAKE_COMMAND}" -E rm -f
+                "$<TARGET_BUNDLE_DIR:scene_macos>/Contents/Resources/Licenses/Project-MIT.txt"
             COMMAND "${SCENE_MACOS_CODESIGN}" --force --deep --sign -
                 --entitlements "${SCENE_MACOS_ENTITLEMENTS}"
                 "$<TARGET_BUNDLE_DIR:scene_macos>"
