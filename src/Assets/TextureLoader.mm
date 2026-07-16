@@ -6,6 +6,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <vector>
@@ -23,6 +24,7 @@
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Data/Parsers/TextureParser.h"
 #include "WallpaperEngine/Data/JSON.h"
+#include "Assets/VideoResourceLedger.h"
 #include "Metal/PremulAlphaMode.h"
 #include "WallpaperEngine/TexturePathUtils.h"
 #define STB_IMAGE_IMPLEMENTATION
@@ -48,6 +50,15 @@ static bool cacheDebugEnabled() {
     return s && s[0] == '1' && s[1] == '\0';
 }
 
+static bool videoResourceStatsEnabled() {
+    static const bool enabled = [] {
+        const char* value = ::getenv("SCENE_TEXTURE_STATS");
+        return value && value[0] != '\0' &&
+               !(value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
 static bool selectiveTexMipParseEnabled() {
     static const bool enabled = [] {
         const char* value = ::getenv("SCENE_TEX_SELECTIVE_MIP_PARSE");
@@ -56,12 +67,41 @@ static bool selectiveTexMipParseEnabled() {
     return enabled;
 }
 
+bool TextureLoader::clearVideoConversionResources(TextureLoader::VideoEntry& entry,
+                                                  uint64_t expectedSerial) {
+    if (expectedSerial != 0 &&
+        entry.inFlightConversionSerial != expectedSerial) return false;
+
+    entry.inFlightTexture = nil;
+    entry.inFlightHasYPlaneView = false;
+    entry.inFlightHasUVPlaneView = false;
+    entry.inFlightYPlaneWidth = 0;
+    entry.inFlightYPlaneHeight = 0;
+    entry.inFlightUVPlaneWidth = 0;
+    entry.inFlightUVPlaneHeight = 0;
+    if (entry.inFlightPixelBuffer) {
+        CVPixelBufferRelease(entry.inFlightPixelBuffer);
+        entry.inFlightPixelBuffer = nullptr;
+    }
+    entry.inFlightConversionSerial = 0;
+    entry.inFlightTransportGeneration = 0;
+    entry.inFlightBackingIdentity = 0;
+    entry.inFlightBackingIsIOSurface = false;
+    entry.inFlightBackingBytes = 0;
+    entry.inFlightYLogicalBytes = 0;
+    entry.inFlightUVLogicalBytes = 0;
+    entry.inFlightByteEstimateOverflowed = false;
+    entry.conversionInFlight = false;
+    return true;
+}
+
 void TextureLoader::disposeVideoEntry(TextureLoader::VideoEntry& entry, bool reusable) {
     @autoreleasepool {
         if (entry.lifetimeToken) {
             entry.lifetimeToken->store(false, std::memory_order_release);
         }
 
+        clearVideoConversionResources(entry);
         entry.lastTexture = nil;
         entry.pendingTexture = nil;
 
@@ -106,7 +146,6 @@ void TextureLoader::disposeVideoEntry(TextureLoader::VideoEntry& entry, bool reu
 
         entry.durationSeconds = 0.0;
         entry.pendingTime = -1.0;
-        entry.conversionInFlight = false;
         entry.lastTime = -1.0;
         entry.width = 0;
         entry.height = 0;
@@ -116,6 +155,7 @@ void TextureLoader::disposeVideoEntry(TextureLoader::VideoEntry& entry, bool reu
         entry.playStartWall = 0.0;
         entry.playStartMedia = 0.0;
         entry.timelineRate = 1.0;
+        entry.lastSceneTime = 0.0;
         entry.transportGeneration = 0;
         entry.transportStarted = false;
         entry.prerollReady = false;
@@ -188,6 +228,82 @@ Metal::TextureMemoryStats TextureLoader::memoryStats() const {
     Metal::TextureMemoryStats stats;
     stats.missingTextureCount = m_missingTextures.size();
 
+    // VideoEntry and m_videoCache are owned by m_videoQueue. Metal conversion
+    // completions publish last/pending by swapping the two ARC strong slots on
+    // that queue, while memoryStats() normally runs on the renderer queue. A
+    // direct read here can therefore observe an impossible (A,A)/(B,B) pair
+    // and is also an unsynchronized retain racing a release. Copy both slots
+    // as one queue-serialized strong snapshot, then inspect Metal properties
+    // after leaving the video queue so stats collection does not delay frame
+    // publication, pause, or periodic AVPlayer observations.
+    struct VideoTextureSnapshot {
+        std::string name;
+        __strong id<MTLTexture> lastTexture = nil;
+        __strong id<MTLTexture> pendingTexture = nil;
+        __strong id<MTLTexture> inFlightTexture = nil;
+        bool hasYPlaneView = false;
+        bool hasUVPlaneView = false;
+        size_t yPlaneWidth = 0;
+        size_t yPlaneHeight = 0;
+        size_t uvPlaneWidth = 0;
+        size_t uvPlaneHeight = 0;
+        uint64_t transportGeneration = 0;
+        uint64_t inFlightTransportGeneration = 0;
+        uint64_t conversionSerial = 0;
+        uint64_t backingIdentity = 0;
+        uint64_t pixelBufferIdentity = 0;
+        uint64_t textureCacheIdentity = 0;
+        bool backingIsIOSurface = false;
+        size_t backingBytes = 0;
+        size_t yLogicalBytes = 0;
+        size_t uvLogicalBytes = 0;
+        bool byteEstimateOverflowed = false;
+    };
+    std::vector<VideoTextureSnapshot> videoTextures;
+    auto captureVideoTextures = [&]() {
+        videoTextures.reserve(m_videoCache.size());
+        for (const auto& [name, entry] : m_videoCache) {
+            if (!entry) continue;
+            VideoTextureSnapshot snapshot;
+            snapshot.name = name;
+            snapshot.lastTexture = entry->lastTexture;
+            snapshot.pendingTexture = entry->pendingTexture;
+            snapshot.inFlightTexture = entry->inFlightTexture;
+            snapshot.hasYPlaneView = entry->inFlightHasYPlaneView;
+            snapshot.hasUVPlaneView = entry->inFlightHasUVPlaneView;
+            snapshot.yPlaneWidth = entry->inFlightYPlaneWidth;
+            snapshot.yPlaneHeight = entry->inFlightYPlaneHeight;
+            snapshot.uvPlaneWidth = entry->inFlightUVPlaneWidth;
+            snapshot.uvPlaneHeight = entry->inFlightUVPlaneHeight;
+            snapshot.transportGeneration = entry->transportGeneration;
+            snapshot.inFlightTransportGeneration =
+                entry->inFlightTransportGeneration;
+            snapshot.conversionSerial = entry->inFlightConversionSerial;
+            snapshot.backingIdentity = entry->inFlightBackingIdentity;
+            snapshot.pixelBufferIdentity = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(entry->inFlightPixelBuffer));
+            snapshot.textureCacheIdentity = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(entry->textureCache));
+            snapshot.backingIsIOSurface =
+                entry->inFlightBackingIsIOSurface;
+            snapshot.backingBytes = entry->inFlightBackingBytes;
+            snapshot.yLogicalBytes = entry->inFlightYLogicalBytes;
+            snapshot.uvLogicalBytes = entry->inFlightUVLogicalBytes;
+            snapshot.byteEstimateOverflowed =
+                entry->inFlightByteEstimateOverflowed;
+            videoTextures.push_back(std::move(snapshot));
+        }
+    };
+    if (m_videoQueue && dispatch_get_specific(m_videoQueueKey)) {
+        captureVideoTextures();
+    } else if (m_videoQueue) {
+        dispatch_sync(m_videoQueue, ^{
+            captureVideoTextures();
+        });
+    } else {
+        captureVideoTextures();
+    }
+
     std::unordered_set<const void*> seen;
     auto recordUnique = [&](id<MTLTexture> texture, const std::string& name, const std::string& category) -> bool {
         if (!texture) return false;
@@ -203,14 +319,212 @@ Metal::TextureMemoryStats TextureLoader::memoryStats() const {
         }
     }
 
-    for (const auto& [name, entry] : m_videoCache) {
-        if (!entry) continue;
-        if (recordUnique(entry->lastTexture, name + "#last", "video")) {
+    auto describeMetalTexture = [](id<MTLTexture> texture) {
+        Detail::VideoResourceDescriptor descriptor;
+        if (!texture) return descriptor;
+        descriptor.key = {
+            static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>((__bridge const void*)texture)),
+            0,
+            Detail::VideoResourceIdentityDomain::MetalObject,
+        };
+        descriptor.kind = Detail::VideoResourceKind::MetalTexture;
+        descriptor.estimatedBytes = Metal::estimateTextureBytes(texture);
+        descriptor.width = std::max<size_t>(1, (size_t)texture.width);
+        descriptor.height = std::max<size_t>(1, (size_t)texture.height);
+        descriptor.depth = std::max<size_t>(1, (size_t)texture.depth);
+        descriptor.pixelFormat = Metal::pixelFormatName(texture.pixelFormat);
+        return descriptor;
+    };
+
+    Detail::VideoResourceLedger videoLedger;
+    for (const VideoTextureSnapshot& video : videoTextures) {
+        // Published/spare textures belong to the entry's current transport.
+        // Keep the conversion package separate: pause/seek may advance the
+        // transport while an older command buffer is still in flight.
+        Detail::VideoResourceEntryState publishedState;
+        publishedState.name = video.name;
+        publishedState.generation = video.transportGeneration;
+        if (video.lastTexture) {
+            publishedState.last = describeMetalTexture(video.lastTexture);
+        }
+        if (video.pendingTexture) {
+            publishedState.pending = describeMetalTexture(video.pendingTexture);
+        }
+
+        if (video.textureCacheIdentity != 0) {
+            Detail::VideoResourceDescriptor cache;
+            cache.key = {
+                video.textureCacheIdentity,
+                0,
+                Detail::VideoResourceIdentityDomain::CvMetalTextureCache,
+            };
+            cache.kind = Detail::VideoResourceKind::CvCacheObject;
+            cache.pixelFormat = "opaque";
+            publishedState.observations.push_back({
+                std::move(cache), Detail::VideoResourceRole::CvCache});
+        }
+        (void)videoLedger.publish(std::move(publishedState));
+
+        if (video.conversionSerial != 0 || video.inFlightTexture ||
+            video.hasYPlaneView || video.hasUVPlaneView ||
+            video.backingIdentity != 0) {
+            Detail::VideoResourceEntryState conversionState;
+            // Use a NUL-prefixed internal namespace. Wallpaper resource names
+            // originate from JSON/filesystem paths and cannot collide with it.
+            conversionState.name.assign(1, '\0');
+            conversionState.name.append("conversion:");
+            conversionState.name.append(video.name);
+            conversionState.generation = video.inFlightTransportGeneration;
+            if (video.inFlightTexture) {
+                conversionState.current =
+                    describeMetalTexture(video.inFlightTexture);
+            }
+
+            const size_t decoderWidth = video.inFlightTexture
+                ? std::max<size_t>(1, (size_t)video.inFlightTexture.width)
+                : (video.hasYPlaneView
+                    ? std::max<size_t>(1, video.yPlaneWidth)
+                    : 0);
+            const size_t decoderHeight = video.inFlightTexture
+                ? std::max<size_t>(1, (size_t)video.inFlightTexture.height)
+                : (video.hasYPlaneView
+                    ? std::max<size_t>(1, video.yPlaneHeight)
+                    : 0);
+            if (video.backingIdentity != 0) {
+                Detail::VideoResourceDescriptor backing;
+                backing.key = {
+                    video.backingIdentity,
+                    0,
+                    video.backingIsIOSurface
+                        ? Detail::VideoResourceIdentityDomain::IoSurface
+                        : Detail::VideoResourceIdentityDomain::CvPixelBuffer,
+                };
+                backing.kind = Detail::VideoResourceKind::PixelBuffer;
+                backing.estimatedBytes = video.backingBytes;
+                backing.width = decoderWidth;
+                backing.height = decoderHeight;
+                backing.depth = 1;
+                backing.pixelFormat = video.backingIsIOSurface
+                    ? "NV12/IOSurface"
+                    : "NV12/CVPixelBuffer";
+                conversionState.observations.push_back({
+                    backing, Detail::VideoResourceRole::DecoderSurface});
+
+                if (video.hasYPlaneView) {
+                    Detail::VideoResourceDescriptor yView = backing;
+                    yView.kind = Detail::VideoResourceKind::CvPlane;
+                    yView.estimatedBytes = 0;
+                    yView.width = std::max<size_t>(1, video.yPlaneWidth);
+                    yView.height = std::max<size_t>(1, video.yPlaneHeight);
+                    yView.pixelFormat = "R8Unorm";
+                    conversionState.observations.push_back({
+                        std::move(yView),
+                        Detail::VideoResourceRole::YPlaneView});
+                }
+                if (video.hasUVPlaneView) {
+                    Detail::VideoResourceDescriptor uvView = backing;
+                    uvView.kind = Detail::VideoResourceKind::CvPlane;
+                    uvView.estimatedBytes = 0;
+                    uvView.width = std::max<size_t>(1, video.uvPlaneWidth);
+                    uvView.height = std::max<size_t>(1, video.uvPlaneHeight);
+                    uvView.pixelFormat = "RG8Unorm";
+                    conversionState.observations.push_back({
+                        std::move(uvView),
+                        Detail::VideoResourceRole::UVPlaneView});
+                }
+                if (video.pixelBufferIdentity != 0) {
+                    Detail::VideoResourceDescriptor pixelBufferAlias = backing;
+                    pixelBufferAlias.estimatedBytes = 0;
+                    conversionState.observations.push_back({
+                        std::move(pixelBufferAlias),
+                        Detail::VideoResourceRole::PixelBuffer});
+                }
+            }
+            (void)videoLedger.publish(std::move(conversionState));
+        }
+
+        if (recordUnique(video.lastTexture, video.name + "#last", "video")) {
             stats.videoTextureCount += 1;
         }
-        if (recordUnique(entry->pendingTexture, name + "#pending", "video")) {
+        if (recordUnique(video.pendingTexture, video.name + "#pending", "video")) {
             stats.videoTextureCount += 1;
         }
+        if (recordUnique(video.inFlightTexture,
+                         video.name + "#inflight", "video-inflight")) {
+            stats.videoTextureCount += 1;
+        }
+        if (video.conversionSerial != 0) {
+            stats.videoResources.inFlightConversionCount += 1;
+        }
+        if (video.hasYPlaneView) {
+            stats.videoResources.planeViewCount += 1;
+        }
+        if (video.hasUVPlaneView) {
+            stats.videoResources.planeViewCount += 1;
+        }
+        if (video.pixelBufferIdentity != 0) {
+            stats.videoResources.pixelBufferReferenceCount += 1;
+        }
+        stats.videoResources.estimatedBytesOverflowed =
+            stats.videoResources.estimatedBytesOverflowed ||
+            video.byteEstimateOverflowed;
+        const size_t remaining = std::numeric_limits<size_t>::max() -
+            stats.videoResources.planeLogicalEstimatedBytes;
+        const size_t logicalBytes =
+            video.yLogicalBytes > std::numeric_limits<size_t>::max() -
+                                      video.uvLogicalBytes
+                ? std::numeric_limits<size_t>::max()
+                : video.yLogicalBytes + video.uvLogicalBytes;
+        if (logicalBytes > remaining) {
+            stats.videoResources.planeLogicalEstimatedBytes =
+                std::numeric_limits<size_t>::max();
+            stats.videoResources.estimatedBytesOverflowed = true;
+        } else {
+            stats.videoResources.planeLogicalEstimatedBytes += logicalBytes;
+        }
+    }
+
+    const Detail::VideoResourceLedgerSnapshot ledgerSnapshot =
+        videoLedger.snapshot();
+    const Detail::DeduplicatedVideoResources deduplicated =
+        ledgerSnapshot.deduplicatedResources();
+    stats.videoResources.invalidDescriptorCount =
+        deduplicated.invalidResourceDescriptors;
+    stats.videoResources.descriptorConflictCount =
+        deduplicated.descriptorConflictCount;
+    stats.videoResources.estimatedBytesOverflowed =
+        stats.videoResources.estimatedBytesOverflowed ||
+        deduplicated.totalBytesOverflowed;
+
+    auto saturatingAdd = [&](size_t& target, size_t value) {
+        if (std::numeric_limits<size_t>::max() - target < value) {
+            target = std::numeric_limits<size_t>::max();
+            stats.videoResources.estimatedBytesOverflowed = true;
+        } else {
+            target += value;
+        }
+    };
+    for (const Detail::DeduplicatedVideoResource& resource :
+         deduplicated.resources) {
+        saturatingAdd(stats.videoResources.roleReferenceCount,
+                      resource.aliases.size());
+        if (resource.aliases.size() > 1) {
+            saturatingAdd(stats.videoResources.sharedIdentityAliasCount,
+                          resource.aliases.size() - 1);
+        }
+        if (Detail::videoResourceHasRole(
+                resource.roles, Detail::VideoResourceRole::CvCache)) {
+            stats.videoResources.textureCacheCount += 1;
+        }
+        if (!Detail::videoResourceHasRole(
+                resource.roles, Detail::VideoResourceRole::DecoderSurface)) {
+            continue;
+        }
+
+        stats.videoResources.decoderSurfaceCount += 1;
+        saturatingAdd(stats.videoResources.decoderSurfaceEstimatedBytes,
+                      resource.accountedBytes);
     }
 
     return stats;
@@ -1208,6 +1522,7 @@ TextureLoader::~TextureLoader() {
                 }
 
                 m_videoCache.clear();
+                m_videoEntriesExist.store(false, std::memory_order_release);
                 m_videoControls.clear();
                 m_videoProbeCache.clear();
                 m_cache.clear();
@@ -1383,9 +1698,106 @@ void TextureLoader::clearVideoControl(const std::string& name) {
     }
 }
 
-void TextureLoader::setGlobalPaused(bool paused) {
+void TextureLoader::synchronizeRequestedGlobalPlaybackStateOnVideoQueue(
+    bool pauseExistingTransports) {
+    Detail::GlobalVideoPlaybackPolicy requested;
+    uint64_t requestedRevision = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_requestedVideoPlaybackMutex);
+        requested = m_requestedVideoPlayback;
+        requestedRevision =
+            m_requestedVideoPlaybackRevision.load(std::memory_order_relaxed);
+    }
+
+    const Detail::GlobalVideoPlaybackPolicy previouslyApplied{
+        m_globalVideoPaused,
+        m_globalVideoPlaybackRate,
+    };
+    m_globalVideoPaused = requested.paused;
+    m_globalVideoPlaybackRate = requested.rate;
+    m_appliedVideoPlaybackRevision = requestedRevision;
+
+    const bool enteredTransportPause =
+        requested.entersTransportPauseFrom(previouslyApplied);
+    const bool enteredExplicitPause =
+        requested.entersExplicitPauseFrom(previouslyApplied);
+    if (!pauseExistingTransports ||
+        (!enteredTransportPause && !enteredExplicitPause)) return;
+
+    // This path is invoked directly by the host pause/rate setter, before the
+    // display link is allowed to stop. Do not wait for loadTextureAtTime(): a
+    // fully occluded renderer may never submit that next frame. Explicit host
+    // pauses freeze at the last Scene sample immediately; a smooth rate ramp
+    // reaching zero leaves final anchoring to that ramp's last rendered frame.
+    for (auto& [_, entryBox] : m_videoCache) {
+        if (!entryBox || !entryBox->host || !entryBox->host.player) continue;
+
+        // Freeze the logical transport at the last Scene sample.  Never query
+        // AVPlayer.currentTime here: its media clock may have advanced beyond
+        // the last rendered frame, while the renderer's Scene clock is the
+        // authoritative timeline shared with particles and scripts.
+        // An explicit host pause may stop the display link immediately, so it
+        // must also freeze the logical entry here. A zero-rate edge produced
+        // by the smooth playback ramp still has a final render in progress;
+        // leave that entry unmodified so loadTextureAtTime() can anchor it at
+        // this frame's newer Scene time rather than one frame early.
+        if (enteredExplicitPause &&
+            !entryBox->paused && entryBox->initializedTimeline) {
+            const double fallback = (entryBox->lastTime >= 0.0)
+                ? entryBox->lastTime
+                : entryBox->playStartMedia;
+            entryBox->pausedAt =
+                Detail::GlobalVideoPlaybackPolicy::sceneAnchoredMediaTime(
+                    entryBox->playStartMedia,
+                    entryBox->playStartWall,
+                    entryBox->lastSceneTime,
+                    entryBox->timelineRate,
+                    fallback);
+            entryBox->paused = true;
+            entryBox->playStartWall = entryBox->lastSceneTime;
+            entryBox->playStartMedia = entryBox->pausedAt;
+            entryBox->prerollReady = false;
+            ++entryBox->transportGeneration;
+        } else if (enteredTransportPause && !entryBox->paused) {
+            // The zero-rate render that follows will establish the exact
+            // pausedAt value. Advance the generation now so a conversion from
+            // the formerly-running transport cannot publish in between.
+            ++entryBox->transportGeneration;
+        }
+        [entryBox->host.player pause];
+        entryBox->host.player.rate = 0.0f;
+
+        // A periodic observation captured before the host pause becomes stale
+        // as soon as the player is resumed.  Force the first resumed frame to
+        // validate against the scene-clock anchor instead of projecting that
+        // old observation across the occluded interval.
+        entryBox->host.hasObservedItemTime = NO;
+        entryBox->sceneClockSampling = true;
+    }
+}
+
+void TextureLoader::requestGlobalPlaybackState(std::optional<bool> paused,
+                                               std::optional<double> rate) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_requestedVideoPlaybackMutex);
+        const bool nextPaused = paused.value_or(m_requestedVideoPlayback.paused);
+        const double nextRate = rate.value_or(m_requestedVideoPlayback.rate);
+        changed = m_requestedVideoPlayback.update(nextPaused, nextRate);
+        if (changed) {
+            m_requestedVideoPlaybackRevision.fetch_add(
+                1, std::memory_order_release);
+        }
+    }
+
+    // Steady scenes call setGlobalPlaybackState once per rendered frame.  The
+    // overwhelmingly common unchanged state must not synchronously enter the
+    // serial video queue.  Before the first video entry exists, changed state
+    // is retained by the requested policy and consumed during entry creation.
+    if (!changed || !m_videoEntriesExist.load(std::memory_order_acquire)) return;
+
     auto apply = ^{
-        m_globalVideoPaused = paused;
+        synchronizeRequestedGlobalPlaybackStateOnVideoQueue(true);
     };
     if (m_videoQueue && dispatch_get_specific(m_videoQueueKey)) {
         apply();
@@ -1394,35 +1806,18 @@ void TextureLoader::setGlobalPaused(bool paused) {
     } else {
         apply();
     }
+}
+
+void TextureLoader::setGlobalPaused(bool paused) {
+    requestGlobalPlaybackState(paused, std::nullopt);
 }
 
 void TextureLoader::setGlobalPlaybackRate(double rate) {
-    const double clamped = std::clamp(rate, 0.0, 1.0);
-    auto apply = ^{
-        m_globalVideoPlaybackRate = clamped;
-    };
-    if (m_videoQueue && dispatch_get_specific(m_videoQueueKey)) {
-        apply();
-    } else if (m_videoQueue) {
-        dispatch_sync(m_videoQueue, apply);
-    } else {
-        apply();
-    }
+    requestGlobalPlaybackState(std::nullopt, rate);
 }
 
 void TextureLoader::setGlobalPlaybackState(bool paused, double rate) {
-    const double clamped = std::clamp(rate, 0.0, 1.0);
-    auto apply = ^{
-        m_globalVideoPaused = paused;
-        m_globalVideoPlaybackRate = clamped;
-    };
-    if (m_videoQueue && dispatch_get_specific(m_videoQueueKey)) {
-        apply();
-    } else if (m_videoQueue) {
-        dispatch_sync(m_videoQueue, apply);
-    } else {
-        apply();
-    }
+    requestGlobalPlaybackState(paused, rate);
 }
 
 id<MTLTexture> TextureLoader::loadTexture(const std::string& name, WallpaperEngine::Assets::AssetLocator& assets) {
@@ -3303,6 +3698,10 @@ static bool scheduleTextureFromNV12(id<MTLDevice> device,
                                     CVPixelBufferRef pixelBuffer,
                                     id<MTLTexture> reuseTex,
                                     dispatch_queue_t publishQueue,
+                                    void (^willCommit)(id<MTLTexture> outputTexture,
+                                                       CVPixelBufferRef pixelBuffer,
+                                                       size_t width,
+                                                       size_t height),
                                     void (^publish)(id<MTLTexture> tex, size_t w, size_t h)) {
     if (!device || !queue || !pipeline || !cache || !pixelBuffer || !publish) return false;
 
@@ -3377,7 +3776,23 @@ static bool scheduleTextureFromNV12(id<MTLDevice> device,
     const MTLSize tg = MTLSizeMake(16, 16, 1);
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
+    // Register diagnostic ownership before commit. A tiny conversion can
+    // complete before this function returns, so post-return registration would
+    // permit completion to clear a ticket that has not been published yet.
+    if (willCommit) {
+        willCommit(outTex, pixelBuffer, w, h);
+    }
     [cb addCompletedHandler:^(id<MTLCommandBuffer> _) {
+        // The GPU is finished with the decoder surface at this point. Release
+        // all CoreVideo resources before making the entry available for the
+        // next conversion, so the ledger's publish/clear edge matches physical
+        // ownership and cache flush cannot overlap the next frame reservation.
+        CFRelease(yRef);
+        CFRelease(uvRef);
+        CVMetalTextureCacheFlush(cache, 0);
+        CFRelease(cache);
+        CVPixelBufferRelease(pixelBuffer);
+
         auto publishBlock = ^{
             publish(outTex, w, h);
         };
@@ -3386,11 +3801,6 @@ static bool scheduleTextureFromNV12(id<MTLDevice> device,
         } else {
             publishBlock();
         }
-        CFRelease(yRef);
-        CFRelease(uvRef);
-        CVMetalTextureCacheFlush(cache, 0);
-        CFRelease(cache);
-        CVPixelBufferRelease(pixelBuffer);
     }];
     [cb commit];
     return true;
@@ -3443,6 +3853,8 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
     __block bool resumePrepared = false;
     __block bool usedOutputClock = false;
     __block bool usedPlayerClock = false;
+    __block bool globalPausedSnapshot = false;
+    __block double globalPlaybackRateSnapshot = 1.0;
     __block double playerRateSnapshot = 0.0;
     __block int playerTimeControlSnapshot = -1;
     __block double requestedMediaTime = std::numeric_limits<double>::quiet_NaN();
@@ -3453,8 +3865,20 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
             auto& entryBox = m_videoCache[name];
             if (!entryBox) {
                 entryBox = std::make_unique<VideoEntry>();
+                m_videoEntriesExist.store(true, std::memory_order_release);
             }
+
+            // Global state changes made before the first video existed do not
+            // need a standalone queue hop.  Consume the latest request here;
+            // the revision check keeps this out of the steady per-frame path.
+            if (m_appliedVideoPlaybackRevision !=
+                m_requestedVideoPlaybackRevision.load(std::memory_order_acquire)) {
+                synchronizeRequestedGlobalPlaybackStateOnVideoQueue(true);
+            }
+            globalPausedSnapshot = m_globalVideoPaused;
+            globalPlaybackRateSnapshot = m_globalVideoPlaybackRate;
             auto& entry = *entryBox;
+            entry.lastSceneTime = timeSeconds;
             entryPtr = &entry;
             visibleTexture = entry.lastTexture;
             visibleTime = entry.lastTime;
@@ -3520,6 +3944,7 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
                 entry.playStartWall = 0.0;
                 entry.playStartMedia = 0.0;
                 entry.timelineRate = 1.0;
+                entry.lastSceneTime = timeSeconds;
                 entry.transportGeneration = 0;
                 entry.transportStarted = false;
                 entry.prerollReady = false;
@@ -3875,7 +4300,7 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
         return blackTexture();
     }
 
-    if ((!control.play || m_globalVideoPaused) && control.hideWhenPaused) {
+    if ((!control.play || globalPausedSnapshot) && control.hideWhenPaused) {
         return transparentTexture();
     }
     if (stopped && control.hideWhenStopped) return transparentTexture();
@@ -3889,9 +4314,9 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
         return value && value[0] == '1' && value[1] == '\0';
     }();
     if (kVideoClockTrace ||
-        (kVideoRampTrace && m_globalVideoPlaybackRate < 0.9999)) {
+        (kVideoRampTrace && globalPlaybackRateSnapshot < 0.9999)) {
         sLog.out("[VideoRamp] name=", name,
-                 " hostRate=", m_globalVideoPlaybackRate,
+                 " hostRate=", globalPlaybackRateSnapshot,
                  " mediaTime=", mediaTime,
                  " visibleTime=", visibleTime,
                  " decoded=", pb ? 1 : 0,
@@ -3929,6 +4354,8 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
     __block bool conversionReserved = false;
     __block id<MTLTexture> reusableTexture = nil;
     __block std::shared_ptr<std::atomic_bool> entryToken;
+    __block uint64_t conversionTransportGeneration = 0;
+    __block uint64_t conversionSerial = 0;
     auto reserveConversion = ^{
         visibleTexture = entryPtr->lastTexture;
         visibleTime = entryPtr->lastTime;
@@ -3937,6 +4364,14 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
             entryPtr->pendingTime = mediaTime;
             reusableTexture = entryPtr->pendingTexture;
             entryToken = entryPtr->lifetimeToken;
+            conversionTransportGeneration = entryPtr->transportGeneration;
+            conversionSerial = m_nextVideoConversionSerial++;
+            if (conversionSerial == 0) {
+                conversionSerial = m_nextVideoConversionSerial++;
+            }
+            entryPtr->inFlightConversionSerial = conversionSerial;
+            entryPtr->inFlightTransportGeneration =
+                conversionTransportGeneration;
             conversionReserved = true;
         }
     };
@@ -3953,6 +4388,92 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
     }
 
     const double publishTime = mediaTime;
+    void (^willCommit)(id<MTLTexture>, CVPixelBufferRef,
+                       size_t, size_t) = nil;
+    if (videoResourceStatsEnabled()) {
+        willCommit = ^(id<MTLTexture> outputTexture,
+                       CVPixelBufferRef sourcePixelBuffer,
+                       size_t readyW,
+                       size_t readyH) {
+            uint64_t backingIdentity =
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sourcePixelBuffer));
+            bool backingIsIOSurface = false;
+            size_t backingBytes = 0;
+            IOSurfaceRef surface = CVPixelBufferGetIOSurface(sourcePixelBuffer);
+            if (surface) {
+                const IOSurfaceID surfaceID = IOSurfaceGetID(surface);
+                if (surfaceID != 0) {
+                    backingIdentity = static_cast<uint64_t>(surfaceID);
+                    backingIsIOSurface = true;
+                }
+                backingBytes = IOSurfaceGetAllocSize(surface);
+            }
+
+            size_t yLogicalBytes = 0;
+            size_t uvLogicalBytes = 0;
+            bool byteEstimateOverflowed = false;
+            auto saturatingMultiply = [&](size_t lhs, size_t rhs) {
+                if (lhs != 0 && rhs >
+                        std::numeric_limits<size_t>::max() / lhs) {
+                    byteEstimateOverflowed = true;
+                    return std::numeric_limits<size_t>::max();
+                }
+                return lhs * rhs;
+            };
+            auto saturatingAdd = [&](size_t lhs, size_t rhs) {
+                if (rhs > std::numeric_limits<size_t>::max() - lhs) {
+                    byteEstimateOverflowed = true;
+                    return std::numeric_limits<size_t>::max();
+                }
+                return lhs + rhs;
+            };
+            if (CVPixelBufferIsPlanar(sourcePixelBuffer) &&
+                CVPixelBufferGetPlaneCount(sourcePixelBuffer) >= 2) {
+                yLogicalBytes = saturatingMultiply(
+                    CVPixelBufferGetBytesPerRowOfPlane(sourcePixelBuffer, 0),
+                    CVPixelBufferGetHeightOfPlane(sourcePixelBuffer, 0));
+                uvLogicalBytes = saturatingMultiply(
+                    CVPixelBufferGetBytesPerRowOfPlane(sourcePixelBuffer, 1),
+                    CVPixelBufferGetHeightOfPlane(sourcePixelBuffer, 1));
+            }
+            if (backingBytes == 0) {
+                backingBytes = saturatingAdd(yLogicalBytes, uvLogicalBytes);
+            }
+
+            auto registerResources = ^{
+                if (!entryToken ||
+                    !entryToken->load(std::memory_order_acquire) ||
+                    !entryPtr ||
+                    entryPtr->inFlightConversionSerial != conversionSerial) {
+                    return;
+                }
+                entryPtr->inFlightTexture = outputTexture;
+                entryPtr->inFlightHasYPlaneView = true;
+                entryPtr->inFlightHasUVPlaneView = true;
+                entryPtr->inFlightYPlaneWidth = readyW;
+                entryPtr->inFlightYPlaneHeight = readyH;
+                entryPtr->inFlightUVPlaneWidth = readyW / 2;
+                entryPtr->inFlightUVPlaneHeight = readyH / 2;
+                if (entryPtr->inFlightPixelBuffer) {
+                    CVPixelBufferRelease(entryPtr->inFlightPixelBuffer);
+                }
+                entryPtr->inFlightPixelBuffer =
+                    CVPixelBufferRetain(sourcePixelBuffer);
+                entryPtr->inFlightBackingIdentity = backingIdentity;
+                entryPtr->inFlightBackingIsIOSurface = backingIsIOSurface;
+                entryPtr->inFlightBackingBytes = backingBytes;
+                entryPtr->inFlightYLogicalBytes = yLogicalBytes;
+                entryPtr->inFlightUVLogicalBytes = uvLogicalBytes;
+                entryPtr->inFlightByteEstimateOverflowed =
+                    byteEstimateOverflowed;
+            };
+            if (m_videoQueue && dispatch_get_specific(m_videoQueueKey)) {
+                registerResources();
+            } else {
+                dispatch_sync(m_videoQueue, registerResources);
+            }
+        };
+    }
     const bool scheduled = scheduleTextureFromNV12(m_device,
                                                    m_videoCommandQueue,
                                                    m_yuvToBgraPipeline,
@@ -3960,9 +4481,20 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
                                                    pb,
                                                    reusableTexture,
                                                    m_videoQueue,
+                                                   willCommit,
                                                    ^(id<MTLTexture> tex, size_t readyW, size_t readyH) {
         if (!entryToken || !entryToken->load(std::memory_order_acquire)) return;
         if (!entryPtr) return;
+        // Completion always releases the reservation. A pause/resume or seek
+        // may have advanced the logical transport while this GPU conversion
+        // was in flight; retain the texture only as an invisible spare in that
+        // case so a stale frame cannot flash after resume.
+        if (!clearVideoConversionResources(*entryPtr, conversionSerial)) return;
+        if (entryPtr->transportGeneration != conversionTransportGeneration) {
+            entryPtr->pendingTexture = tex;
+            entryPtr->pendingTime = -1.0;
+            return;
+        }
         // Publish by swapping the completed destination with the previously
         // displayed texture. The old frame becomes the next conversion target;
         // the visible frame is never overwritten in place. Because conversion
@@ -3974,12 +4506,11 @@ id<MTLTexture> TextureLoader::loadTextureAtTime(const std::string& name,
         entryPtr->lastTime = publishTime;
         entryPtr->width = readyW;
         entryPtr->height = readyH;
-        entryPtr->conversionInFlight = false;
     });
     if (!scheduled) {
         auto cancelReservation = ^{
             if (entryToken && entryToken->load(std::memory_order_acquire)) {
-                entryPtr->conversionInFlight = false;
+                clearVideoConversionResources(*entryPtr, conversionSerial);
             }
         };
         if (m_videoQueue && dispatch_get_specific(m_videoQueueKey)) {

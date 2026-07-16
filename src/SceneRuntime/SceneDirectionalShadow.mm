@@ -418,6 +418,8 @@ void SceneRenderer::renderDirectionalShadowPhase(RenderFrameContext& ctx) {
     id<MTLRenderCommandEncoder> encoder =
         [ctx.cmd renderCommandEncoderWithDescriptor:renderPass];
     if (!encoder) return;
+    ctx.encoderBoundaryStats.noteStandaloneOpen(
+        StandaloneEncoderSource::Shadow);
     encoder.label = [NSString stringWithFormat:@"DirectionalShadowCascade%u", cascade];
     [encoder setRenderPipelineState:m_directionalShadow.depthPipeline];
     [encoder setDepthStencilState:m_directionalShadow.depthState];
@@ -437,8 +439,11 @@ void SceneRenderer::renderDirectionalShadowPhase(RenderFrameContext& ctx) {
         ++casterCount;
     }
     [encoder endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(
+        StandaloneEncoderSource::Shadow);
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.otherEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Shadow);
 
     id<MTLBlitCommandEncoder> blit = [ctx.cmd blitCommandEncoder];
     if (!blit) return;

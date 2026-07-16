@@ -1749,7 +1749,7 @@ PuppetClipGraphDrawResult SceneRenderer::drawPuppetClipGraphCtx(
         if (!skinning.boneAlphas.empty()) combos["SKINNING_ALPHA"] = 1;
     };
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
     const PuppetSkinningData* previousSkinning = m_activePuppetSkinning;
     m_activePuppetSkinning = &skinning;
 
@@ -1811,6 +1811,7 @@ PuppetClipGraphDrawResult SceneRenderer::drawPuppetClipGraphCtx(
                 std::nullopt, std::nullopt, std::nullopt,
                 WEQuadSpace::Scene, std::nullopt,
                 !maskEmpty, maskEmpty, ctx.timeSeconds,
+                &ctx.encoderBoundaryStats, StandaloneEncoderSource::Puppet,
                 maskEmpty
                     ? std::optional<MTLClearColor>(MTLClearColorMake(0, 0, 0, 0))
                     : std::nullopt);
@@ -1822,6 +1823,8 @@ PuppetClipGraphDrawResult SceneRenderer::drawPuppetClipGraphCtx(
             result.maskDraws++;
             ctx.frameStats.renderEncoders++;
             ctx.frameStats.maskEncoders++;
+            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                StandaloneEncoderSource::Puppet);
         }
         if (!graphValid || maskEmpty) {
             graphValid = false;
@@ -1860,6 +1863,7 @@ PuppetClipGraphDrawResult SceneRenderer::drawPuppetClipGraphCtx(
             firstColorDraw ? request.preserveColor : true,
             firstColorDraw ? request.colorTargetKnownEmpty : false,
             ctx.timeSeconds,
+            &ctx.encoderBoundaryStats, StandaloneEncoderSource::Puppet,
             firstColorDraw ? request.clearColor : std::nullopt,
             request.writeMask,
             nil,
@@ -1878,6 +1882,8 @@ PuppetClipGraphDrawResult SceneRenderer::drawPuppetClipGraphCtx(
             result.colorDraws++;
             ctx.frameStats.renderEncoders++;
             ctx.frameStats.sceneEncoders++;
+            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                StandaloneEncoderSource::Puppet);
         }
         return drew;
     };
@@ -1929,7 +1935,7 @@ void SceneRenderer::dumpObjectRtTextureCtx(
     RenderFrameContext& ctx, const SceneObject& obj, bool dumpObjectRt,
     int& dumpObjectRtIndex, id<MTLTexture> tex, const std::string& stage) {
     if (!dumpObjectRt || !tex) return;
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
     std::ostringstream label;
     label << "obj" << obj.id << "_" << dumpObjectRtIndex++ << "_" << stage;
     scheduleObjectRtDump(ctx.cmd, tex, label.str());
@@ -2076,7 +2082,7 @@ bool SceneRenderer::flushPassthroughObjectDeferredFinalCtx(
     }
 
     flushPendingColorBlendBatchCtx(ctx);
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ReadAfterWrite);
     const Metal::WEPipeline* preflight = nullptr;
     id<MTLRenderCommandEncoder> enc =
         ensureSceneEncoderCtx(ctx,
@@ -2122,8 +2128,6 @@ bool SceneRenderer::flushPassthroughObjectDeferredFinalCtx(
                                     preflight);
     if (!drew) return false;
 
-    ctx.frameStats.renderEncoders++;
-    ctx.frameStats.sceneEncoders++;
     ctx.fullKnownEmpty = false;
     invalidateFullPingPongSyncCtx(ctx);
     ctx.writtenRTs.insert((__bridge const void*)dst);
@@ -2313,7 +2317,9 @@ void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
                 : m_rts.getTexture(objBName);
             ScopedTransientRenderTargetPair transientPair{
                 &m_rts, objAName, objBName, scopeBoundTransient};
-            if (objA && objB) {
+            id<MTLTexture> objectSceneSource =
+                sampleableSceneTextureCtx(ctx, full, fullRtName);
+            if (objA && objB && objectSceneSource) {
                 id<MTLTexture> savedFull = full;
                 id<MTLTexture> savedPrimary = fullPrimary;
                 id<MTLTexture> savedSecondary = fullSecondary;
@@ -2348,7 +2354,7 @@ void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
                 const bool selfContainedGeneratorBase =
                     hasSimpleAudioBars && !hasComposeChildren;
                 if (selfContainedComposeBase) {
-                    endSceneEncoderCtx(ctx);
+                    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
                     MTLRenderPassDescriptor* rpClr = [MTLRenderPassDescriptor renderPassDescriptor];
                     rpClr.colorAttachments[0].texture = objA;
                     rpClr.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -2357,10 +2363,14 @@ void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
                     if (id<MTLRenderCommandEncoder> clrEnc =
                             [ctx.cmd renderCommandEncoderWithDescriptor:rpClr]) {
                         clrEnc.label = @"composeSolidBaseClear";
+                        ctx.encoderBoundaryStats.noteStandaloneOpen(
+                            StandaloneEncoderSource::Compose);
                         [clrEnc endEncoding];
+                        ctx.encoderBoundaryStats.noteStandaloneClose(
+                            StandaloneEncoderSource::Compose);
                     }
                 } else if (selfContainedGeneratorBase) {
-                    endSceneEncoderCtx(ctx);
+                    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
                     MTLRenderPassDescriptor* rpClr = [MTLRenderPassDescriptor renderPassDescriptor];
                     rpClr.colorAttachments[0].texture = objA;
                     rpClr.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -2369,10 +2379,14 @@ void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
                     if (id<MTLRenderCommandEncoder> clrEnc =
                             [ctx.cmd renderCommandEncoderWithDescriptor:rpClr]) {
                         clrEnc.label = @"composeGeneratorTransparentBaseClear";
+                        ctx.encoderBoundaryStats.noteStandaloneOpen(
+                            StandaloneEncoderSource::Compose);
                         [clrEnc endEncoding];
+                        ctx.encoderBoundaryStats.noteStandaloneClose(
+                            StandaloneEncoderSource::Compose);
                     }
                 } else {
-                    primeComposeLayerFromSceneCtx(ctx, savedFull, objA, objTL, objSize, sourceUvRect,
+                    primeComposeLayerFromSceneCtx(ctx, objectSceneSource, objA, objTL, objSize, sourceUvRect,
                                                   false /* zeroAlpha */);
                 }
                 // Run the (unmodified) effect loop onto the object RT pair.
@@ -2497,8 +2511,15 @@ void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
             renderPassthroughSceneEffects();
             return;
         }
+        id<MTLTexture> generatorSceneSource =
+            sampleableSceneTextureCtx(ctx, savedFull, savedName);
+        if (!generatorSceneSource) {
+            renderPassthroughSceneEffects();
+            return;
+        }
         // Downsample current scene FB -> loA (scaled copy).
-        primeComposeLayerFromSceneCtx(ctx, savedFull, loA, glm::vec2(0.0f, 0.0f), footprint);
+        primeComposeLayerFromSceneCtx(ctx, generatorSceneSource, loA,
+                                      glm::vec2(0.0f, 0.0f), footprint);
         // Redirect the (unmodified) passthrough loop onto the low-res pair.
         full = loA;
         fullPrimary = loA;
@@ -2515,6 +2536,255 @@ void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
         fullRtName = savedName;
         fullKnownEmpty = false;
         return;
+}
+
+bool SceneRenderer::tryRenderSinglePassPassthroughFetchCtx(
+    RenderFrameContext& ctx,
+    const SceneObject& obj,
+    std::optional<size_t> skipEffectPassIndex,
+    bool deferTerminalMaskReconstruction) {
+    static const bool kEnabled =
+        envFlag("SCENE_PASSTHROUGH_SCENE_FETCH", true);
+    if (!kEnabled) return false;
+
+    ctx.encoderBoundaryStats.notePassthroughSceneFetchAttempt();
+    const auto reject = [&](PassthroughSceneFetchRejectReason reason) {
+        ctx.encoderBoundaryStats.notePassthroughSceneFetchReject(reason);
+        return false;
+    };
+
+    if (!m_we || !ctx.scene || !ctx.assets || !ctx.transformResolver ||
+        skipEffectPassIndex.has_value() || deferTerminalMaskReconstruction) {
+        return reject(PassthroughSceneFetchRejectReason::DeferredOrReconstruct);
+    }
+
+    const ScenePass* selected = nullptr;
+    size_t selectedIndex = 0;
+    for (size_t i = 0; i < obj.effectPasses.size(); ++i) {
+        const ScenePass& candidate = obj.effectPasses[i];
+        if (!scenePassEffectVisible(candidate) ||
+            candidate.type == PassType::Swap ||
+            candidate.shaderName.empty()) {
+            continue;
+        }
+        if (selected) {
+            return reject(PassthroughSceneFetchRejectReason::PassShape);
+        }
+        selected = &candidate;
+        selectedIndex = i;
+    }
+    if (!selected) {
+        return reject(PassthroughSceneFetchRejectReason::PassShape);
+    }
+
+    const ScenePass& pass = *selected;
+    if (pass.type != PassType::Material || pass.source.has_value() ||
+        pass.target.has_value() || !pass.textures.empty() ||
+        !pass.binds.empty() ||
+        pass.blending !=
+            WallpaperEngine::Data::Model::BlendingMode_Normal) {
+        return reject(PassthroughSceneFetchRejectReason::PassContract);
+    }
+    if (pass.depthtest !=
+            WallpaperEngine::Data::Model::DepthtestMode_Disabled ||
+        pass.depthwrite !=
+            WallpaperEngine::Data::Model::DepthwriteMode_Disabled) {
+        return reject(PassthroughSceneFetchRejectReason::Depth);
+    }
+
+    if (ctx.activeComposeLayer.has_value()) {
+        return reject(PassthroughSceneFetchRejectReason::Compose);
+    }
+    for (const SceneObject& child : ctx.scene->objects) {
+        if (child.composeLayerOwner < 0 ||
+            child.composeLayerOwner >= (int)ctx.scene->objects.size()) {
+            continue;
+        }
+        if (ctx.scene->objects[child.composeLayerOwner].id != obj.id) continue;
+        if (ctx.transformResolver->resolveObjectVisible(child)) {
+            return reject(PassthroughSceneFetchRejectReason::Compose);
+        }
+    }
+
+    const bool isPrimary = ctx.full && ctx.full == ctx.fullPrimary;
+    const bool isSecondary = ctx.full && ctx.full == ctx.fullSecondary;
+    if (isPrimary == isSecondary) {
+        return reject(PassthroughSceneFetchRejectReason::Attachment);
+    }
+    id<MTLTexture> other = isPrimary ? ctx.fullSecondary : ctx.fullPrimary;
+    if (!other || other == ctx.full ||
+        other.width != ctx.full.width || other.height != ctx.full.height ||
+        other.pixelFormat != ctx.full.pixelFormat ||
+        (isPrimary && ctx.fullRtName != "_rt_FullFrameBuffer") ||
+        (isSecondary && ctx.fullRtName != "_rt_FullFrameBuffer_Copy") ||
+        !ctx.sceneEnc || ctx.sceneEncDst != ctx.full) {
+        return reject(PassthroughSceneFetchRejectReason::Attachment);
+    }
+    if (ctx.fullKnownEmpty) {
+        return reject(PassthroughSceneFetchRejectReason::EmptyScene);
+    }
+    if (ctx.full.sampleCount != 1 || other.sampleCount != 1) {
+        return reject(PassthroughSceneFetchRejectReason::Multisample);
+    }
+    if (ctx.sceneEncDepth != nil) {
+        return reject(PassthroughSceneFetchRejectReason::Depth);
+    }
+    if (ctx.shaderMotionOutputEnabled ||
+        !ctx.pendingTemporalMotionComposites.empty()) {
+        return reject(PassthroughSceneFetchRejectReason::Motion);
+    }
+    if (!ctx.pendingColorBlendBatch.empty() || m_activeModelDraw != nullptr ||
+        m_activePuppetSkinning != nullptr ||
+        m_activeTextureAnimationDraw.has_value()) {
+        return reject(PassthroughSceneFetchRejectReason::ActiveDrawState);
+    }
+    if (!m_activeSceneLights.pointColor.empty() ||
+        !m_activeSceneLights.spotColor.empty() ||
+        !m_activeSceneLights.tubeColor.empty() ||
+        !m_activeSceneLights.directionalColor.empty() ||
+        m_activeSceneLights.legacyCount != 0 ||
+        !m_activeSceneLights.shadowProjection.empty() ||
+        !m_activeSceneLights.shadowProjectionTransform.empty() ||
+        m_activeSceneLights.directionalShadowAtlas != nil) {
+        return reject(PassthroughSceneFetchRejectReason::SceneLights);
+    }
+    if (effectPassGpuProfileMatches(obj, pass)) {
+        return reject(PassthroughSceneFetchRejectReason::GpuProfile);
+    }
+
+    const std::optional<MTLColorWriteMask> writeMask =
+        effectiveWriteMaskCtx(ctx, pass);
+    if (writeMask.value_or(MTLColorWriteMaskAll) != MTLColorWriteMaskAll) {
+        return reject(PassthroughSceneFetchRejectReason::WriteMask);
+    }
+    if (!m_we->isFramebufferFetchEligible(pass.shaderName, *ctx.assets)) {
+        return reject(PassthroughSceneFetchRejectReason::ShaderIneligible);
+    }
+
+    std::array<id<MTLTexture>, 16> texSlots{};
+    std::array<std::string, 16> texNames{};
+    texSlots[0] = ctx.full;
+    texNames[0] = ctx.fullRtName;
+
+    std::map<std::string, int> combos = pass.combos;
+    for (const auto& [key, value] : pass.overrideCombos) {
+        combos[key] = value;
+    }
+    applySamplerComboDefaultsCtx(ctx, pass.shaderName, texNames, combos);
+    if (!combos.contains("MASK")) {
+        const int maskSlot =
+            samplerComboSlotCtx(ctx, pass.shaderName, "MASK", 1);
+        combos["MASK"] =
+            (maskSlot >= 0 && maskSlot < 16 && texSlots[maskSlot] != nil)
+                ? 1
+                : 0;
+    }
+    if (pass.shaderName == "effects/foliagesway" &&
+        !combos.contains("MODE")) {
+        combos["MODE"] = 0;
+    }
+    if (pass.shaderName == "effects/waterwaves" &&
+        !combos.contains("TIMEOFFSET")) {
+        combos["TIMEOFFSET"] = texSlots[2] ? 1 : 0;
+    }
+    if (pass.shaderName == "effects/waterwaves" &&
+        !combos.contains("PERSPECTIVE")) {
+        combos["PERSPECTIVE"] = obj.perspective ? 1 : 0;
+    }
+
+    const float objectAlpha =
+        evalObjectAlpha(obj, ctx.timeSeconds, ctx.scriptAnimationEvents);
+    const glm::vec4 objectColor4 = evalObjectColor4(obj);
+    applyForceOpaqueAlphaComboCtx(pass, texNames, combos, objectAlpha);
+    const auto samplers = buildSamplerSlotsCtx(texNames);
+
+    const Metal::WEPipeline* preflight = m_we->get(
+        pass.shaderName, combos, *ctx.assets, ctx.full.pixelFormat,
+        static_cast<uint8_t>(pass.blending), writeMask,
+        /*framebufferFetchTexSlot=*/0,
+        /*sampleCount=*/1,
+        /*hasMotionOutput=*/false,
+        /*hasMotionCoverageOutput=*/false,
+        /*stableCombosKey=*/nullptr,
+        MTLPixelFormatInvalid);
+    if (!preflight || !preflight->ok || !preflight->pso ||
+        preflight->fragmentMayDiscard ||
+        preflight->depthPixelFormat != MTLPixelFormatInvalid ||
+        std::find(preflight->fsTextureBindings.begin(),
+                  preflight->fsTextureBindings.end(), uint8_t{0}) !=
+            preflight->fsTextureBindings.end()) {
+        return reject(PassthroughSceneFetchRejectReason::Pipeline);
+    }
+
+    using SamplerDefaultKind = Metal::WESamplerDefault::Kind;
+    const bool hasImplicitRenderTargetDefault = std::any_of(
+        preflight->parsedSamplerDefaults.begin(),
+        preflight->parsedSamplerDefaults.end(),
+        [&](const Metal::WESamplerDefault& def) {
+            return def.kind == SamplerDefaultKind::RenderTarget &&
+                   def.slot < texSlots.size() && texSlots[def.slot] == nil;
+        });
+    if (hasImplicitRenderTargetDefault) {
+        return reject(PassthroughSceneFetchRejectReason::SamplerDefault);
+    }
+
+    const bool profileThisPass = effectPassProfileEnabled();
+    const uint32_t shaderDependencyMask = profileThisPass
+        ? loadShaderRuntimeDependencyMask(pass.shaderName, *ctx.assets)
+        : ShaderRuntimeDependencyNone;
+    const auto profileStart = profileThisPass
+        ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
+
+    // Force the existing scene encoder to restore fullscreen state even if
+    // the previous draw left a narrower viewport/scissor or different PSO.
+    ctx.sceneBindings.reset();
+    const bool didDraw = drawWEFullscreenIntoEncoder(
+        ctx.sceneEnc, *ctx.assets, *ctx.scene, pass, ctx.full,
+        texSlots, &texNames, samplers, combos,
+        std::optional<uint8_t>(static_cast<uint8_t>(pass.blending)),
+        objectAlpha, objectColor4,
+        std::nullopt, std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, std::nullopt,
+        WEQuadSpace::Pass, std::nullopt, ctx.timeSeconds,
+        &ctx.sceneBindings, writeMask,
+        /*framebufferFetchTexSlot=*/0,
+        1.0f, std::nullopt, std::nullopt, 1.0f,
+        preflight,
+        /*hasMotionOutput=*/false,
+        /*motionDeltaTime=*/0.0f,
+        nil, std::nullopt);
+    if (!didDraw) {
+        return reject(PassthroughSceneFetchRejectReason::Draw);
+    }
+
+    if (profileThisPass) {
+        const auto profileEnd = std::chrono::steady_clock::now();
+        const uint64_t cpuNs =
+            (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                profileEnd - profileStart).count();
+        recordEffectPassProfile(
+            obj, pass, selectedIndex, *ctx.scene,
+            ctx.fullRtName, (int)ctx.full.width, (int)ctx.full.height,
+            texSlots, texNames, ctx.full, ctx.full,
+            nullptr,
+            /*explicitTarget=*/false,
+            /*distortionTarget=*/false,
+            /*fileMask=*/false,
+            /*fbFetch=*/true,
+            /*fallback=*/false,
+            shaderDependencyMask, cpuNs);
+    }
+
+    ctx.fullKnownEmpty = false;
+    ctx.writtenRTs.insert((__bridge const void*)ctx.full);
+    invalidateFullPingPongSyncCtx(ctx);
+    ctx.modelSceneEncoder = nil;
+    ctx.modelSceneEncoderDraws = 0;
+    ctx.encoderBoundaryStats.noteFramebufferFetchOpportunity();
+    ctx.encoderBoundaryStats.noteFramebufferFetchApplied();
+    ctx.encoderBoundaryStats.notePassthroughSceneFetchApplied();
+    return true;
 }
 
 std::optional<SceneRenderer::MaskBoundaryCompositeSource>
@@ -2584,7 +2854,13 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                                                           "image.passthrough_effects");
 
         flushPendingColorBlendBatchCtx(ctx);
-        endSceneEncoderCtx(ctx);
+        if (!dumpPassthroughRt &&
+            tryRenderSinglePassPassthroughFetchCtx(
+                ctx, obj, skipEffectPassIndex,
+                deferTerminalMaskReconstruction)) {
+            return std::nullopt;
+        }
+        endSceneEncoderCtx(ctx, EncoderBreakReason::ReadAfterWrite);
 
         id<MTLTexture> currentScene = full;
         std::string currentSceneName = fullRtName;
@@ -2841,11 +3117,14 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
             return name;
         };
 
+        auto sampleableCurrentScene = [&]() -> id<MTLTexture> {
+            return sampleableSceneTextureCtx(ctx, currentScene, currentSceneName);
+        };
         auto bindSceneTexture = [&](const std::string& name) -> id<MTLTexture> {
             if (name == "previous" ||
                 name == "_rt_FullFrameBuffer" ||
                 name == "_rt_FullFrameBuffer_Copy") {
-                return currentScene;
+                return sampleableCurrentScene();
             }
             return resolveTextureBinding(m_rts, m_textures, assets, name, timeSeconds, std::string());
         };
@@ -2899,13 +3178,16 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
             if (pass.type == PassType::Swap) continue;
             if (pass.shaderName.empty()) continue;
 
+            id<MTLTexture> currentSceneSampleable = sampleableCurrentScene();
+            if (!currentSceneSampleable) continue;
+
             std::array<id<MTLTexture>, 16> texSlots = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
             std::array<std::string, 16> texNames = {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""};
             if (pass.source.has_value()) {
                 if (*pass.source == "previous" ||
                     *pass.source == "_rt_FullFrameBuffer" ||
                     *pass.source == "_rt_FullFrameBuffer_Copy") {
-                    texSlots[0] = currentScene;
+                    texSlots[0] = currentSceneSampleable;
                     texNames[0] = currentSceneName;
                 } else {
                     const std::string sourceName = resolveMaskBoundaryAlias(*pass.source);
@@ -2913,7 +3195,7 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                     texNames[0] = sourceName;
                 }
             } else {
-                texSlots[0] = currentScene;
+                texSlots[0] = currentSceneSampleable;
                 texNames[0] = currentSceneName;
             }
             if (!texSlots[0]) continue;
@@ -2925,7 +3207,7 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                 if (tbName == "previous" ||
                     tbName == "_rt_FullFrameBuffer" ||
                     tbName == "_rt_FullFrameBuffer_Copy") {
-                    texSlots[tb.index] = currentScene;
+                    texSlots[tb.index] = currentSceneSampleable;
                     texNames[tb.index] = currentSceneName;
                     continue;
                 }
@@ -2939,7 +3221,7 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                 if (name == "previous" ||
                     name == "_rt_FullFrameBuffer" ||
                     name == "_rt_FullFrameBuffer_Copy") {
-                    texSlots[slot] = currentScene;
+                    texSlots[slot] = currentSceneSampleable;
                     texNames[slot] = currentSceneName;
                     continue;
                 }
@@ -2980,6 +3262,18 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
             }
             if (!dst) continue;
 
+            id<MTLTexture> passthroughResolveDst = nil;
+            if (dst.sampleCount > 1) {
+                passthroughResolveDst = m_rts.getResolveTexture(dstName);
+                if (!passthroughResolveDst ||
+                    passthroughResolveDst.sampleCount != 1 ||
+                    passthroughResolveDst.width != dst.width ||
+                    passthroughResolveDst.height != dst.height ||
+                    passthroughResolveDst.pixelFormat != dst.pixelFormat) {
+                    continue;
+                }
+            }
+
             std::map<std::string, int> combos = pass.combos;
             for (const auto& [k, v] : pass.overrideCombos) combos[k] = v;
             applySamplerComboDefaultsCtx(ctx, pass.shaderName, texNames, combos);
@@ -3017,9 +3311,10 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                 pass.target.has_value() && !dstKnownEmpty,
                 dstKnownEmpty,
                 timeSeconds,
+                &ctx.encoderBoundaryStats, StandaloneEncoderSource::Passthrough,
                 std::nullopt,
                 effectiveWriteMaskCtx(ctx, pass),
-                nil,
+                passthroughResolveDst,
                 motionDst,
                 ctx.dtSeconds,
                 previousMotion,
@@ -3048,7 +3343,7 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                                             (int)dst.height,
                                             texSlots,
                                             texNames,
-                                            currentScene,
+                                            currentSceneSampleable,
                                             dst,
                                             nullptr,
                                             pass.target.has_value(),
@@ -3064,6 +3359,8 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
 	            }
 	            frameStats.renderEncoders++;
             frameStats.effectEncoders++;
+            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                StandaloneEncoderSource::Passthrough);
             writtenRTs.insert((__bridge const void*)dst);
 
             if (dumpPassthroughRt) {
@@ -3089,7 +3386,7 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                 if (deferTerminalMaskReconstruction &&
                     currentScene && dst && maskBoundaryPlan.fileMask) {
                     deferredMaskComposite = MaskBoundaryCompositeSource{
-                        currentScene, dst, maskBoundaryPlan.fileMask, maskUvMax};
+                        currentSceneSampleable, dst, maskBoundaryPlan.fileMask, maskUvMax};
                     if (kMaskBoundaryReconstructTrace) {
                         sLog.out("[MaskBoundaryReconstructPassthrough] defer_to_flush obj=",
                                  obj.id,
@@ -3111,7 +3408,7 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                 if (reconstructDst && reconstructDst != currentScene &&
                     maskBoundaryPlan.fileMask) {
                     std::array<id<MTLTexture>, 16> reconstructSlots = {
-                        currentScene, dst, maskBoundaryPlan.fileMask,
+                        currentSceneSampleable, dst, maskBoundaryPlan.fileMask,
                         nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
                     };
                     const FragmentUniforms reconstructUniforms{
@@ -3125,34 +3422,44 @@ SceneRenderer::renderPassthroughSceneEffectsCtx(
                     FragmentUniforms paddedMaskUniforms = reconstructUniforms;
                     paddedMaskUniforms.bloomParams0.z = maskUvMax.x;
                     paddedMaskUniforms.bloomParams0.w = maskUvMax.y;
-                    drawFullscreen(cmd, reconstructDst, reconstructSlots,
-                                   Metal::ShaderKind::MaskedEffectReconstruct, 0,
-                                   Metal::BlendMode::Disabled, paddedMaskUniforms,
-                                   std::nullopt, false, true,
-                                   std::optional<MTLClearColor>(
-                                       MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
-                                   "maskedEffectBoundaryReconstructPassthrough");
-                    frameStats.renderEncoders++;
-                    frameStats.effectEncoders++;
-                    writtenRTs.insert((__bridge const void*)reconstructDst);
-                    currentScene = reconstructDst;
-                    currentSceneName = reconstructDstName;
-                    full = reconstructDst;
-                    fullRtName = reconstructDstName;
-                    fullKnownEmpty = false;
-                    invalidateFullPingPongSyncCtx(ctx);
-                    if (kMaskBoundaryReconstructTrace) {
-                        sLog.out("[MaskBoundaryReconstructPassthrough] draw obj=", obj.id,
-                                 " pass=", effectPassIndex,
-                                 " low=", (int)dst.width, "x", (int)dst.height,
-                                 " full=", (int)reconstructDst.width, "x",
-                                 (int)reconstructDst.height,
-                                 " mask=", maskBoundaryPlan.maskName);
-                    }
-                    if (dumpPassthroughRt) {
-                        dumpObjectRtTextureCtx(
-                            ctx, obj, dumpPassthroughRt, dumpPassthroughRtIndex,
-                            reconstructDst, "mask_boundary_reconstruct");
+                    const bool reconstructed = drawFullscreen(
+                        cmd, reconstructDst, reconstructSlots,
+                        Metal::ShaderKind::MaskedEffectReconstruct, 0,
+                        Metal::BlendMode::Disabled, paddedMaskUniforms,
+                        std::nullopt, false, true,
+                        std::optional<MTLClearColor>(
+                            MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
+                        "maskedEffectBoundaryReconstructPassthrough",
+                        &ctx.encoderBoundaryStats,
+                        StandaloneEncoderSource::Mask);
+                    if (reconstructed) {
+                        frameStats.renderEncoders++;
+                        frameStats.effectEncoders++;
+                        ctx.encoderBoundaryStats.noteLegacyStandalone(
+                            StandaloneEncoderSource::Mask);
+                        writtenRTs.insert((__bridge const void*)reconstructDst);
+                        currentScene = reconstructDst;
+                        currentSceneName = reconstructDstName;
+                        full = reconstructDst;
+                        fullRtName = reconstructDstName;
+                        fullKnownEmpty = false;
+                        invalidateFullPingPongSyncCtx(ctx);
+                        if (kMaskBoundaryReconstructTrace) {
+                            sLog.out("[MaskBoundaryReconstructPassthrough] draw obj=", obj.id,
+                                     " pass=", effectPassIndex,
+                                     " low=", (int)dst.width, "x", (int)dst.height,
+                                     " full=", (int)reconstructDst.width, "x",
+                                     (int)reconstructDst.height,
+                                     " mask=", maskBoundaryPlan.maskName);
+                        }
+                        if (dumpPassthroughRt) {
+                            dumpObjectRtTextureCtx(
+                                ctx, obj, dumpPassthroughRt, dumpPassthroughRtIndex,
+                                reconstructDst, "mask_boundary_reconstruct");
+                        }
+                    } else {
+                        sLog.error("[MaskBoundaryReconstructPassthrough] draw failed obj=",
+                                   obj.id, " pass=", effectPassIndex);
                     }
                 } else {
                     sLog.error("[MaskBoundaryReconstructPassthrough] missing reconstruction resource obj=",
@@ -3205,7 +3512,7 @@ bool SceneRenderer::renderPassthroughOwnerEffectsCtx(RenderFrameContext& ctx, co
     int dumpPassthroughRtIndex = 0;
     auto dumpPassthroughRtTexture = [&](id<MTLTexture> tex, const std::string& stage) {
         if (!dumpPassthroughRt || !tex) return;
-        endSceneEncoderCtx(ctx);
+        endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
         std::ostringstream label;
         label << "obj" << obj.id << "_" << dumpPassthroughRtIndex++ << "_" << stage;
         scheduleObjectRtDump(cmd, tex, label.str());
@@ -3265,7 +3572,7 @@ bool SceneRenderer::renderPassthroughOwnerEffectsCtx(RenderFrameContext& ctx, co
     }
 
     flushPendingColorBlendBatchCtx(ctx);
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
 
     id<MTLTexture> currentSceneTarget = ctx.full;
     std::string currentSceneName = ctx.fullRtName;
@@ -3440,6 +3747,7 @@ bool SceneRenderer::renderPassthroughOwnerEffectsCtx(RenderFrameContext& ctx, co
             pass.target.has_value() && !dstKnownEmpty,
             dstKnownEmpty,
             timeSeconds,
+            &ctx.encoderBoundaryStats, StandaloneEncoderSource::Passthrough,
             std::nullopt,
             effectiveWriteMask(pass, effectPassIndex + 1 == obj.effectPasses.size()),
             resolveDst,
@@ -3486,8 +3794,10 @@ bool SceneRenderer::renderPassthroughOwnerEffectsCtx(RenderFrameContext& ctx, co
 	            ctx.temporalMotionTextureNeedsClear = false;
 	        }
 	        drewAny = true;
-        frameStats.renderEncoders++;
+	        frameStats.renderEncoders++;
         frameStats.effectEncoders++;
+        ctx.encoderBoundaryStats.noteLegacyStandalone(
+            StandaloneEncoderSource::Passthrough);
         writtenRTs.insert((__bridge const void*)dst);
         if (dumpPassthroughRt) {
             std::ostringstream stage;
@@ -3743,14 +4053,19 @@ bool SceneRenderer::ensureDistortPingTargetsCtx(RenderFrameContext& ctx,
     nextDistortPing = distortTexA;
     if (resolutionPolicyRequested && distortTexA && distortTexB) {
         ctx.frameStats.objectInternalRtPairs++;
+        ctx.frameStats.objectInternalRtSides += 2;
         ctx.frameStats.objectInternalLogicalPixels +=
             (long long)objW * (long long)objH * 2;
         ctx.frameStats.objectInternalPhysicalPixels +=
             (long long)distortW * (long long)distortH * 2;
         if (distortW < objW || distortH < objH) {
             ctx.frameStats.objectInternalRtScaledPairs++;
+            ctx.frameStats.objectInternalRtScaledSides += 2;
         }
-        if (maskedObject) ctx.frameStats.objectInternalRtMaskedPairs++;
+        if (maskedObject) {
+            ctx.frameStats.objectInternalRtMaskedPairs++;
+            ctx.frameStats.objectInternalRtMaskedSides += 2;
+        }
     }
     return distortTexA && distortTexB;
 }
@@ -4090,7 +4405,8 @@ void SceneRenderer::drawEffectMaskDebugOverlayCtx(
                               vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
     drawFullscreen(cmd, dstRef, debugSlots, Metal::ShaderKind::DebugMaskGreen, 0,
                    Metal::BlendMode::Translucent, du, scissor,
-                   true, false, std::nullopt, "effectMaskDebug");
+                   true, false, std::nullopt, "effectMaskDebug",
+                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Debug);
 }
 
 // Mask-scissor cluster (subrect-canvas effect placement). Hoisted from the
@@ -4216,7 +4532,14 @@ id<MTLTexture> SceneRenderer::alignedMaskTextureForObjectCtx(
     auto& effectEncMotionDst = cur.effectEncMotionDst;
     auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
     auto& effectBindings = cur.effectBindings;
-    auto endSceneEncoder = [&]() { endSceneEncoderCtx(ctx); };
+    auto endEffectEncoder = [&](EncoderBreakReason reason) {
+        if (!effectEnc) return;
+        [effectEnc endEncoding];
+        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
+    };
+    auto endSceneEncoder = [&]() {
+        endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
+    };
     auto buildSamplerSlots = [&](const std::array<std::string, 16>& names) {
         return buildSamplerSlotsCtx(names);
     };
@@ -4271,10 +4594,8 @@ id<MTLTexture> SceneRenderer::alignedMaskTextureForObjectCtx(
         if (!alignedMask) return fileMask;
 
         if (!readyAlignedMask && !generatedAlignedMasks.contains(rtName)) {
-            generatedAlignedMasks.insert(rtName);
-
             if (effectEnc) {
-                [effectEnc endEncoding];
+                endEffectEncoder(EncoderBreakReason::MaskBoundary);
 	                effectEnc = nil;
 	                effectEncDst = nil;
 	                effectEncMotionDst = nil;
@@ -4355,14 +4676,17 @@ id<MTLTexture> SceneRenderer::alignedMaskTextureForObjectCtx(
                                                        1.0f, neutralColor4,
                                                        std::nullopt, std::nullopt, std::nullopt, std::nullopt,
                                                        std::nullopt, std::nullopt,
-                                                       WEQuadSpace::Copy, copyVerts, false, true, timeSeconds, maskClearColor, std::nullopt);
+                                                       WEQuadSpace::Copy, copyVerts, false, true, timeSeconds,
+                                                       &ctx.encoderBoundaryStats, StandaloneEncoderSource::Mask,
+                                                       maskClearColor, std::nullopt);
             if (!didAlignMask) {
                 return fileMask;
             }
+            generatedAlignedMasks.insert(rtName);
             m_readyAlignedMasks.insert(rtName);
         }
 
-        return alignedMask;
+        return m_readyAlignedMasks.contains(rtName) ? alignedMask : fileMask;
 }
 
 void SceneRenderer::renderPuppetAlbedoRouteCtx(RenderFrameContext& ctx, const SceneObject& obj,
@@ -4393,7 +4717,9 @@ void SceneRenderer::renderPuppetAlbedoRouteCtx(RenderFrameContext& ctx, const Sc
     const bool signpostProfile = Metal::signpostProfileEnabled();
 
     // Thin wrapper lambdas the moved body calls (mirror renderImageObjectImpl).
-    auto endSceneEncoder = [&]() { endSceneEncoderCtx(ctx); };
+    auto endSceneEncoder = [&]() {
+        endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+    };
     auto flushPendingColorBlendBatch = [&]() { flushPendingColorBlendBatchCtx(ctx); };
     auto buildSamplerSlots = [&](const std::array<std::string, 16>& names) {
         return buildSamplerSlotsCtx(names);
@@ -4571,6 +4897,8 @@ void SceneRenderer::renderPuppetAlbedoRouteCtx(RenderFrameContext& ctx, const Sc
                 false,                  // preserveDestination
                 true,                   // destinationKnownEmpty
                 timeSeconds,
+                &ctx.encoderBoundaryStats,
+                StandaloneEncoderSource::Puppet,
                 MTLClearColorMake(0.0, 0.0, 0.0, 0.0),
                 std::nullopt,
                 // MSAA resolve target (nil when single-sample): the
@@ -4668,6 +4996,8 @@ void SceneRenderer::renderPuppetAlbedoRouteCtx(RenderFrameContext& ctx, const Sc
                 puppetSkinning.reset();
                 puppetAlbedoRendered = true;
                 frameStats.renderEncoders++;
+                ctx.encoderBoundaryStats.noteLegacyStandalone(
+                    StandaloneEncoderSource::Puppet);
             }
         }
     }
@@ -5025,9 +5355,14 @@ void SceneRenderer::drawEffectPassFallbackCtx(
     auto& effectEncMotionDst = cur.effectEncMotionDst;
     auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
     auto& effectBindings = cur.effectBindings;
+    auto endEffectEncoder = [&](EncoderBreakReason reason) {
+        if (!effectEnc) return;
+        [effectEnc endEncoding];
+        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
+    };
         if (useCopyScissoredEffectPass && kind != Metal::ShaderKind::Copy) {
             if (effectEnc) {
-                [effectEnc endEncoding];
+                endEffectEncoder(EncoderBreakReason::ScissorPreserve);
 	                effectEnc = nil;
 	                effectEncDst = nil;
 	                effectEncMotionDst = nil;
@@ -5042,10 +5377,17 @@ void SceneRenderer::drawEffectPassFallbackCtx(
             rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 
+            endSceneEncoderCtx(ctx, EncoderBreakReason::ObjectLocalPasses);
             id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
             enc.label = @"effectScissorEnc";
             frameStats.renderEncoders++;
             frameStats.effectEncoders++;
+            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                StandaloneEncoderSource::EffectScissor);
+            if (enc) {
+                ctx.encoderBoundaryStats.noteStandaloneOpen(
+                    StandaloneEncoderSource::EffectScissor);
+            }
             EncoderBindings scissorBindings;
             scissorBindings.reset();
             drawFullscreenIntoEncoder(enc, dst, copySlots, Metal::ShaderKind::Copy, 0, Metal::BlendMode::Disabled, u, std::nullopt, &scissorBindings);
@@ -5058,6 +5400,10 @@ void SceneRenderer::drawEffectPassFallbackCtx(
             else if (bm == WallpaperEngine::Data::Model::BlendingMode_Normal) blend = Metal::BlendMode::Normal;
             drawFullscreenIntoEncoder(enc, dst, texSlots, kind, mask, blend, u, passScissor, &scissorBindings);
             [enc endEncoding];
+            if (enc) {
+                ctx.encoderBoundaryStats.noteStandaloneClose(
+                    StandaloneEncoderSource::EffectScissor);
+            }
         } else {
             const auto bm = (isFirstDrawPass && effectiveBlend == WallpaperEngine::Data::Model::BlendingMode_Normal)
                                 ? WallpaperEngine::Data::Model::BlendingMode_Normal
@@ -5070,7 +5416,12 @@ void SceneRenderer::drawEffectPassFallbackCtx(
 	                effectEncDst != dst ||
 	                effectEncMotionDst != nil ||
 	                effectEncMotionCoverageDst != nil) {
-	                if (effectEnc) [effectEnc endEncoding];
+	                if (effectEnc) {
+                        const EncoderBreakReason reason = effectEncDst != dst
+                            ? EncoderBreakReason::ColorAttachment
+                            : EncoderBreakReason::MrtAttachments;
+                        endEffectEncoder(reason);
+                    }
 	                effectEncDst = dst;
 	                effectEncMotionDst = nil;
 	                effectEncMotionCoverageDst = nil;
@@ -5086,11 +5437,15 @@ void SceneRenderer::drawEffectPassFallbackCtx(
                     dstWritten, needsBlendLoad, !dstWritten, fullOverwriteNoDiscard);
                 rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                 rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                endSceneEncoderCtx(ctx, EncoderBreakReason::ObjectLocalPasses);
                 effectEnc = [cmd renderCommandEncoderWithDescriptor:rp];
                 effectEnc.label = @"effectEnc";
                 effectBindings.reset();
                 frameStats.renderEncoders++;
                 frameStats.effectEncoders++;
+                if (effectEnc) {
+                    ctx.encoderBoundaryStats.noteOpen(TrackedEncoderKind::Effect);
+                }
             }
             drawFullscreenIntoEncoder(effectEnc, dst, texSlots, kind, mask, blend, u, effectDrawScissor, &effectBindings);
         }
@@ -5104,7 +5459,10 @@ void SceneRenderer::finalizeEffectPassDrawCtx(
     const ScenePass& pass, id<MTLTexture> dst, const std::string& dstName,
     const std::array<id<MTLTexture>, 16>& texSlots,
     const std::optional<MTLScissorRect>& passScissor, bool distortionEligible,
-    bool useTextEffectLocalPingForPass, bool debugEffectMaskGreen) {
+    bool useTextEffectLocalPingForPass,
+    bool framebufferFetchInPlace,
+    const MainPingWritePlan* mainPingWritePlan,
+    bool debugEffectMaskGreen) {
     auto& writtenRTs = ctx.writtenRTs;
     auto& current = cur.current;
     auto& currentRtName = cur.currentRtName;
@@ -5116,9 +5474,11 @@ void SceneRenderer::finalizeEffectPassDrawCtx(
     auto& effectEncMotionDst = cur.effectEncMotionDst;
     auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
     auto& effectBindings = cur.effectBindings;
-    auto& nextPing = cur.nextPing;
-    auto& pingTexA = cur.pingTexA;
-    auto& pingTexB = cur.pingTexB;
+    auto endEffectEncoder = [&](EncoderBreakReason reason) {
+        if (!effectEnc) return;
+        [effectEnc endEncoding];
+        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
+    };
     auto& nextDistortPing = cur.nextDistortPing;
     auto& distortTexA = cur.distortTexA;
     auto& distortTexB = cur.distortTexB;
@@ -5132,11 +5492,10 @@ void SceneRenderer::finalizeEffectPassDrawCtx(
                                           std::optional<MTLScissorRect> scissor) {
         drawEffectMaskDebugOverlayCtx(ctx, debugEffectMaskGreen, dstRef, p, slots, combos, scissor);
     };
-    auto toggleNextPing = [&]() { nextPing = (nextPing == pingTexA) ? pingTexB : pingTexA; };
     auto toggleNextTextEffectPing = [&]() { nextTextEffectPing = (nextTextEffectPing == textEffectPingTexA) ? textEffectPingTexB : textEffectPingTexA; };
     auto toggleNextDistortPing = [&]() { nextDistortPing = (nextDistortPing == distortTexA) ? distortTexB : distortTexA; };
         if (debugEffectMaskGreen && effectEnc) {
-            [effectEnc endEncoding];
+            endEffectEncoder(EncoderBreakReason::Debug);
 	            effectEnc = nil;
 	            effectEncDst = nil;
 	            effectEncMotionDst = nil;
@@ -5155,9 +5514,15 @@ void SceneRenderer::finalizeEffectPassDrawCtx(
 		            currentMotion = nil;
 	            currentMotionCoverage = nil;
 	            currentMotionPrefersReactiveMask = false;
-            if (distortionEligible) toggleNextDistortPing();
-            else if (useTextEffectLocalPingForPass) toggleNextTextEffectPing();
-            else toggleNextPing();
+            if (!framebufferFetchInPlace) {
+                if (distortionEligible) toggleNextDistortPing();
+                else if (useTextEffectLocalPingForPass) toggleNextTextEffectPing();
+                else if (mainPingWritePlan &&
+                         !cur.mainPing.commitImplicitWrite(*mainPingWritePlan)) {
+                    sLog.error("[MainPingCursor] invalid fallback commit obj=", obj.id,
+                               " shader=", pass.shaderName);
+                }
+            }
         }
         drawPassIndex++;
 }
@@ -5181,6 +5546,24 @@ void SceneRenderer::resolveEffectPassBindingsCtx(
     auto& frameStats = ctx.frameStats;
     const float timeSeconds = ctx.timeSeconds;
     auto& current = cur.current;
+    auto& effectEnc = cur.effectEnc;
+    auto& effectEncDst = cur.effectEncDst;
+    auto& effectEncMotionDst = cur.effectEncMotionDst;
+    auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
+    auto& effectBindings = cur.effectBindings;
+    auto prepareMaskGeneratorEncoder = [&]() {
+        if (effectEnc) {
+            [effectEnc endEncoding];
+            ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect,
+                                               EncoderBreakReason::MaskBoundary);
+            effectEnc = nil;
+            effectEncDst = nil;
+            effectEncMotionDst = nil;
+            effectEncMotionCoverageDst = nil;
+            effectBindings.reset();
+        }
+        endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
+    };
     static const bool kMediaDebug = envFlag("SCENE_MEDIA_DEBUG", false);
     auto mediaTextureContext = [&](const char* stage, const ScenePass& p, int slot) -> std::string {
         if (!kMediaDebug) return std::string();
@@ -5246,20 +5629,29 @@ void SceneRenderer::resolveEffectPassBindingsCtx(
                 // on-demand generate mask RT
                 const std::string key = tbName;
                 if (!generatedMasks.contains(key)) {
-                    generatedMasks.insert(key);
-
-                    Metal::ShaderKind mk = pickMaskShaderKind();
-
                     id<MTLTexture> dstMask = m_rts.getTexture(tbName);
-                    if (!dstMask) {
+                    if (!dstMask || !maskSource) {
                         continue;
                     }
+                    Metal::ShaderKind mk = pickMaskShaderKind();
+                    // drawFullscreen() owns a standalone render pass. Close any
+                    // reusable effect/scene pass before asking Metal for it.
+                    prepareMaskGeneratorEncoder();
                     std::array<id<MTLTexture>, 16> mslots = {maskSource, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
                     const FragmentUniforms mu{timeSeconds, vector_float2{(float)dstMask.width, (float)dstMask.height}, sceneMaskFlipYDefaultOn(),
                                               vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-                    drawFullscreen(cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled, mu, std::nullopt, false, false, std::nullopt, "maskGen");
+                    const bool generated = drawFullscreen(
+                        cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled,
+                        mu, std::nullopt, false, false, std::nullopt, "maskGen",
+                        &ctx.encoderBoundaryStats, StandaloneEncoderSource::Mask);
+                    if (!generated) {
+                        continue;
+                    }
+                    generatedMasks.insert(key);
                     frameStats.renderEncoders++;
                     frameStats.maskEncoders++;
+                    ctx.encoderBoundaryStats.noteLegacyStandalone(
+                        StandaloneEncoderSource::Mask);
                 }
 
                 texSlots[tb.index] = m_rts.getTexture(tbName);
@@ -5296,20 +5688,27 @@ void SceneRenderer::resolveEffectPassBindingsCtx(
 
                 const std::string key = name;
                 if (!generatedMasks.contains(key)) {
-                    generatedMasks.insert(key);
-
-                    Metal::ShaderKind mk = pickMaskShaderKind();
-
                     id<MTLTexture> dstMask = m_rts.getTexture(name);
-                    if (!dstMask) {
+                    if (!dstMask || !maskSource) {
                         continue;
                     }
+                    Metal::ShaderKind mk = pickMaskShaderKind();
+                    prepareMaskGeneratorEncoder();
                     std::array<id<MTLTexture>, 16> mslots = {maskSource, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
                     const FragmentUniforms mu{timeSeconds, vector_float2{(float)dstMask.width, (float)dstMask.height}, sceneMaskFlipYDefaultOn(),
                                               vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-                    drawFullscreen(cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled, mu, std::nullopt, false, false, std::nullopt, "maskGen");
+                    const bool generated = drawFullscreen(
+                        cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled,
+                        mu, std::nullopt, false, false, std::nullopt, "maskGen",
+                        &ctx.encoderBoundaryStats, StandaloneEncoderSource::Mask);
+                    if (!generated) {
+                        continue;
+                    }
+                    generatedMasks.insert(key);
                     frameStats.renderEncoders++;
                     frameStats.maskEncoders++;
+                    ctx.encoderBoundaryStats.noteLegacyStandalone(
+                        StandaloneEncoderSource::Mask);
                 }
                 texSlots[slot] = m_rts.getTexture(name);
                 texNames[slot] = name;
@@ -5459,7 +5858,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     };
 
     // -- Wrap utility methods as lambdas for code compatibility --
-    auto endSceneEncoder = [&]() { endSceneEncoderCtx(ctx); };
+    auto endSceneEncoder = [&](EncoderBreakReason reason) {
+        endSceneEncoderCtx(ctx, reason);
+    };
     auto invalidateFullPingPongSync = [&]() { invalidateFullPingPongSyncCtx(ctx); };
     auto ensureSceneEncoder = [&](const ScenePass& pass,
                                   id<MTLTexture> dst,
@@ -5741,8 +6142,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         envFlag("SCENE_TEXT_EFFECT_LOCAL_RT", true);
     static const bool kTextEffectLocalRTTrace =
         envFlag("SCENE_TEXT_EFFECT_LOCAL_RT_TRACE", false);
+    static const bool kTextEffectPrimeFuse =
+        envFlag("SCENE_TEXT_EFFECT_PRIME_FUSE", true);
     auto& textEffectLocalRTActive = cur.textEffectLocalRTActive;  // ping-pong cursor field-group
-    auto& nextPing = cur.nextPing;
     auto& pingTexA = cur.pingTexA;
     auto& pingTexB = cur.pingTexB;
     auto& nextTextEffectPing = cur.nextTextEffectPing;
@@ -5751,9 +6153,13 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     auto& nextDistortPing = cur.nextDistortPing;
     auto& distortTexA = cur.distortTexA;
     auto& distortTexB = cur.distortTexB;
+    std::array<bool, 2> mainPingSidesRequested{false, false};
 
-    auto toggleNextPing = [&]() {
-        nextPing = (nextPing == pingTexA) ? pingTexB : pingTexA;
+    auto commitMainPingWrite = [&](const MainPingWritePlan& plan, const ScenePass& pass) {
+        if (!cur.mainPing.commitImplicitWrite(plan)) {
+            sLog.error("[MainPingCursor] invalid commit obj=", obj.id,
+                       " shader=", pass.shaderName);
+        }
     };
     auto toggleNextTextEffectPing = [&]() {
         nextTextEffectPing = (nextTextEffectPing == textEffectPingTexA) ? textEffectPingTexB : textEffectPingTexA;
@@ -6701,41 +7107,89 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                      " flowPass=", anyFlowMaskedRtScalePass ? 1 : 0);
         }
     }
-    auto ensureMainPingTargets = [&]() -> bool {
-        if (pingTexA && pingTexB) return true;
-        const RenderTargetExtent extent{
-            .physical = {scaledW, scaledH},
-            .logical = {objW, objH},
-            .domain = (scaledW < objW || scaledH < objH)
-                ? RenderResolutionDomain::ObjectInternal
-                : RenderResolutionDomain::AuthoredExact,
-            .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-            .resolutionEpoch = ctx.resolution.epoch,
-        };
-        m_rts.configureExtent(pingA, extent);
-        m_rts.configureExtent(pingB, extent);
-        // Phase 3.6a tree-clipping fix: shaders (foliagesway / shake /
-        // bloom) compute UV offset as displacement_px / g_TextureNResolution.
-        // Reporting the half-res GPU size would double the UV offset and
-        // cause the tree's sway to overshoot its RT bounds, clipping
-        // pixels off at certain animation phases. configureExtent publishes
-        // authored/logical dimensions together with physical storage, so
-        // shader displacement math never observes a half-updated contract.
-        pingTexA = m_rts.getTexture(pingA);
-        pingTexB = m_rts.getTexture(pingB);
-        nextPing = pingTexA;
-        if (resolutionPolicyRequested && pingTexA && pingTexB) {
+    const RenderTargetExtent mainPingExtent{
+        .physical = {scaledW, scaledH},
+        .logical = {objW, objH},
+        .domain = (scaledW < objW || scaledH < objH)
+            ? RenderResolutionDomain::ObjectInternal
+            : RenderResolutionDomain::AuthoredExact,
+        .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
+        .resolutionEpoch = ctx.resolution.epoch,
+    };
+    auto mainPingName = [&](MainPingSide side) -> const std::string& {
+        return side == MainPingSide::A ? pingA : pingB;
+    };
+    auto mainPingTexture = [&](MainPingSide side) -> id<MTLTexture> {
+        return side == MainPingSide::A ? pingTexA : pingTexB;
+    };
+    auto configureMainPingExtents = [&]() {
+        // Publish the authored/logical contract for both names together. This
+        // preserves displacement-in-pixels shader semantics on scaled storage,
+        // and lets another object resolve the sibling by name before this
+        // cursor needs it. Only getTexture below is side-lazy.
+        m_rts.configureExtent(pingA, mainPingExtent);
+        m_rts.configureExtent(pingB, mainPingExtent);
+    };
+    auto recordMainPingSide = [&](MainPingSide side) {
+        const std::size_t sideIndex = side == MainPingSide::A ? 0u : 1u;
+        if (mainPingSidesRequested[sideIndex]) return;
+        mainPingSidesRequested[sideIndex] = true;
+        frameStats.mainPingSidesRequested++;
+        frameStats.mainPingRequestedPixels +=
+            (long long)scaledW * (long long)scaledH;
+        if (side == MainPingSide::A) frameStats.mainPingSideARequests++;
+        else frameStats.mainPingSideBRequests++;
+
+        if (!resolutionPolicyRequested) return;
+        frameStats.objectInternalRtSides++;
+        frameStats.objectInternalLogicalPixels +=
+            (long long)objW * (long long)objH;
+        frameStats.objectInternalPhysicalPixels +=
+            (long long)scaledW * (long long)scaledH;
+        if (resolutionScaleApplied) {
+            frameStats.objectInternalRtScaledSides++;
+            if (objUsesFileMask) frameStats.objectInternalRtMaskedSides++;
+        }
+        if (mainPingSidesRequested[0] && mainPingSidesRequested[1]) {
             frameStats.objectInternalRtPairs++;
-            frameStats.objectInternalLogicalPixels +=
-                (long long)objW * (long long)objH * 2;
-            frameStats.objectInternalPhysicalPixels +=
-                (long long)scaledW * (long long)scaledH * 2;
             if (resolutionScaleApplied) {
                 frameStats.objectInternalRtScaledPairs++;
                 if (objUsesFileMask) frameStats.objectInternalRtMaskedPairs++;
             }
         }
-        return pingTexA && pingTexB;
+    };
+    auto ensureMainPingSide = [&](MainPingSide side) -> id<MTLTexture> {
+        if (id<MTLTexture> existing = mainPingTexture(side)) {
+            recordMainPingSide(side);
+            return existing;
+        }
+        configureMainPingExtents();
+        if (side == MainPingSide::A) {
+            pingTexA = m_rts.getTexture(pingA);
+        } else {
+            pingTexB = m_rts.getTexture(pingB);
+        }
+        id<MTLTexture> texture = mainPingTexture(side);
+        if (texture) recordMainPingSide(side);
+        return texture;
+    };
+    auto ensureMainPingPair = [&]() -> bool {
+        id<MTLTexture> a = ensureMainPingSide(MainPingSide::A);
+        id<MTLTexture> b = ensureMainPingSide(MainPingSide::B);
+        return a && b;
+    };
+    auto ensureMainPingWritePlan = [&](const MainPingWritePlan& plan) -> id<MTLTexture> {
+        switch (plan.ensure) {
+            case MainPingEnsure::A:
+                return ensureMainPingSide(MainPingSide::A);
+            case MainPingEnsure::B:
+                return ensureMainPingSide(MainPingSide::B);
+            case MainPingEnsure::Both:
+            default:
+                return ensureMainPingPair()
+                    ? mainPingTexture(plan.destination)
+                    : nil;
+        }
     };
     auto ensureTextEffectPingTargets = [&]() -> bool {
         return ensureTextEffectPingTargetsCtx(ctx, obj, cur);
@@ -6799,8 +7253,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     }
     const bool lazyImagePingRts =
         ctx.lazyImagePingRtsEnabled && envFlag("SCENE_LAZY_IMAGE_PING_RTS", true);
+    const bool lazyMainPingSides = lazyMainPingSideMaterializationEnabled(
+        lazyImagePingRts, envFlag("SCENE_LAZY_IMAGE_PING_SIDES", true));
     if (!lazyImagePingRts) {
-        ensureMainPingTargets();
+        ensureMainPingPair();
         ensureDistortPingTargets();
     }
     if (!current) {
@@ -7962,9 +8418,15 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                  " current=", current ? 1 : 0);
     }
 
-    if (!skipMaterialAndEffects) {
-        // Close scene encoder before starting this object's material/effect work.
-        endSceneEncoder();
+    // Keep the shared scene encoder open until this object actually creates a
+    // local material/effect encoder.  Static material-cache hits with no local
+    // effects can then composite directly through the existing scene encoder
+    // instead of paying a close/reopen pair. Every local encoder creation below
+    // retains an explicit on-demand boundary.
+    static const bool kOnDemandObjectLocalEncoder =
+        envFlag("SCENE_ON_DEMAND_OBJECT_LOCAL_ENCODER", true);
+    if (!kOnDemandObjectLocalEncoder && !skipMaterialAndEffects) {
+        endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
     }
     frameStats.totalObjects++;
 
@@ -8031,7 +8493,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     }
 
     if (!skipMaterialAndEffects && !skipUnusedPing) {
-        ensureMainPingTargets();
+        if (lazyMainPingSides) {
+            ensureMainPingSide(MainPingSide::A);
+        } else {
+            ensureMainPingPair();
+        }
     }
     if (!skipMaterialAndEffects &&
         kTextEffectLocalRT &&
@@ -8048,7 +8514,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             flushPendingColorBlendBatch();
         }
 
-        id<MTLTexture> textSceneSource = full ? full : fullPrimary;
+        id<MTLTexture> textSceneAttachment = full ? full : fullPrimary;
+        const std::string textSceneAttachmentName = full
+            ? fullRtName
+            : std::string("_rt_FullFrameBuffer");
+        id<MTLTexture> textSceneSource = sampleableSceneTextureCtx(
+            ctx, textSceneAttachment, textSceneAttachmentName);
         const std::string textBaseName = "_rt_textEffectBase_" + std::to_string(obj.id);
         scene.rts.create(textBaseName);
         m_rts.configureExtent(
@@ -8064,17 +8535,6 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             });
         id<MTLTexture> textBase = m_rts.getTexture(textBaseName);
         if (textBase != nil && textSceneSource != nil) {
-            // WE primes text effect RTs with the scene RGB under the text box,
-            // but alpha is cleared to zero before glyphs/effects write into it.
-            primeComposeLayerFromSceneCtx(ctx,
-                                          textSceneSource,
-                                          textBase,
-                                          glm::vec2(left, top),
-                                          glm::vec2(std::abs(scaledSceneSize.x),
-                                                    std::abs(scaledSceneSize.y)),
-                                          std::nullopt,
-                                          true);
-
             ScenePass textPass;
             textPass.shaderName = "genericimage2";
             textPass.type = PassType::Material;
@@ -8110,18 +8570,58 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 makeWEQuadVertex(glm::vec3(x1, y1, 0.0f), 1.0f, 1.0f),
             };
 
-            const bool drewTextBase = drawWEFullscreen(
-                cmd, assets, scene, textPass, textBase,
-                textSlots, &textNames, textSamplers, textCombos,
-                std::optional<uint8_t>((uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent),
-                objectAlpha, objectColor4,
-                std::nullopt, std::nullopt, std::nullopt,
-                std::nullopt, std::nullopt, std::nullopt,
-                WEQuadSpace::Copy, textVerts,
-                true, false, timeSeconds);
+            endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
+            // WE primes text effect RTs with the scene RGB under the text box,
+            // but alpha is cleared to zero before glyphs/effects write into it.
+            // The glyph pass targets the same attachment and never samples it,
+            // so it can continue inside the prime render pass without a
+            // store/load boundary.  The switch keeps a same-binary rollback.
+            id<MTLRenderCommandEncoder> textPrimeEncoder =
+                primeComposeLayerFromSceneCtx(
+                    ctx,
+                    textSceneSource,
+                    textBase,
+                    glm::vec2(left, top),
+                    glm::vec2(std::abs(scaledSceneSize.x),
+                              std::abs(scaledSceneSize.y)),
+                    std::nullopt,
+                    true,
+                    kTextEffectPrimeFuse);
+            bool drewTextBase = false;
+            if (textPrimeEncoder) {
+                textPrimeEncoder.label = @"composeLayerPrime+textGlyph";
+                EncoderBindings textBindings;
+                textBindings.reset();
+                drewTextBase = drawWEFullscreenIntoEncoder(
+                    textPrimeEncoder, assets, scene, textPass, textBase,
+                    textSlots, &textNames, textSamplers, textCombos,
+                    std::optional<uint8_t>((uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent),
+                    objectAlpha, objectColor4,
+                    std::nullopt, std::nullopt, std::nullopt,
+                    std::nullopt, std::nullopt, std::nullopt,
+                    WEQuadSpace::Copy, textVerts, timeSeconds, &textBindings);
+                [textPrimeEncoder endEncoding];
+                ctx.encoderBoundaryStats.noteStandaloneClose(
+                    StandaloneEncoderSource::Compose);
+            } else {
+                drewTextBase = drawWEFullscreen(
+                    cmd, assets, scene, textPass, textBase,
+                    textSlots, &textNames, textSamplers, textCombos,
+                    std::optional<uint8_t>((uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent),
+                    objectAlpha, objectColor4,
+                    std::nullopt, std::nullopt, std::nullopt,
+                    std::nullopt, std::nullopt, std::nullopt,
+                    WEQuadSpace::Copy, textVerts,
+                    true, false, timeSeconds,
+                    &ctx.encoderBoundaryStats, StandaloneEncoderSource::Text);
+            }
             if (drewTextBase) {
-                frameStats.renderEncoders++;
-                frameStats.materialEncoders++;
+                if (!textPrimeEncoder) {
+                    frameStats.materialEncoders++;
+                    frameStats.renderEncoders++;
+                    ctx.encoderBoundaryStats.noteLegacyStandalone(
+                        StandaloneEncoderSource::Text);
+                }
                 writtenRTs.insert((__bridge const void*)textBase);
                 current = textBase;
                 currentRtName = textBaseName;
@@ -8171,6 +8671,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     auto& effectEncMotionDst = cur.effectEncMotionDst;
     auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
     auto& effectBindings = cur.effectBindings;
+    auto endEffectEncoder = [&](EncoderBreakReason reason) {
+        if (!effectEnc) return;
+        [effectEnc endEncoding];
+        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
+    };
     const bool localShaderMotionBaseEnabled =
         ctx.shaderMotionOutputEnabled &&
         ctx.temporalMotionTexture != nil &&
@@ -8259,12 +8764,16 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        endSceneEncoder(EncoderBreakReason::MotionBoundary);
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
         if (!enc) return;
         enc.label = @"shaderMotionLocalClear";
         frameStats.renderEncoders++;
         frameStats.otherEncoders++;
+        ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+        ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
         [enc endEncoding];
+        ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
     };
 
     auto clearLocalMotionCoverageTexture = [&](id<MTLTexture> coverageTexture) {
@@ -8274,13 +8783,16 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-        endSceneEncoder();
+        endSceneEncoder(EncoderBreakReason::MotionBoundary);
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
         if (!enc) return;
         enc.label = @"shaderMotionCoverageClear";
         frameStats.renderEncoders++;
 	        frameStats.otherEncoders++;
+	        ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+	        ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
 	        [enc endEncoding];
+	        ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
 	    };
 	    auto coverageModeForTexture = [](id<MTLTexture> coverageTexture) -> float {
 	        if (!coverageTexture) return 0.0f;
@@ -8374,12 +8886,17 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	            crp.colorAttachments[0].loadAction = MTLLoadActionClear;
 	            crp.colorAttachments[0].storeAction = MTLStoreActionStore;
 	            crp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+	            endSceneEncoder(EncoderBreakReason::MotionBoundary);
 		            id<MTLRenderCommandEncoder> cenc = [cmd renderCommandEncoderWithDescriptor:crp];
 		            if (!cenc) return false;
 		            cenc.label = @"shaderMotionCoverageComposite";
-		            frameStats.shaderMotionCoverageComposites++;
-		            frameStats.renderEncoders++;
-		            frameStats.otherEncoders++;
+	            frameStats.shaderMotionCoverageComposites++;
+	            frameStats.renderEncoders++;
+	            frameStats.otherEncoders++;
+	            ctx.encoderBoundaryStats.noteLegacyStandalone(
+	                StandaloneEncoderSource::Motion);
+	            ctx.encoderBoundaryStats.noteStandaloneOpen(
+	                StandaloneEncoderSource::Motion);
 	            const std::optional<MTLScissorRect> clampedCoverageScissor =
 	                coverageScissor.has_value()
 	                    ? clampScissorRect(*coverageScissor, coverageTarget.width, coverageTarget.height)
@@ -8411,6 +8928,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	            [cenc setFragmentSamplerState:m_samplerClamp atIndex:0];
 	            [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 	            [cenc endEncoding];
+	            ctx.encoderBoundaryStats.noteStandaloneClose(
+	                StandaloneEncoderSource::Motion);
 	            if (envFlag("SCENE_SHADER_MOTION_TRACE", false) && dumpName) {
 	                sLog.out("[WE-Motion] local_coverage_composite obj=", obj.id,
 	                         " name=", obj.name,
@@ -8463,12 +8982,17 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 		            rrp.colorAttachments[0].texture = reactiveTarget;
 		            rrp.colorAttachments[0].loadAction = MTLLoadActionLoad;
 		            rrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		            endSceneEncoder(EncoderBreakReason::MotionBoundary);
 			            id<MTLRenderCommandEncoder> renc = [cmd renderCommandEncoderWithDescriptor:rrp];
 			            if (!renc) return false;
 			            renc.label = @"shaderMotionReactiveComposite";
-			            frameStats.shaderMotionReactiveComposites++;
-			            frameStats.renderEncoders++;
-			            frameStats.otherEncoders++;
+	            frameStats.shaderMotionReactiveComposites++;
+	            frameStats.renderEncoders++;
+	            frameStats.otherEncoders++;
+	            ctx.encoderBoundaryStats.noteLegacyStandalone(
+	                StandaloneEncoderSource::Motion);
+	            ctx.encoderBoundaryStats.noteStandaloneOpen(
+	                StandaloneEncoderSource::Motion);
 		            bindViewportAndScissor(renc, reactiveTarget, targetScissor, nullptr);
 		            [renc setRenderPipelineState:coveragePso];
 		            [renc setVertexBytes:reactiveVertices.data()
@@ -8490,7 +9014,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 		            [renc setFragmentTexture:coverageSource atIndex:0];
 		            [renc setFragmentSamplerState:m_samplerClamp atIndex:0];
 		            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-		            [renc endEncoding];
+	            [renc endEncoding];
+	            ctx.encoderBoundaryStats.noteStandaloneClose(
+	                StandaloneEncoderSource::Motion);
 		            if (envFlag("SCENE_SHADER_MOTION_TRACE", false) && dumpName) {
 		                sLog.out("[WE-Motion] local_reactive_composite obj=", obj.id,
 		                         " name=", obj.name,
@@ -8528,7 +9054,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             composeLayer.hasMotionOutput = false;
         }
         if (!composeLayer.motionTextureCleared && !deferComposeMotionClear) {
-            endSceneEncoder();
+            endSceneEncoder(EncoderBreakReason::MotionBoundary);
             clearLocalMotionTexture(motionTexture);
             composeLayer.motionTextureCleared = true;
         }
@@ -8839,7 +9365,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 return true;
             }
 
-	            endSceneEncoder();
+	            endSceneEncoder(EncoderBreakReason::MotionBoundary);
 	            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	            rp.colorAttachments[0].texture = motionTarget;
 	            const bool clearTemporalMotionOnThisPass =
@@ -8865,6 +9391,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	            }
 	            frameStats.renderEncoders++;
 	            frameStats.otherEncoders++;
+	            ctx.encoderBoundaryStats.noteLegacyStandalone(
+	                StandaloneEncoderSource::Motion);
+	            ctx.encoderBoundaryStats.noteStandaloneOpen(
+	                StandaloneEncoderSource::Motion);
             bindViewportAndScissor(enc, motionTarget, motionScissor, nullptr);
             [enc setRenderPipelineState:pso];
 	            [enc setVertexBytes:motionCopyVertices.data()
@@ -8877,7 +9407,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             [enc setFragmentTexture:(useCoverageMask ? localCoverage : localMotion) atIndex:1];
 	            [enc setFragmentSamplerState:m_samplerClamp atIndex:0];
 	            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-		            [enc endEncoding];
+	            [enc endEncoding];
+	            ctx.encoderBoundaryStats.noteStandaloneClose(
+	                StandaloneEncoderSource::Motion);
 		            if (clearTemporalMotionOnThisPass) {
 		                ctx.temporalMotionTextureNeedsClear = false;
 		            }
@@ -8907,6 +9439,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                        frameStats.shaderMotionCoverageComposites++;
 	                        frameStats.renderEncoders++;
                         frameStats.otherEncoders++;
+	                        ctx.encoderBoundaryStats.noteLegacyStandalone(
+	                            StandaloneEncoderSource::Motion);
+	                        ctx.encoderBoundaryStats.noteStandaloneOpen(
+	                            StandaloneEncoderSource::Motion);
                         bindViewportAndScissor(cenc, composeCoverageTarget, motionScissor, nullptr);
                         [cenc setRenderPipelineState:coveragePso];
                         [cenc setVertexBytes:motionCopyVertices.data()
@@ -8919,7 +9455,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                         [cenc setFragmentTexture:localCoverage atIndex:0];
                         [cenc setFragmentSamplerState:m_samplerClamp atIndex:0];
                         [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                        [cenc endEncoding];
+	                        [cenc endEncoding];
+	                        ctx.encoderBoundaryStats.noteStandaloneClose(
+	                            StandaloneEncoderSource::Motion);
                         if (ctx.activeComposeLayer.has_value()) {
                             ctx.activeComposeLayer->hasMotionCoverage = true;
                         }
@@ -8990,7 +9528,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     if (!skipMaterialAndEffects && materialPrepassCacheEnabled && obj.materialPasses.size() == 1 &&
         (obj.puppetController == nullptr || puppetTexturePrepassCacheSafe) &&
         !obj.textLayer && !puppetAlbedoRendered && !obj.alphaAnimation.has_value() &&
-        current && pingTexA && pingTexB) {
+        current && pingTexA) {
         const ScenePass &pass = obj.materialPasses[0];
         const PreparedObjectFacts* preparedFacts =
             kPreparedPassBindings ? preparedObjectFactsFor(obj) : nullptr;
@@ -9053,8 +9591,14 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             const auto &effectPass = obj.effectPasses[effectPassIndex];
             if (!scenePassEffectVisible(effectPass))
                 continue;
-            if (effectPass.type == PassType::Swap)
+            if (effectPass.type == PassType::Swap) {
+                // Even one authored Swap can redirect the following implicit
+                // write back into ping A and overwrite a material cache stored
+                // there. Conservatively select the independent stable cache;
+                // simulating full parity here is not worth a false-safe hit.
+                effectsKeepPingAStable = false;
                 continue;
+            }
             if (deferredFinalSceneEffectIndex.has_value() && effectPassIndex == *deferredFinalSceneEffectIndex) {
                 continue;
             }
@@ -9310,7 +9854,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                         !obj.materialPasses.back().target.has_value() &&
                         obj.materialPasses.back().shaderName.rfind("genericimage", 0) == 0;
                     maskSource = current;
-                    nextPing = materialPrepassCacheUseStableDst ? pingTexA : pingTexB;
+                    cur.mainPing.restoreCacheHit(
+                        materialPrepassCacheUseStableDst
+                            ? MainPingCachePlacement::StableExternal
+                            : MainPingCachePlacement::SideA);
                     drawPassIndex += (int)obj.materialPasses.size();
                     writtenRTs.insert((__bridge const void *)current);
                 } else {
@@ -9333,6 +9880,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         id<MTLTexture> materialEncMotionDst = nil;
         id<MTLTexture> materialEncMotionCoverageDst = nil;
         EncoderBindings materialBindings;
+        auto endMaterialEncoder = [&](EncoderBreakReason reason) {
+            if (!materialEnc) return;
+            [materialEnc endEncoding];
+            ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Material, reason);
+        };
         for (const auto &pass : obj.materialPasses) {
             std::array<id<MTLTexture>, 16> texSlots = {nil, nil, nil, nil, nil, nil, nil, nil,
                                                        nil, nil, nil, nil, nil, nil, nil, nil};
@@ -9386,17 +9938,28 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 !pass.target.has_value() &&
                 !useMaterialCacheDstForPass &&
                 ensureTextEffectPingTargets();
+            const bool useMainPingForPass =
+                !pass.target.has_value() &&
+                !useMaterialCacheDstForPass &&
+                !useTextEffectLocalPingForPass;
+            const std::optional<MainPingWritePlan> mainPingWritePlan =
+                useMainPingForPass
+                    ? std::optional<MainPingWritePlan>(
+                          cur.mainPing.prepareImplicitWrite(lazyMainPingSides))
+                    : std::nullopt;
+            id<MTLTexture> mainPingDst =
+                mainPingWritePlan ? ensureMainPingWritePlan(*mainPingWritePlan) : nil;
             const std::string dstName = pass.target.has_value()
                                             ? *pass.target
                                             : (useMaterialCacheDstForPass ? materialPrepassCacheDstName
                                                                           : (useTextEffectLocalPingForPass
                                                                                  ? textEffectPingNameFor(nextTextEffectPing)
-                                                                                 : ((nextPing == pingTexA) ? pingA : pingB)));
+                                                                                 : mainPingName(mainPingWritePlan->destination)));
             id<MTLTexture> dst = pass.target.has_value()
                                      ? m_rts.getTexture(*pass.target)
                                      : (useMaterialCacheDstForPass
                                             ? materialPrepassCacheDst
-                                            : (useTextEffectLocalPingForPass ? nextTextEffectPing : nextPing));
+                                            : (useTextEffectLocalPingForPass ? nextTextEffectPing : mainPingDst));
 
             const auto mask = comboMaskForPass(pass);
             const bool applyBaseTexturePlacement = useBaseTexturePlacement && (texSlots[0] == baseTexture);
@@ -9537,8 +10100,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                     materialEncMotionCoverageDst != wantedMaterialMotionCoverageDst) {
                     Metal::OptionalSignpostScope spMaterialEncoder(signpostProfile,
                                                                    "image.material_encoder");
-                    if (materialEnc)
-                        [materialEnc endEncoding];
+                    if (materialEnc) {
+                        const EncoderBreakReason reason = materialEncDst != dst
+                            ? EncoderBreakReason::ColorAttachment
+                            : EncoderBreakReason::MrtAttachments;
+                        endMaterialEncoder(reason);
+                    }
                     materialEncDst = dst;
                     materialEncMotionDst = wantedMaterialMotionDst;
                     materialEncMotionCoverageDst = wantedMaterialMotionCoverageDst;
@@ -9562,11 +10129,15 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                         rp.colorAttachments[2].storeAction = MTLStoreActionStore;
                         rp.colorAttachments[2].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                     }
+                    endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
                     materialEnc = [cmd renderCommandEncoderWithDescriptor:rp];
                     materialEnc.label = @"materialEnc";
                     materialBindings.reset();
                     frameStats.renderEncoders++;
                     frameStats.materialEncoders++;
+                    if (materialEnc) {
+                        ctx.encoderBoundaryStats.noteOpen(TrackedEncoderKind::Material);
+                    }
                 }
 
                 const WEQuadSpace materialQuadSpace = (drawPassIndex == 0) ? WEQuadSpace::Copy : WEQuadSpace::Pass;
@@ -9632,8 +10203,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                     materialEncDst != dst ||
                     materialEncMotionDst != nil ||
                     materialEncMotionCoverageDst != nil) {
-                    if (materialEnc)
-                        [materialEnc endEncoding];
+                    if (materialEnc) {
+                        const EncoderBreakReason reason = materialEncDst != dst
+                            ? EncoderBreakReason::ColorAttachment
+                            : EncoderBreakReason::MrtAttachments;
+                        endMaterialEncoder(reason);
+                    }
                     materialEncDst = dst;
                     materialEncMotionDst = nil;
                     materialEncMotionCoverageDst = nil;
@@ -9643,11 +10218,15 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                     rp.colorAttachments[0].loadAction = dstWritten ? MTLLoadActionLoad : MTLLoadActionClear;
                     rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
                     materialEnc = [cmd renderCommandEncoderWithDescriptor:rp];
                     materialEnc.label = @"materialEnc";
                     materialBindings.reset();
                     frameStats.renderEncoders++;
                     frameStats.materialEncoders++;
+                    if (materialEnc) {
+                        ctx.encoderBoundaryStats.noteOpen(TrackedEncoderKind::Material);
+                    }
                 }
 
                 drawFullscreenIntoEncoder(materialEnc, dst, texSlots, kind, mask, blend, u, std::nullopt,
@@ -9664,7 +10243,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 pass.shaderName.rfind("genericimage", 0) == 0;
             if (dumpObjectRt) {
                 if (materialEnc) {
-                    [materialEnc endEncoding];
+                    endMaterialEncoder(EncoderBreakReason::Debug);
                     materialEnc = nil;
                     materialEncDst = nil;
                     materialEncMotionDst = nil;
@@ -9679,14 +10258,17 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             if (!pass.target.has_value() && !useMaterialCacheDstForPass) {
                 if (useTextEffectLocalPingForPass) {
                     toggleNextTextEffectPing();
+                } else if (mainPingWritePlan && mainPingDst && dst == mainPingDst) {
+                    commitMainPingWrite(*mainPingWritePlan, pass);
                 } else {
-                    toggleNextPing();
+                    sLog.error("[MainPingCursor] invalid material write commit obj=", obj.id,
+                               " shader=", pass.shaderName);
                 }
             }
         }
 
         if (materialEnc) {
-            [materialEnc endEncoding];
+            endMaterialEncoder(EncoderBreakReason::ScopeComplete);
         }
 
         // Update shared state after material passes.
@@ -9946,6 +10528,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                     const NSUInteger byteCount = tileCount * sizeof(DeferredFinalLocalRoiTileBounds);
                     id<MTLBuffer> tileBuf = [m_device newBufferWithLength:byteCount
                                                                    options:MTLResourceStorageModeShared];
+                    if (tileBuf) {
+                        endSceneEncoder(EncoderBreakReason::Probe);
+                    }
                     id<MTLComputeCommandEncoder> compute = tileBuf ? [cmd computeCommandEncoder] : nil;
                     if (compute) {
                         DeferredFinalLocalRoiGpuParams params;
@@ -10049,6 +10634,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                                        options:MTLResourceStorageModeShared];
             if (!buf) return false;
 
+            endSceneEncoder(EncoderBreakReason::Probe);
             id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
             if (!blit) return false;
             [blit copyFromTexture:localRT
@@ -10585,6 +11171,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 probeEligible ? probeModeReason : probeRejectReason,
                 probeEffectPasses, pixelPasses);
             if (probeEligible) {
+                // The probe creates a compute encoder.  With on-demand
+                // object-local boundaries the shared scene render encoder may
+                // still be live here (notably on material-cache hits), so end
+                // it only when the diagnostic probe will actually run.
+                endSceneEncoder(EncoderBreakReason::Probe);
                 effectJndProbeInputEncoded = m_effectInputJndProbe->encode(
                     cmd, current, obj.id, obj.name, ctx.frameIndex,
                     EffectInputJndProbe::Stage::Input);
@@ -10607,7 +11198,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         if (pass.type == PassType::Swap) {
             traceEffectPass(effectPassIndex, pass, "swap");
             // swap：仅改变 pingpong 的下一输出槽位（不渲染）
-            toggleNextPing();
+            cur.mainPing.applySwap();
             continue;
         }
         std::array<id<MTLTexture>, 16> texSlots = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
@@ -10636,13 +11227,34 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             !pass.target.has_value() &&
             !distortionEligible &&
             ensureTextEffectPingTargets();
+        const bool shapeQuadDirectScenePass =
+            shapeQuadPointClipVertices.has_value() &&
+            obj.materialPasses.empty() &&
+            !pass.target.has_value() &&
+            !pass.source.has_value() &&
+            passComboEnabled(pass, "DIRECTDRAW") &&
+            full != nil;
+        const bool useMainPingForPass =
+            !pass.target.has_value() &&
+            !distortionEligible &&
+            !useTextEffectLocalPingForPass &&
+            !shapeQuadDirectScenePass;
+        std::optional<MainPingWritePlan> mainPingWritePlan =
+            useMainPingForPass
+                ? std::optional<MainPingWritePlan>(
+                      cur.mainPing.prepareImplicitWrite(lazyMainPingSides))
+                : std::nullopt;
+        id<MTLTexture> mainPingDst =
+            mainPingWritePlan ? ensureMainPingWritePlan(*mainPingWritePlan) : nil;
         std::string dstName = pass.target.has_value()
             ? *pass.target
             : (distortionEligible
                 ? ((nextDistortPing == distortTexA) ? distortPingA : distortPingB)
                 : (useTextEffectLocalPingForPass
                     ? textEffectPingNameFor(nextTextEffectPing)
-                    : ((nextPing == pingTexA) ? pingA : pingB)));
+                    : mainPingName(mainPingWritePlan
+                        ? mainPingWritePlan->destination
+                        : cur.mainPing.nextSide())));
         maybeApplyTextEffectLocalRTCtx(ctx, obj, cur, pass, effectPassIndex,
                                        localizedEffectTargetAliases, dstName);
         maybeApplyPreciseBlurLocalRTCtx(ctx, obj, cur, pass, effectPassIndex,
@@ -10652,7 +11264,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         id<MTLTexture> dst = pass.target.has_value() ? m_rts.getTexture(dstName)
                                                      : (distortionEligible
                                                          ? nextDistortPing
-                                                         : (useTextEffectLocalPingForPass ? nextTextEffectPing : nextPing));
+                                                         : (useTextEffectLocalPingForPass ? nextTextEffectPing : mainPingDst));
         bool maskBoundaryPass =
             maskBoundaryPlan.active &&
             effectPassIndex >= maskBoundaryPlan.firstPass &&
@@ -10660,12 +11272,16 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         id<MTLTexture> maskBoundaryFullDst = nil;
         std::string maskBoundaryFullDstName;
         if (maskBoundaryPass) {
-            if (!ensureMainPingTargets() || !ensureMaskBoundaryPingTargets()) {
+            if (!mainPingWritePlan) {
+                mainPingWritePlan =
+                    cur.mainPing.prepareImplicitWrite(lazyMainPingSides);
+            }
+            maskBoundaryFullDst = ensureMainPingWritePlan(*mainPingWritePlan);
+            if (!maskBoundaryFullDst || !ensureMaskBoundaryPingTargets()) {
                 maskBoundaryPlan.active = false;
                 maskBoundaryPass = false;
             } else {
-                maskBoundaryFullDst = nextPing;
-                maskBoundaryFullDstName = (nextPing == pingTexA) ? pingA : pingB;
+                maskBoundaryFullDstName = mainPingName(mainPingWritePlan->destination);
                 dst = nextMaskBoundaryPing;
                 dstName = maskBoundaryPingName(nextMaskBoundaryPing);
                 if (effectPassIndex == maskBoundaryPlan.firstPass) {
@@ -10673,13 +11289,6 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 }
             }
         }
-        const bool shapeQuadDirectScenePass =
-            shapeQuadPointClipVertices.has_value() &&
-            obj.materialPasses.empty() &&
-            !pass.target.has_value() &&
-            !pass.source.has_value() &&
-            passComboEnabled(pass, "DIRECTDRAW") &&
-            full != nil;
         if (shapeQuadDirectScenePass) {
             dst = full;
             dstName = "_rt_FullFrameBuffer";
@@ -10794,6 +11403,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         // Prefer compiling and running output WE GLSL shaders when available.
         const bool canUseWE = (m_we != nullptr) && !pass.shaderName.empty();
         int8_t fbFetchTexSlot = -1;
+        id<MTLTexture> framebufferFetchFallbackDst = nil;
+        std::string framebufferFetchFallbackDstName;
         const bool profileThisEffectPass = effectPassProfileEnabled();
         const uint32_t effectShaderDependencyMask = profileThisEffectPass
             ? loadShaderRuntimeDependencyMask(pass.shaderName, assets)
@@ -10942,7 +11553,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                    recordEffectPassGpuProfileUnavailable(obj, pass, "scissored_multi_encoder_path");
 	                }
 	                if (effectEnc) {
-	                    [effectEnc endEncoding];
+	                    endEffectEncoder(EncoderBreakReason::ScissorPreserve);
 		                    effectEnc = nil;
 		                    effectEncDst = nil;
 		                    effectEncMotionDst = nil;
@@ -11057,18 +11668,29 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                rp.colorAttachments[0].texture = dst;
                 rp.colorAttachments[0].loadAction = colorLoadActionForDraw(
                     false, false, true, true);
-                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+	                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 
+	                endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
 	                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
 	                enc.label = shaderMotionOutputUsed ? @"effectScissorCopyEnc" : @"effectScissorEnc";
 	                frameStats.renderEncoders++;
 	                frameStats.effectEncoders++;
+	                ctx.encoderBoundaryStats.noteLegacyStandalone(
+	                    StandaloneEncoderSource::EffectScissor);
+	                if (enc) {
+	                    ctx.encoderBoundaryStats.noteStandaloneOpen(
+	                        StandaloneEncoderSource::EffectScissor);
+	                }
 	                EncoderBindings scissorBindings;
 	                scissorBindings.reset();
 	                drawFullscreenIntoEncoder(enc, dst, copySlots, Metal::ShaderKind::Copy, 0, Metal::BlendMode::Disabled, u, std::nullopt, &scissorBindings);
 	                if (shaderMotionOutputUsed) {
 	                    [enc endEncoding];
+	                    if (enc) {
+	                        ctx.encoderBoundaryStats.noteStandaloneClose(
+	                            StandaloneEncoderSource::EffectScissor);
+	                    }
 
 	                    MTLRenderPassDescriptor* motionRp = [MTLRenderPassDescriptor renderPassDescriptor];
 	                    motionRp.colorAttachments[0].texture = dst;
@@ -11088,6 +11710,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                    enc.label = @"effectScissorMotionEnc";
 	                    frameStats.renderEncoders++;
 	                    frameStats.effectEncoders++;
+	                    ctx.encoderBoundaryStats.noteLegacyStandalone(
+	                        StandaloneEncoderSource::EffectScissor);
+	                    if (enc) {
+	                        ctx.encoderBoundaryStats.noteStandaloneOpen(
+	                            StandaloneEncoderSource::EffectScissor);
+	                    }
 	                    scissorBindings.reset();
 	                }
 
@@ -11104,6 +11732,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 		                    didDrawWE = drawWEFullscreenIntoEncoder(enc, assets, scene, pass, dst, texSlots, &texNames, samplers, combos, effectiveOverride, objectAlpha, objectColor4, std::nullopt, std::nullopt, vdxMvp, passScissor, vdxPosScale, vdxPosOffset, WEQuadSpace::Pass, std::nullopt, timeSeconds, &scissorBindings, writeMaskOverride, -1, textureSpaceStrengthScaleForPass(pass), autoSwayPositionScaleForPass(pass), autoSwayPositionOffsetForPass(pass), autoSwayScalarScaleForPass(pass), effectPreflight, shaderMotionOutputUsed, ctx.dtSeconds, previousMotionForEffect, mvp);
 		                }
 	                [enc endEncoding];
+	                if (enc) {
+	                    ctx.encoderBoundaryStats.noteStandaloneClose(
+	                        StandaloneEncoderSource::EffectScissor);
+	                }
             } else {
                 std::array<id<MTLSamplerState>, 16> samplers;
                 {
@@ -11114,15 +11746,70 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 // Framebuffer fetch: if the shader only reads g_Texture0 at
                 // the pass-through UV, we can read from [[color(0)]] instead
                 // generating a new encoder for the ping-pong switch.
-                if (effectEnc && effectEncDst != nil &&
-                    effectEncDst != dst &&
-	                    !pass.target.has_value() &&
-	                    !distortionEligible &&
-		                    !localShaderMotionRtEnabled &&
-	                    pass.blending == WallpaperEngine::Data::Model::BlendingMode_Normal &&
-	                    m_we->isFramebufferFetchEligible(pass.shaderName, assets)) {
+                // Count only an impending color-attachment switch as an
+                // opportunity. Each opportunity records exactly one result:
+                // applied, or the first existing contract that rejects an
+                // in-place framebuffer-fetch draw. This is observation-only:
+                // the rendering conjunction is unchanged, while path-specific
+                // contracts take attribution priority over generic cursor
+                // mismatches.
+                auto applyFramebufferFetch = [&]() {
+                    framebufferFetchFallbackDst = dst;
+                    framebufferFetchFallbackDstName = dstName;
                     dst = effectEncDst;
+                    dstName = currentRtName;
                     fbFetchTexSlot = 0;
+                };
+
+                if (!ctx.encoderBoundaryStats.enabled) {
+                    // Preserve the original short-circuit hot path when
+                    // diagnostics are disabled.  In particular, do not run
+                    // the rejection-attribution chain or construct optional
+                    // state in normal release rendering.
+                    if (effectEnc && effectEncDst != nil &&
+                        effectEncDst == current &&
+                        effectEncDst != dst &&
+                        texSlots[0] == current &&
+                        !pass.target.has_value() &&
+                        !distortionEligible &&
+                        !maskBoundaryPass &&
+                        !shapeQuadDirectScenePass &&
+                        !localShaderMotionRtEnabled &&
+                        pass.blending ==
+                            WallpaperEngine::Data::Model::BlendingMode_Normal &&
+                        m_we->isFramebufferFetchEligible(pass.shaderName, assets)) {
+                        applyFramebufferFetch();
+                    }
+                } else if (effectEnc && effectEncDst != nil && effectEncDst != dst) {
+                    ctx.encoderBoundaryStats.noteFramebufferFetchOpportunity();
+                    std::optional<FramebufferFetchRejectReason> fetchReject;
+                    if (pass.target.has_value()) {
+                        fetchReject = FramebufferFetchRejectReason::ExplicitTarget;
+                    } else if (distortionEligible) {
+                        fetchReject = FramebufferFetchRejectReason::Distortion;
+                    } else if (maskBoundaryPass) {
+                        fetchReject = FramebufferFetchRejectReason::MaskBoundary;
+                    } else if (shapeQuadDirectScenePass) {
+                        fetchReject = FramebufferFetchRejectReason::ShapeDirect;
+                    } else if (localShaderMotionRtEnabled) {
+                        fetchReject = FramebufferFetchRejectReason::MotionOutput;
+                    } else if (pass.blending !=
+                               WallpaperEngine::Data::Model::BlendingMode_Normal) {
+                        fetchReject = FramebufferFetchRejectReason::BlendMode;
+                    } else if (effectEncDst != current) {
+                        fetchReject = FramebufferFetchRejectReason::CurrentAttachment;
+                    } else if (texSlots[0] != current) {
+                        fetchReject = FramebufferFetchRejectReason::SourceBinding;
+                    } else if (!m_we->isFramebufferFetchEligible(pass.shaderName, assets)) {
+                        fetchReject = FramebufferFetchRejectReason::ShaderIneligible;
+                    }
+
+                    if (fetchReject.has_value()) {
+                        ctx.encoderBoundaryStats.noteFramebufferFetchReject(*fetchReject);
+                    } else {
+                        ctx.encoderBoundaryStats.noteFramebufferFetchApplied();
+                        applyFramebufferFetch();
+                    }
                 }
 
                 auto writeMaskOverride = effectiveWriteMask(pass, isLastDrawPass);
@@ -11241,7 +11928,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                    // effect draws. This topology change exists only under
 	                    // SCENE_EFFECT_GPU_PROFILE and never affects production.
 	                    if (effectEnc) {
-	                        [effectEnc endEncoding];
+	                        endEffectEncoder(EncoderBreakReason::Probe);
 	                        effectEnc = nil;
 	                        effectEncDst = nil;
 	                        effectEncMotionDst = nil;
@@ -11257,7 +11944,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 		                    effectEncMotionDst != shaderMotionDst ||
 		                    effectEncMotionCoverageDst != shaderMotionCoverageDst) {
 	                    Metal::OptionalSignpostScope spEffectEncoder(signpostProfile, "image.effect_encoder");
-		                    if (effectEnc) [effectEnc endEncoding];
+	                    if (effectEnc) {
+                            const EncoderBreakReason reason = effectEncDst != dst
+                                ? EncoderBreakReason::ColorAttachment
+                                : EncoderBreakReason::MrtAttachments;
+                            endEffectEncoder(reason);
+                        }
 		                    effectEncDst = dst;
 		                    effectEncMotionDst = shaderMotionDst;
 		                    effectEncMotionCoverageDst = shaderMotionCoverageDst;
@@ -11293,11 +11985,15 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 		                        rp.colorAttachments[2].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
 		                    }
 	                    attachEffectPassGpuSamples(rp, effectGpuSampleBuffer);
+	                    endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
 	                    effectEnc = [cmd renderCommandEncoderWithDescriptor:rp];
                     effectEnc.label = @"effectEnc";
                     effectBindings.reset();
                     frameStats.renderEncoders++;
                     frameStats.effectEncoders++;
+                    if (effectEnc) {
+                        ctx.encoderBoundaryStats.noteOpen(TrackedEncoderKind::Effect);
+                    }
                 }
 
 	                logAutoSwayRemapForPass(pass);
@@ -11308,7 +12004,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 			                    didDrawWE = drawWEFullscreenIntoEncoder(effectEnc, assets, scene, pass, dst, texSlots, &texNames, samplers, combos, effectiveOverride, objectAlpha, objectColor4, std::nullopt, std::nullopt, vdxMvp, effectDrawScissor, vdxPosScale, vdxPosOffset, shapeQuadDirectScenePass ? WEQuadSpace::Scene : WEQuadSpace::Pass, shapeQuadDirectScenePass ? shapeQuadPointClipVertices : std::nullopt, timeSeconds, &effectBindings, writeMaskOverride, fbFetchTexSlot, textureSpaceStrengthScaleForPass(pass), autoSwayPositionScaleForPass(pass), autoSwayPositionOffsetForPass(pass), autoSwayScalarScaleForPass(pass), effectPreflight, shaderMotionOutputUsed, ctx.dtSeconds, previousMotionForEffect, mvp);
 			                }
 	                if (effectGpuSampleBuffer && effectEnc) {
-	                    [effectEnc endEncoding];
+	                    endEffectEncoder(EncoderBreakReason::Probe);
 	                    effectEnc = nil;
 	                    effectEncDst = nil;
 	                    effectEncMotionDst = nil;
@@ -11321,7 +12017,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 
 		            if (didDrawWE && shaderMotionOutputUsed && shaderMotionDst && !pass.target.has_value()) {
 		                if (effectEnc) {
-		                    [effectEnc endEncoding];
+		                    endEffectEncoder(EncoderBreakReason::ReadAfterWrite);
 	                    effectEnc = nil;
 	                    effectEncDst = nil;
 	                    effectEncMotionDst = nil;
@@ -11335,7 +12031,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 
 	            if (didDrawWE && pass.shaderName == "effects/depthparallax" && probeDepthParallaxEnabled()) {
 	                if (effectEnc) {
-                    [effectEnc endEncoding];
+                    endEffectEncoder(EncoderBreakReason::Probe);
 	                    effectEnc = nil;
 	                    effectEncDst = nil;
 	                    effectEncMotionDst = nil;
@@ -11353,7 +12049,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             if (didDrawWE) {
                 if (dumpObjectRt) {
                     if (effectEnc) {
-                        [effectEnc endEncoding];
+                        endEffectEncoder(EncoderBreakReason::Debug);
                         effectEnc = nil;
                         effectEncDst = nil;
                         effectEncMotionDst = nil;
@@ -11366,7 +12062,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 }
                 recordThisEffectPass(false);
                 if (debugEffectMaskGreen && effectEnc) {
-                    [effectEnc endEncoding];
+                    endEffectEncoder(EncoderBreakReason::Debug);
 		                    effectEnc = nil;
 	                    effectEncDst = nil;
 	                    effectEncMotionDst = nil;
@@ -11376,7 +12072,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 drawEffectMaskDebugOverlay(dst, pass, texSlots, &combos, passScissor);
                 if (shapeQuadDirectScenePass) {
                     if (effectEnc) {
-                        [effectEnc endEncoding];
+                        endEffectEncoder(EncoderBreakReason::ScopeComplete);
                         effectEnc = nil;
                         effectEncDst = nil;
                         effectEncMotionDst = nil;
@@ -11400,14 +12096,14 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                             currentMotionPrefersReactiveMask = false;
                             if (effectPassIndex == maskBoundaryPlan.lastPass) {
                                 if (effectEnc) {
-                                    [effectEnc endEncoding];
+                                    endEffectEncoder(EncoderBreakReason::MaskBoundary);
                                     effectEnc = nil;
                                     effectEncDst = nil;
                                     effectEncMotionDst = nil;
                                     effectEncMotionCoverageDst = nil;
                                     effectBindings.reset();
                                 }
-                                endSceneEncoder();
+                                endSceneEncoder(EncoderBreakReason::MaskBoundary);
                                 std::string alignedMaskName;
                                 id<MTLTexture> fullResolutionMask =
                                     alignedMaskTextureForObject(maskBoundaryPlan.maskName,
@@ -11427,30 +12123,49 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                         vector_float2{1.0f, 1.0f},
                                         vector_float2{0.0f, 0.0f}
                                     };
-                                    drawFullscreen(cmd, maskBoundaryFullDst, reconstructSlots,
-                                                   Metal::ShaderKind::MaskedEffectReconstruct, 0,
-                                                   Metal::BlendMode::Disabled, reconstructUniforms,
-                                                   std::nullopt, false, true,
-                                                   std::optional<MTLClearColor>(
-                                                       MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
-                                                   "maskedEffectBoundaryReconstruct");
-                                    frameStats.renderEncoders++;
-                                    frameStats.effectEncoders++;
-                                    writtenRTs.insert((__bridge const void*)maskBoundaryFullDst);
-                                    current = maskBoundaryFullDst;
-                                    currentRtName = maskBoundaryFullDstName;
-                                    toggleNextPing();
-                                    if (kMaskBoundaryReconstructTrace) {
-                                        sLog.out("[MaskBoundaryReconstruct] draw obj=", obj.id,
-                                                 " pass=", effectPassIndex,
-                                                 " low=", (int)dst.width, "x", (int)dst.height,
-                                                 " full=", (int)maskBoundaryFullDst.width, "x",
-                                                 (int)maskBoundaryFullDst.height,
-                                                 " alignedMask=", alignedMaskName.empty()
-                                                     ? maskBoundaryPlan.maskName : alignedMaskName);
-                                    }
-                                    if (dumpObjectRt) {
-                                        dumpObjectRtTexture(current, "mask_boundary_reconstruct");
+                                    const bool reconstructed = drawFullscreen(
+                                        cmd, maskBoundaryFullDst, reconstructSlots,
+                                        Metal::ShaderKind::MaskedEffectReconstruct, 0,
+                                        Metal::BlendMode::Disabled, reconstructUniforms,
+                                        std::nullopt, false, true,
+                                        std::optional<MTLClearColor>(
+                                            MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
+                                        "maskedEffectBoundaryReconstruct",
+                                        &ctx.encoderBoundaryStats,
+                                        StandaloneEncoderSource::Mask);
+                                    if (reconstructed) {
+                                        frameStats.renderEncoders++;
+                                        frameStats.effectEncoders++;
+                                        ctx.encoderBoundaryStats.noteLegacyStandalone(
+                                            StandaloneEncoderSource::Mask);
+                                        writtenRTs.insert((__bridge const void*)maskBoundaryFullDst);
+                                        current = maskBoundaryFullDst;
+                                        currentRtName = maskBoundaryFullDstName;
+                                        if (mainPingWritePlan &&
+                                            maskBoundaryFullDst ==
+                                                mainPingTexture(mainPingWritePlan->destination)) {
+                                            commitMainPingWrite(*mainPingWritePlan, pass);
+                                        } else {
+                                            sLog.error("[MainPingCursor] invalid mask write commit obj=", obj.id,
+                                                       " shader=", pass.shaderName);
+                                        }
+                                        if (kMaskBoundaryReconstructTrace) {
+                                            sLog.out("[MaskBoundaryReconstruct] draw obj=", obj.id,
+                                                     " pass=", effectPassIndex,
+                                                     " low=", (int)dst.width, "x", (int)dst.height,
+                                                     " full=", (int)maskBoundaryFullDst.width, "x",
+                                                     (int)maskBoundaryFullDst.height,
+                                                     " alignedMask=", alignedMaskName.empty()
+                                                         ? maskBoundaryPlan.maskName : alignedMaskName);
+                                        }
+                                        if (dumpObjectRt) {
+                                            dumpObjectRtTexture(current, "mask_boundary_reconstruct");
+                                        }
+                                    } else {
+                                        current = dst;
+                                        currentRtName = dstName;
+                                        sLog.error("[MaskBoundaryReconstruct] draw failed obj=",
+                                                   obj.id, " pass=", effectPassIndex);
                                     }
                                 } else {
                                     // The plan preloads every resource, so this is a
@@ -11488,13 +12203,40 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                        if (fbFetchTexSlot < 0) {
 	                            if (distortionEligible) toggleNextDistortPing();
 	                            else if (useTextEffectLocalPingForPass) toggleNextTextEffectPing();
-	                            else toggleNextPing();
+	                            else if (mainPingWritePlan && mainPingDst && dst == mainPingDst)
+	                                commitMainPingWrite(*mainPingWritePlan, pass);
+	                            else sLog.error("[MainPingCursor] invalid effect write commit obj=", obj.id,
+	                                            " shader=", pass.shaderName);
 	                        }
                         }
                 }
                 drawPassIndex++;
                 continue;
             }
+        }
+
+        // A framebuffer-fetch pipeline is allowed to read and write the same
+        // attachment, but the native fallback shader is not. If WE pipeline
+        // creation or encoding fails, restore the original ping-pong target
+        // before entering the fallback path. This also keeps cursor commits
+        // tied to the texture that was actually written.
+        if (!didDrawWE && fbFetchTexSlot >= 0) {
+            if (framebufferFetchFallbackDst) {
+                dst = framebufferFetchFallbackDst;
+                dstName = framebufferFetchFallbackDstName;
+            } else {
+                sLog.error("[FramebufferFetch] missing fallback destination obj=", obj.id,
+                           " shader=", pass.shaderName, "; preserving current output");
+                traceEffectPass(effectPassIndex, pass, "skip",
+                                "reason=framebuffer_fetch_fallback_unavailable");
+                // The only remaining destination is also texSlots[0]. Native
+                // fallback would therefore sample from and render into the
+                // same texture, which Metal forbids. Preserve the last valid
+                // output and leave the main cursor uncommitted.
+                drawPassIndex++;
+                continue;
+            }
+            fbFetchTexSlot = -1;
         }
 
         // Legacy mask scissor must preserve pixels outside the mask, so copy
@@ -11509,16 +12251,30 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                   effectDrawScissor);
         recordThisEffectPass(true);
 
+        const bool fallbackWritesPlannedMain =
+            mainPingWritePlan.has_value() &&
+            !maskBoundaryPass &&
+            fbFetchTexSlot < 0 &&
+            mainPingDst != nil &&
+            dst == mainPingDst;
         finalizeEffectPassDrawCtx(ctx, obj, cur, pass, dst, dstName, texSlots, passScissor,
-                                  distortionEligible, useTextEffectLocalPingForPass,
+                                  distortionEligible && !maskBoundaryPass,
+                                  useTextEffectLocalPingForPass && !maskBoundaryPass,
+                                  fbFetchTexSlot >= 0,
+                                  fallbackWritesPlannedMain ? &(*mainPingWritePlan) : nullptr,
                                   debugEffectMaskGreen);
+        if (maskBoundaryPass &&
+            effectPassIndex < maskBoundaryPlan.lastPass &&
+            !pass.target.has_value()) {
+            toggleNextMaskBoundaryPing();
+        }
         if (!pass.target.has_value()) {
             currentIsStraightEffectSource = false;
         }
     }
 
     if (effectEnc) {
-        [effectEnc endEncoding];
+        endEffectEncoder(EncoderBreakReason::ScopeComplete);
 	        effectEnc = nil;
 	        effectEncDst = nil;
 	        effectEncMotionDst = nil;
@@ -11550,7 +12306,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             }
             return;
         }
-        if (!ensureMainPingTargets() || !pingTexA) return;
+        id<MTLTexture> layerSourceA = ensureMainPingSide(MainPingSide::A);
+        if (!layerSourceA) return;
 
         ScenePass copyPass;
         copyPass.shaderName = "genericimage2";
@@ -11568,9 +12325,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         const auto sourceSamplers = buildSamplerSlots(sourceNames);
         std::map<std::string, int> sourceCombos;
 
-        endSceneEncoder();
+        endSceneEncoder(EncoderBreakReason::ReadAfterWrite);
         const bool drewSource = drawWEFullscreen(
-            cmd, assets, scene, copyPass, pingTexA,
+            cmd, assets, scene, copyPass, layerSourceA,
             sourceSlots, &sourceNames, sourceSamplers, sourceCombos,
             std::optional<uint8_t>((uint8_t)WallpaperEngine::Data::Model::BlendingMode_Normal),
             objectAlpha, objectColor4,
@@ -11578,13 +12335,16 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             std::nullopt, std::nullopt, std::nullopt,
             WEQuadSpace::Copy, std::nullopt,
             false, true, timeSeconds,
+            &ctx.encoderBoundaryStats, StandaloneEncoderSource::Compose,
             std::optional<MTLClearColor>(MTLClearColorMake(0.0, 0.0, 0.0, 0.0)));
         if (!drewSource) return;
 
         frameStats.renderEncoders++;
         frameStats.materialEncoders++;
-        writtenRTs.insert((__bridge const void*)pingTexA);
-        current = pingTexA;
+        ctx.encoderBoundaryStats.noteLegacyStandalone(
+            StandaloneEncoderSource::Compose);
+        writtenRTs.insert((__bridge const void*)layerSourceA);
+        current = layerSourceA;
         currentRtName = pingA;
         if (dumpObjectRt) {
             dumpObjectRtTexture(current, "layer_source");
@@ -11712,7 +12472,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             // background via [[color(0)]] instead of blitting to a ping-pong target.
             if (screenDerivedFromFull && full) {
                 texSlots[4] = nil; // read via FB-fetch, not texture binding
-                endSceneEncoder();
+                endSceneEncoder(EncoderBreakReason::ColorBlendFetch);
                 const bool applyAspectFitFinal = false;
                 id<MTLRenderCommandEncoder> enc = ensureSceneEncoder(blendPass, full, combos, std::nullopt,
                                                                      true /*written*/, false /*notEmpty*/,
@@ -11734,7 +12494,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 }
             } else {
                 // Fallback: blit (if needed) + render to blendDst with texture-based screen read.
-                endSceneEncoder();
+                endSceneEncoder(EncoderBreakReason::ColorBlendBatch);
                 if (screenDerivedFromFull && screen && blendDst &&
                     screen.width == blendDst.width && screen.height == blendDst.height) {
                     const bool needFullPrefill = !fullPingPongDirtyValid;
@@ -11921,20 +12681,29 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 
                         const std::string key = tbName;
                         if (!generatedMasks.contains(key)) {
-                            generatedMasks.insert(key);
-
-                            Metal::ShaderKind mk = pickMaskShaderKind();
-
                             id<MTLTexture> dstMask = m_rts.getTexture(tbName);
-                            if (!dstMask) {
+                            if (!dstMask || !maskSource) {
                                 continue;
                             }
+                            Metal::ShaderKind mk = pickMaskShaderKind();
                             std::array<id<MTLTexture>, 16> mslots = {maskSource, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
                             const FragmentUniforms mu{timeSeconds, vector_float2{(float)dstMask.width, (float)dstMask.height}, sceneMaskFlipYDefaultOn(),
                                                       vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-                            drawFullscreen(cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled, mu, std::nullopt, false, false, std::nullopt, "maskGen");
+                            endSceneEncoder(EncoderBreakReason::MaskBoundary);
+                            const bool generated = drawFullscreen(
+                                cmd, dstMask, mslots, mk, 0,
+                                Metal::BlendMode::Disabled, mu, std::nullopt,
+                                false, false, std::nullopt, "maskGen",
+                                &ctx.encoderBoundaryStats,
+                                StandaloneEncoderSource::Mask);
+                            if (!generated) {
+                                continue;
+                            }
+                            generatedMasks.insert(key);
                             frameStats.renderEncoders++;
                             frameStats.maskEncoders++;
+                            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                                StandaloneEncoderSource::Mask);
                         }
 
                         texSlots[tb.index] = m_rts.getTexture(tbName);
@@ -11966,20 +12735,29 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 
                         const std::string key = name;
                         if (!generatedMasks.contains(key)) {
-                            generatedMasks.insert(key);
-
-                            Metal::ShaderKind mk = pickMaskShaderKind();
-
                             id<MTLTexture> dstMask = m_rts.getTexture(name);
-                            if (!dstMask) {
+                            if (!dstMask || !maskSource) {
                                 continue;
                             }
+                            Metal::ShaderKind mk = pickMaskShaderKind();
                             std::array<id<MTLTexture>, 16> mslots = {maskSource, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
                             const FragmentUniforms mu{timeSeconds, vector_float2{(float)dstMask.width, (float)dstMask.height}, sceneMaskFlipYDefaultOn(),
                                                       vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-                            drawFullscreen(cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled, mu, std::nullopt, false, false, std::nullopt, "maskGen");
+                            endSceneEncoder(EncoderBreakReason::MaskBoundary);
+                            const bool generated = drawFullscreen(
+                                cmd, dstMask, mslots, mk, 0,
+                                Metal::BlendMode::Disabled, mu, std::nullopt,
+                                false, false, std::nullopt, "maskGen",
+                                &ctx.encoderBoundaryStats,
+                                StandaloneEncoderSource::Mask);
+                            if (!generated) {
+                                continue;
+                            }
+                            generatedMasks.insert(key);
                             frameStats.renderEncoders++;
                             frameStats.maskEncoders++;
+                            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                                StandaloneEncoderSource::Mask);
                         }
 
                         texSlots[slot] = m_rts.getTexture(name);
@@ -12427,7 +13205,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                 }
                             }
 	                        }
-                        endSceneEncoder();
+	                        endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
                         const auto localVertices = makeLocalDeferredFinalVertices(compositeClipQuad);
 	                        id<MTLTexture> localMotionRT = nil;
 	                        id<MTLTexture> localMotionCoverageRT = nil;
@@ -12494,9 +13272,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                             objectAlpha, objectColor4,
                             std::nullopt, std::nullopt, std::nullopt, localDrawScissor,
                             std::nullopt, std::nullopt,
-	                            WEQuadSpace::Copy, localVertices,
-	                            false, true, timeSeconds,
-	                            std::optional<MTLClearColor>(MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
+		                            WEQuadSpace::Copy, localVertices,
+		                            false, true, timeSeconds,
+		                            &ctx.encoderBoundaryStats,
+		                            StandaloneEncoderSource::DeferredFinal,
+		                            std::optional<MTLClearColor>(MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
 	                            std::nullopt,
 	                            nil,
 	                            localMotionRT,
@@ -12508,6 +13288,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 				                        if (drewLocal) {
 				                            frameStats.renderEncoders++;
 				                            frameStats.effectEncoders++;
+			                                ctx.encoderBoundaryStats.noteLegacyStandalone(
+				                                StandaloneEncoderSource::DeferredFinal);
 	                            if (localMotionWrites && localMotionRT) {
                                                 id<MTLTexture> localMotionCoverageForCopy =
                                                     localMotionCoverageWrites ? localMotionCoverageRT : localRT;
@@ -12734,7 +13516,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 			                    }
 		                }
 		                if (finalMotionWrites && finalMotionRT) {
-		                    endSceneEncoder();
+		                    endSceneEncoder(EncoderBreakReason::MotionBoundary);
                             const bool skinFinalNow = skinFinalCompositeActive();
                             const bool clippedFinalNow =
                                 skinFinalNow && puppetHasClipPasses;
@@ -12776,9 +13558,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                     sceneCompositeScissor,
 			                        applyAspectFitFinal ? std::optional<vector_float2>(objPosScale) : std::nullopt,
 			                        applyAspectFitFinal ? std::optional<vector_float2>(objPosOffset) : std::nullopt,
-			                        WEQuadSpace::Scene, finalCustomVertices,
-			                        preserve, fullKnownEmpty, timeSeconds,
-			                        fullKnownEmpty ? finalSceneClear : std::nullopt,
+		                        WEQuadSpace::Scene, finalCustomVertices,
+		                        preserve, fullKnownEmpty, timeSeconds,
+		                        &ctx.encoderBoundaryStats,
+		                        StandaloneEncoderSource::Motion,
+		                        fullKnownEmpty ? finalSceneClear : std::nullopt,
 			                        composeLocalSceneWriteMask,
 			                        nil,
 			                        finalMotionRT,
@@ -12791,7 +13575,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 			                    if (drewWithMotion) {
 			                        if (!clippedFinalNow) {
 			                            frameStats.renderEncoders++;
-		                            frameStats.sceneEncoders++;
+	                            frameStats.sceneEncoders++;
+			                                ctx.encoderBoundaryStats.noteLegacyStandalone(
+			                                    StandaloneEncoderSource::Motion);
                                         }
 	                                    if (finalMotionCoverageWrites && finalMotionCoverageRT) {
 	                                        scheduleCoverageDump(cmd, finalMotionCoverageRT,
@@ -12861,14 +13647,19 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             const FragmentUniforms u{timeSeconds, vector_float2{(float)full.width, (float)full.height}, sceneMaskFlipYDefaultOn(),
                                      vector_float2{1.0f, 1.0f},
                                      vector_float2{0.0f, 0.0f}};
-            drawFullscreen(cmd, full, texSlots, Metal::ShaderKind::Copy, 0, blend, u, fullCompositeScissor, preserve, fullKnownEmpty, fullKnownEmpty ? finalSceneClear : std::nullopt, "fullComposite");
-            wroteFull = true;
+            endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
+            wroteFull = drawFullscreen(
+                cmd, full, texSlots, Metal::ShaderKind::Copy, 0, blend, u,
+                fullCompositeScissor, preserve, fullKnownEmpty,
+                fullKnownEmpty ? finalSceneClear : std::nullopt,
+                "fullComposite", &ctx.encoderBoundaryStats,
+                StandaloneEncoderSource::Fallback);
         }
     }
     if (wroteFull) {
         if (dumpObjectRt) {
             flushComposeDeferredSceneCompositesCtx(ctx);
-            endSceneEncoder();
+            endSceneEncoder(EncoderBreakReason::Debug);
             dumpObjectRtTexture(full, "scene_after");
         }
         fullKnownEmpty = false;

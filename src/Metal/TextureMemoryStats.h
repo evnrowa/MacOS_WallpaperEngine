@@ -24,6 +24,30 @@ struct TextureMemoryRecord {
     size_t sampleCount = 1;
 };
 
+// Video conversion owns resources that are not independent Metal texture
+// allocations: a CVPixelBuffer/IOSurface backing, two plane views and a cache
+// object. Keep those logical-reference counts separate from physical texture
+// counts so the NV12 backing is included once without adding Y + UV +
+// IOSurface three times.
+struct VideoResourceMemoryStats {
+    size_t inFlightConversionCount = 0;
+    size_t decoderSurfaceCount = 0;
+    size_t decoderSurfaceEstimatedBytes = 0;
+    size_t planeViewCount = 0;
+    size_t planeLogicalEstimatedBytes = 0;
+    size_t pixelBufferReferenceCount = 0;
+    size_t textureCacheCount = 0;
+    // Every distinct entry/generation/role observation retained by the
+    // snapshot. This includes the representative observation for each
+    // physical identity and is therefore not a duplicate-allocation count.
+    size_t roleReferenceCount = 0;
+    // References beyond the first observation for each physical identity.
+    size_t sharedIdentityAliasCount = 0;
+    size_t invalidDescriptorCount = 0;
+    size_t descriptorConflictCount = 0;
+    bool estimatedBytesOverflowed = false;
+};
+
 struct TextureMemoryStats {
     size_t totalTextureCount = 0;
     size_t fileTextureCount = 0;
@@ -35,6 +59,7 @@ struct TextureMemoryStats {
     std::map<std::string, size_t> countByPixelFormat;
     std::map<std::string, size_t> bytesByPixelFormat;
     std::vector<TextureMemoryRecord> records;
+    VideoResourceMemoryStats videoResources;
 };
 
 inline const char* pixelFormatName(MTLPixelFormat format) {

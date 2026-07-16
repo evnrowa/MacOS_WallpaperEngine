@@ -173,7 +173,7 @@ void SceneRenderer::renderScriptDynamicLayers(RenderFrameContext& ctx) {
     });
 
     flushPendingColorBlendBatchCtx(ctx);
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
 
     id<MTLTexture> depthTexture = modelDepthTextureForColorTarget(ctx.full);
     const MTLPixelFormat depthPixelFormat = depthTexture ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid;
@@ -185,21 +185,28 @@ void SceneRenderer::renderScriptDynamicLayers(RenderFrameContext& ctx) {
     if (ctx.full.sampleCount > 1) {
         id<MTLTexture> resolveTex = m_rts.getResolveTexture(ctx.fullRtName);
         rp.colorAttachments[0].resolveTexture = resolveTex;
-        rp.colorAttachments[0].storeAction = resolveTex ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+        rp.colorAttachments[0].storeAction = resolveTex
+            ? MTLStoreActionStoreAndMultisampleResolve
+            : MTLStoreActionStore;
     } else {
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     }
+    const bool clearDepth =
+        depthTexture && m_modelDepthClearedFrame != ctx.frameIndex;
     if (depthTexture) {
-        const bool clearDepth = (m_modelDepthClearedFrame != ctx.frameIndex);
         rp.depthAttachment.texture = depthTexture;
         rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
         rp.depthAttachment.clearDepth = 1.0;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
-        if (clearDepth) m_modelDepthClearedFrame = ctx.frameIndex;
     }
 
     id<MTLRenderCommandEncoder> enc = [ctx.cmd renderCommandEncoderWithDescriptor:rp];
     if (!enc) return;
+    ctx.encoderBoundaryStats.noteStandaloneOpen(
+        StandaloneEncoderSource::DynamicLayer);
+    if (clearDepth) {
+        m_modelDepthClearedFrame = ctx.frameIndex;
+    }
     enc.label = @"renderScriptDynamicLayers";
 
     EncoderBindings bindings;
@@ -289,8 +296,12 @@ void SceneRenderer::renderScriptDynamicLayers(RenderFrameContext& ctx) {
     }
 
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(
+        StandaloneEncoderSource::DynamicLayer);
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.materialEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(
+        StandaloneEncoderSource::DynamicLayer);
     if (drewAny) {
         ctx.fullKnownEmpty = false;
         ctx.writtenRTs.insert((__bridge const void*)ctx.full);

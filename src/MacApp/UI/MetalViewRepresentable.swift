@@ -5,7 +5,7 @@ struct MetalViewRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MetalView {
         let view = MetalView(frame: .zero)
-        controller.bindMetalLayer(view.metalLayer)
+        controller.bindMetalLayer(view.metalLayer, inHostView: view)
         view.drawableSizeChangedHandler = { size in
             controller.drawableSizeChanged(withWidth: Int(size.width), height: Int(size.height))
         }
@@ -24,6 +24,6 @@ struct MetalViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MetalView, context: Context) {
-        controller.bindMetalLayer(nsView.metalLayer)
+        controller.bindMetalLayer(nsView.metalLayer, inHostView: nsView)
     }
 }

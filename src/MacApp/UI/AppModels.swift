@@ -47,17 +47,29 @@ enum OutputScalingMode: Int, CaseIterable, Identifiable {
     }
 }
 
-enum MetalFXUpscalingMode: Int, CaseIterable, Identifiable {
-    case spatial = 0
-    case temporal = 1
+enum MetalFXPolicy: Int, CaseIterable, Identifiable {
+    case automatic = 0
+    case native = 1
+    case spatial = 2
+    case temporal = 3
 
     var id: Int { rawValue }
 
     var displayName: String {
         switch self {
+        case .automatic: return "自动"
+        case .native: return "原生"
         case .spatial: return "空域"
         case .temporal: return "时域"
         }
+    }
+
+    var usesManualScale: Bool {
+        self == .spatial || self == .temporal
+    }
+
+    var mayUpscale: Bool {
+        self != .native
     }
 }
 
@@ -122,6 +134,25 @@ enum AntiAliasingMode: Int, CaseIterable, Identifiable {
     var sampleCount: Int { rawValue }
 }
 
+// Resolution used by legacy Web canvases that assume one CSS pixel equals one
+// physical display pixel. The WebKit bridge converts this to pageZoom using
+// the current display's backing scale; modern DPR-aware pages remain native.
+enum WebRenderScale: Double, CaseIterable, Identifiable {
+    case powerSaving = 0.5
+    case balanced = 0.75
+    case native = 1.0
+
+    var id: Double { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .powerSaving: return "省电"
+        case .balanced: return "平衡"
+        case .native: return "原生"
+        }
+    }
+}
+
 private enum AppSettingKey {
     static let assetsDirectoryPath = "scene_macos.assetsDirectoryPath"
     static let wallpaperProjectPaths = "scene_macos.wallpaperProjectPaths"
@@ -129,6 +160,7 @@ private enum AppSettingKey {
     static let lastSelectedProjectPath = "scene_macos.lastSelectedProjectPath"
     static let metalfxEnabled = "scene_macos.metalfxEnabled"
     static let metalfxMode = "scene_macos.metalfxMode"
+    static let metalfxPolicy = "scene_macos.metalfxPolicy.v1"
     static let metalfxScale = "scene_macos.metalfxScale"
     static let maxFps = "scene_macos.maxFps"
     static let adaptiveFrameRateEnabled = "scene_macos.adaptiveFrameRateEnabled"
@@ -137,6 +169,7 @@ private enum AppSettingKey {
     static let dynamicDistortionQuality = "scene_macos.dynamicDistortionQuality"
     static let maskBoundaryReconstructionQuality = "scene_macos.maskBoundaryReconstructionQuality"
     static let antiAliasingSampleCount = "scene_macos.antiAliasingSampleCount"
+    static let webRenderScale = "scene_macos.webRenderScale"
     static let frameInterpolationEnabled = "scene_macos.frameInterpolationEnabled"
     static let shaderMotionInjectionEnabled = "scene_macos.shaderMotionInjectionEnabled"
     static let dynamicResolutionEnabled = "scene_macos.dynamicResolutionEnabled"
@@ -277,6 +310,7 @@ enum ProjectPropertyKind: String, Hashable {
     case textinput
     case scenetexture
     case file
+    case directory
     case unknown
 }
 
@@ -321,7 +355,7 @@ struct ProjectPropertyItem: Identifiable, Hashable {
             return boolValue != defaultBoolValue
         case .slider:
             return abs(numberValue - defaultNumberValue) > 1e-9
-        case .color, .combo, .textinput, .scenetexture, .file:
+        case .color, .combo, .textinput, .scenetexture, .file, .directory:
             return stringValue != defaultStringValue
         case .text, .group, .unknown:
             return false
@@ -376,8 +410,7 @@ final class AppViewModel: ObservableObject {
     @Published var privacyPermissions: [PrivacyPermissionItem] = []
 
     // MARK: 渲染设置
-    @Published var metalfxEnabled: Bool
-    @Published var metalfxMode: MetalFXUpscalingMode
+    @Published var metalfxPolicy: MetalFXPolicy
     @Published var metalfxScale: Double
     @Published var maxFps: Double
     @Published var adaptiveFrameRateEnabled: Bool
@@ -386,6 +419,7 @@ final class AppViewModel: ObservableObject {
     @Published var dynamicDistortionQuality: DynamicDistortionQuality
     @Published var maskBoundaryReconstructionQuality: MaskBoundaryReconstructionQuality
     @Published var antiAliasingMode: AntiAliasingMode
+    @Published var webRenderScale: WebRenderScale
     @Published var frameInterpolationEnabled: Bool
     @Published var shaderMotionInjectionEnabled: Bool
     @Published var dynamicResolutionEnabled: Bool
@@ -449,12 +483,31 @@ final class AppViewModel: ObservableObject {
             controller.assetsDirectoryURL = storedAssetsDirectoryURL
         }
 
-        let metalfxModeRaw = AppSettingsStore.int(forKey: AppSettingKey.metalfxMode,
-                                                  fallback: Int(controller.currentMetalFXUpscalingMode()))
-        let initialMetalFXMode = MetalFXUpscalingMode(rawValue: metalfxModeRaw) ?? .spatial
-        self.metalfxMode = initialMetalFXMode
-        self.metalfxEnabled = AppSettingsStore.bool(forKey: AppSettingKey.metalfxEnabled,
-                                                    fallback: controller.isMetalFXEnabled()) || initialMetalFXMode == .temporal
+        let defaults = UserDefaults.standard
+        let hasStoredMetalFXPolicy = defaults.object(forKey: AppSettingKey.metalfxPolicy) != nil
+        let hasLegacyMetalFXEnabled = defaults.object(forKey: AppSettingKey.metalfxEnabled) != nil
+        let hasLegacyMetalFXMode = defaults.object(forKey: AppSettingKey.metalfxMode) != nil
+        let initialMetalFXPolicy: MetalFXPolicy
+        if hasStoredMetalFXPolicy {
+            let raw = AppSettingsStore.int(forKey: AppSettingKey.metalfxPolicy,
+                                           fallback: MetalFXPolicy.automatic.rawValue)
+            initialMetalFXPolicy = MetalFXPolicy(rawValue: raw) ?? .automatic
+        } else if hasLegacyMetalFXEnabled || hasLegacyMetalFXMode {
+            let legacyEnabled = AppSettingsStore.bool(forKey: AppSettingKey.metalfxEnabled,
+                                                      fallback: false)
+            let legacyMode = AppSettingsStore.int(forKey: AppSettingKey.metalfxMode,
+                                                  fallback: 0)
+            // The old model forced Temporal on even if the persisted enabled
+            // bit was false, so preserve that exact effective behavior.
+            if legacyMode == 1 {
+                initialMetalFXPolicy = .temporal
+            } else {
+                initialMetalFXPolicy = legacyEnabled ? .spatial : .native
+            }
+        } else {
+            initialMetalFXPolicy = .automatic
+        }
+        self.metalfxPolicy = initialMetalFXPolicy
         self.metalfxScale = AppSettingsStore.double(forKey: AppSettingKey.metalfxScale,
                                                     fallback: Double(controller.currentMetalfxScale()))
         self.maxFps = AppSettingsStore.double(forKey: AppSettingKey.maxFps,
@@ -478,14 +531,27 @@ final class AppViewModel: ObservableObject {
         let aaSampleCount = AppSettingsStore.int(forKey: AppSettingKey.antiAliasingSampleCount,
                                                  fallback: Int(controller.currentAntiAliasingSampleCount()))
         self.antiAliasingMode = AntiAliasingMode(rawValue: aaSampleCount) ?? .off
+        let storedWebRenderScale = ProcessInfo.processInfo.environment["SCENE_WEB_RENDER_SCALE"]
+            .flatMap(Double.init) ?? AppSettingsStore.double(
+                forKey: AppSettingKey.webRenderScale,
+                fallback: controller.currentWebRenderScale())
+        self.webRenderScale = WebRenderScale.allCases.min {
+            abs($0.rawValue - storedWebRenderScale) < abs($1.rawValue - storedWebRenderScale)
+        } ?? .balanced
         self.frameInterpolationAvailable = controller.isFrameInterpolationAvailable()
         let storedFrameInterpolationEnabled = AppSettingsStore.bool(forKey: AppSettingKey.frameInterpolationEnabled,
                                                                     fallback: controller.isFrameInterpolationEnabled())
-        self.frameInterpolationEnabled = storedFrameInterpolationEnabled
+        self.frameInterpolationEnabled = initialMetalFXPolicy == .automatic
+            ? false
+            : storedFrameInterpolationEnabled
         self.shaderMotionInjectionEnabled = AppSettingsStore.bool(forKey: AppSettingKey.shaderMotionInjectionEnabled,
-                                                                  fallback: initialMetalFXMode == .temporal || controller.isShaderMotionInjectionEnabled())
-        self.dynamicResolutionEnabled = AppSettingsStore.bool(forKey: AppSettingKey.dynamicResolutionEnabled,
-                                                              fallback: controller.isDynamicResolutionEnabled())
+                                                                  fallback: initialMetalFXPolicy == .temporal || controller.isShaderMotionInjectionEnabled())
+        let storedDynamicResolutionEnabled = AppSettingsStore.bool(
+            forKey: AppSettingKey.dynamicResolutionEnabled,
+            fallback: controller.isDynamicResolutionEnabled())
+        self.dynamicResolutionEnabled = initialMetalFXPolicy.usesManualScale
+            ? storedDynamicResolutionEnabled
+            : false
         self.loadActionDontCareEnabled = AppSettingsStore.bool(forKey: AppSettingKey.loadActionDontCareEnabled,
                                                                fallback: controller.isLoadActionDontCareEnabled())
         self.godraysSamplePairingEnabled = AppSettingsStore.bool(forKey: AppSettingKey.godraysSamplePairingEnabled,
@@ -497,6 +563,7 @@ final class AppViewModel: ObservableObject {
         self.textSupersamplingEnabled = AppSettingsStore.bool(forKey: AppSettingKey.textSupersamplingEnabled,
                                                               fallback: controller.isTextSupersamplingEnabled())
         self.currentSceneHasVideo = controller.currentSceneHasVideo()
+        Self.persistMetalFXPolicy(initialMetalFXPolicy)
         self.previewCloseObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name.SceneAppControllerPreviewDidClose,
             object: controller,
@@ -1049,7 +1116,7 @@ final class AppViewModel: ObservableObject {
         guard shouldApply else { return }
 
         switch updated.kind {
-        case .bool, .slider, .combo, .color, .textinput, .scenetexture, .file:
+        case .bool, .slider, .combo, .color, .textinput, .scenetexture, .file, .directory:
             // All live-applied via the property's connect-listener: combos drive object
             // visibility / time-stage config through condition-matched user settings that
             // re-evaluate on update, so a value change takes effect immediately AND smoothly
@@ -1073,7 +1140,7 @@ final class AppViewModel: ObservableObject {
             updateProperty(property, boolValue: property.defaultBoolValue, preview: preview)
         case .slider:
             updateProperty(property, numberValue: property.defaultNumberValue, preview: preview)
-        case .combo, .color, .textinput, .scenetexture, .file:
+        case .combo, .color, .textinput, .scenetexture, .file, .directory:
             updateProperty(property, stringValue: property.defaultStringValue, preview: preview)
         case .text, .group, .unknown:
             break
@@ -1141,7 +1208,7 @@ final class AppViewModel: ObservableObject {
             case .slider:
                 updated.numberValue = Double(raw) ?? prop.numberValue
                 updated.stringValue = raw
-            case .combo, .color, .textinput, .scenetexture, .file:
+            case .combo, .color, .textinput, .scenetexture, .file, .directory:
                 updated.stringValue = raw
             case .text, .group, .unknown:
                 break
@@ -1160,15 +1227,23 @@ final class AppViewModel: ObservableObject {
     // MARK: - 渲染设置
 
     func updateRenderOptions() {
-        if metalfxMode == .temporal {
-            metalfxEnabled = true
+        if !metalfxPolicy.usesManualScale {
+            dynamicResolutionEnabled = false
+        }
+        if metalfxPolicy == .automatic {
+            frameInterpolationEnabled = false
         }
         applyRenderOptionsToController()
         persistRenderSettings()
     }
 
-    func applyMetalFXModeSelection() {
-        if metalfxMode == .temporal {
+    func applyMetalFXPolicySelection() {
+        if !metalfxPolicy.usesManualScale {
+            dynamicResolutionEnabled = false
+        }
+        if metalfxPolicy == .automatic {
+            frameInterpolationEnabled = false
+        } else if metalfxPolicy == .temporal {
             shaderMotionInjectionEnabled = true
         }
         updateRenderOptions()
@@ -1250,11 +1325,11 @@ final class AppViewModel: ObservableObject {
     }
 
     private func applyRenderOptionsToController() {
+        let effectiveMetalFXScale = metalfxPolicy == .automatic ? 0.75 : metalfxScale
         controller.updateRenderOptions(withMaxFps: maxFps,
                                        adaptiveFrameRate: adaptiveFrameRateEnabled,
-                                       metalfxScale: Float(metalfxScale),
-                                       enableMetalFX: metalfxEnabled,
-                                       metalfxMode: metalfxMode.rawValue,
+                                       metalfxScale: Float(effectiveMetalFXScale),
+                                       metalfxPolicy: metalfxPolicy.rawValue,
                                        outputScalingMode: outputScalingMode.rawValue,
                                        aggressiveOptimization: aggressiveOptimizationEnabled,
                                        dynamicDistortionQuality: dynamicDistortionQuality.rawValue,
@@ -1268,13 +1343,11 @@ final class AppViewModel: ObservableObject {
                                        deferredFinalRoi: deferredFinalRoiEnabled,
                                        lazyImagePingRts: lazyImagePingRtsEnabled,
                                        textSupersampling: textSupersamplingEnabled)
-        let effectiveMetalFX = controller.isMetalFXEnabled()
-        if effectiveMetalFX != metalfxEnabled {
-            metalfxEnabled = effectiveMetalFX
-        }
-        let effectiveMetalFXMode = MetalFXUpscalingMode(rawValue: Int(controller.currentMetalFXUpscalingMode())) ?? .spatial
-        if effectiveMetalFXMode != metalfxMode {
-            metalfxMode = effectiveMetalFXMode
+        controller.setWebRenderScale(webRenderScale.rawValue)
+        let effectiveMetalFXPolicy = MetalFXPolicy(
+            rawValue: Int(controller.currentMetalFXPolicy())) ?? .automatic
+        if effectiveMetalFXPolicy != metalfxPolicy {
+            metalfxPolicy = effectiveMetalFXPolicy
         }
         // The bridge may silently clear FI if the runtime gate or the
         // scene-video gate rejects it.  Re-read the effective state
@@ -1288,8 +1361,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func persistRenderSettings() {
-        UserDefaults.standard.set(metalfxEnabled, forKey: AppSettingKey.metalfxEnabled)
-        UserDefaults.standard.set(metalfxMode.rawValue, forKey: AppSettingKey.metalfxMode)
+        Self.persistMetalFXPolicy(metalfxPolicy)
         UserDefaults.standard.set(metalfxScale, forKey: AppSettingKey.metalfxScale)
         UserDefaults.standard.set(maxFps, forKey: AppSettingKey.maxFps)
         UserDefaults.standard.set(adaptiveFrameRateEnabled, forKey: AppSettingKey.adaptiveFrameRateEnabled)
@@ -1299,6 +1371,7 @@ final class AppViewModel: ObservableObject {
         UserDefaults.standard.set(maskBoundaryReconstructionQuality.rawValue,
                                   forKey: AppSettingKey.maskBoundaryReconstructionQuality)
         UserDefaults.standard.set(antiAliasingMode.sampleCount, forKey: AppSettingKey.antiAliasingSampleCount)
+        UserDefaults.standard.set(webRenderScale.rawValue, forKey: AppSettingKey.webRenderScale)
         UserDefaults.standard.set(frameInterpolationEnabled, forKey: AppSettingKey.frameInterpolationEnabled)
         UserDefaults.standard.set(shaderMotionInjectionEnabled, forKey: AppSettingKey.shaderMotionInjectionEnabled)
         UserDefaults.standard.set(dynamicResolutionEnabled, forKey: AppSettingKey.dynamicResolutionEnabled)
@@ -1307,6 +1380,26 @@ final class AppViewModel: ObservableObject {
         UserDefaults.standard.set(deferredFinalRoiEnabled, forKey: AppSettingKey.deferredFinalRoiEnabled)
         UserDefaults.standard.set(lazyImagePingRtsEnabled, forKey: AppSettingKey.lazyImagePingRtsEnabled)
         UserDefaults.standard.set(textSupersamplingEnabled, forKey: AppSettingKey.textSupersamplingEnabled)
+    }
+
+    private static func persistMetalFXPolicy(_ policy: MetalFXPolicy) {
+        let defaults = UserDefaults.standard
+        defaults.set(policy.rawValue, forKey: AppSettingKey.metalfxPolicy)
+
+        // Keep a downgrade-safe mirror for builds that only understand the old
+        // enabled + Spatial/Temporal pair. Auto intentionally degrades to
+        // Native instead of forcing 0.75x Spatial on every wallpaper.
+        switch policy {
+        case .automatic, .native:
+            defaults.set(false, forKey: AppSettingKey.metalfxEnabled)
+            defaults.set(0, forKey: AppSettingKey.metalfxMode)
+        case .spatial:
+            defaults.set(true, forKey: AppSettingKey.metalfxEnabled)
+            defaults.set(0, forKey: AppSettingKey.metalfxMode)
+        case .temporal:
+            defaults.set(true, forKey: AppSettingKey.metalfxEnabled)
+            defaults.set(1, forKey: AppSettingKey.metalfxMode)
+        }
     }
 
     // MARK: - Project JSON Properties

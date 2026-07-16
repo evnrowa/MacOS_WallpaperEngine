@@ -1167,7 +1167,7 @@ int main(int argc, const char** argv) {
             MetalView* wallpaperView = [[MetalView alloc] initWithFrame:NSMakeRect(0.0, 0.0, desktopFrame.size.width, desktopFrame.size.height)];
             wallpaperView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             [wallpaperWindow setContentView:wallpaperView];
-            [controller bindMetalLayer:wallpaperView.metalLayer];
+            [controller bindMetalLayer:wallpaperView.metalLayer inHostView:wallpaperView];
             __unsafe_unretained SceneAppController* weakController = controller;
             wallpaperView.drawableSizeChangedHandler = ^(CGSize size) {
                 [weakController drawableSizeChangedWithWidth:(NSInteger)size.width height:(NSInteger)size.height];

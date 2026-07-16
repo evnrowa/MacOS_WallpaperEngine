@@ -3,6 +3,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class NSView;
+
 FOUNDATION_EXPORT NSNotificationName const SceneAppControllerPreviewDidCloseNotification;
 
 @interface SceneComponent : NSObject
@@ -24,6 +26,7 @@ FOUNDATION_EXPORT NSNotificationName const SceneAppControllerPreviewDidCloseNoti
 - (instancetype)init;
 
 - (void)bindMetalLayer:(CAMetalLayer*)layer;
+- (void)bindMetalLayer:(CAMetalLayer*)layer inHostView:(NSView*)hostView;
 - (void)drawableSizeChangedWithWidth:(NSInteger)width height:(NSInteger)height;
 
 // Mouse position normalized to the view: (0, 0) = top-left,
@@ -91,12 +94,11 @@ FOUNDATION_EXPORT NSNotificationName const SceneAppControllerPreviewDidCloseNoti
 
 @property(nonatomic, copy, nullable) NSURL* assetsDirectoryURL;
 
-- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale enableMetalFX:(BOOL)enable metalfxMode:(NSInteger)metalfxMode outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts textSupersampling:(BOOL)textSupersampling;
+- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale metalfxPolicy:(NSInteger)metalfxPolicy outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts textSupersampling:(BOOL)textSupersampling;
 - (double)currentMaxFps;
 - (BOOL)isAdaptiveFrameRateEnabled;
 - (float)currentMetalfxScale;
-- (BOOL)isMetalFXEnabled;
-- (NSInteger)currentMetalFXUpscalingMode;
+- (NSInteger)currentMetalFXPolicy;
 - (NSInteger)currentOutputScalingMode;
 - (BOOL)isAggressiveOptimizationEnabled;
 - (NSInteger)currentDynamicDistortionQuality;
@@ -110,6 +112,12 @@ FOUNDATION_EXPORT NSNotificationName const SceneAppControllerPreviewDidCloseNoti
 - (BOOL)isDeferredFinalRoiEnabled;
 - (BOOL)isLazyImagePingRtsEnabled;
 - (BOOL)isTextSupersamplingEnabled;
+
+// Web wallpapers use a separate WebKit presentation path. This controls the
+// physical backing resolution used by legacy canvases on Retina displays and
+// therefore intentionally lives outside MetalRendererOptions.
+- (void)setWebRenderScale:(double)scale;
+- (double)currentWebRenderScale;
 
 // Capability query: YES only when the build target + runtime macOS +
 // current Metal device all support MTLFXFrameInterpolator.  The Swift

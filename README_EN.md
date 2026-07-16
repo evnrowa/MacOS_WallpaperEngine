@@ -2,14 +2,14 @@
 
 [简体中文](README.md) | **English**
 
-An open-source Wallpaper Engine-compatible player for macOS, focused on Scene
-wallpapers. It provides a native desktop wallpaper window, video playback,
+An open-source Wallpaper Engine-compatible player for macOS with Scene, Video,
+and Web wallpaper support. It provides a native desktop wallpaper window,
 scripting, audio response, and experimental MetalFX rendering features.
 
 The project is written in C++20, Objective-C++, and Swift. Its interface uses
 SwiftUI, the renderer uses Metal, scripts run through JavaScriptCore, audio
-analysis uses Accelerate/vDSP, and AVFoundation provides video playback and
-video textures.
+analysis uses Accelerate/vDSP, AVFoundation provides video playback and video
+textures, and an isolated WebKit runtime hosts Web wallpapers.
 
 > [!IMPORTANT]
 > SceneMacOS is not an official Wallpaper Engine product. It is not affiliated
@@ -58,7 +58,7 @@ ID, screenshots, logs, and system information in an Issue or PR.
 | --- | :---: | --- |
 | Scene wallpapers | ✅ | Supports `project.json`, `scene.pkg`, `gifscene.pkg`, and unpacked project directories |
 | Video wallpapers | ✅ | Top-level projects with `type: video` use native AVFoundation playback |
-| Web wallpapers | ❌ | The type can be detected, but the current macOS frontend explicitly rejects it |
+| Web wallpapers | ⚠️ | Loads local HTML and ES modules with WebKit; supports user properties, directory files, OGG Vorbis audio, stereo spectrum data, media state/information callbacks, basic mouse events, and adjustable Retina rendering; Windows RGB/iCUE plug-ins do not apply on macOS |
 | Wallpaper library | ✅ | Import, search, type filtering, preview, last selection, and applied-state persistence |
 | Desktop wallpaper window | ✅ | Displays behind Finder icons on the primary display and can restore the main window from the menu bar |
 | Images and materials | ✅ | Textures, material combinations, blending, masks, and common texture animations |
@@ -86,6 +86,7 @@ Regular settings include:
 
 - stretch, fit, and crop display modes;
 - off, 2×, 4×, or 8× MSAA;
+- power-saving, balanced, and native Retina scales for Web wallpapers;
 - maximum frame rate and adaptive idle frame-rate reduction;
 - static-layer caching;
 - high, medium, low, or automatic internal effect resolution;
@@ -96,6 +97,7 @@ Experimental settings include:
 
 | Option | Status | Notes |
 | --- | :---: | --- |
+| MetalFX Auto (default) | 🧪 | Runs an A-B-A startup sample and chooses only between native rendering and Spatial 0.75×; it stays native when the gain is too small, samples are unstable, or CPU encoding regresses |
 | MetalFX Spatial | 🧪 | Renders at a manually selected internal scale and upscales to display resolution; the benefit varies greatly between wallpapers and can be negative |
 | MetalFX Temporal | 🧪 | Uses frame history and motion information; transparent layers, particles, and unsupported shaders may produce ghosting |
 | Shader motion vectors | 🧪 | Generates motion vectors for supported shader paths; unsupported paths reset temporal history |
@@ -221,7 +223,10 @@ export SCENE_NOWPLAYING_CATALOG_ARTWORK=0
 
 - Intel Macs are not supported.
 - Only the primary display currently receives a wallpaper window.
-- Web/HTML wallpapers are not supported.
+- The Web/HTML compatibility layer covers properties, `ondemand` / `fetchall`
+  directories, 128-value stereo audio, and media callbacks. Windows-only
+  RGB/iCUE plug-ins and Ogg/Theora video are outside the current compatibility
+  scope.
 - SceneScript is a compatibility implementation and does not cover every
   official interface or edge case.
 - Some specialized shaders, complex Puppet setups, particles, projections,

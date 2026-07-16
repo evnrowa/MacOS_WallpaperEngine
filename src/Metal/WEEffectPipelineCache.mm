@@ -1749,6 +1749,7 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
                                                 MTLPixelFormat depthPixelFormat,
                                                 ShaderMathVariant mathVariant) {
     WEPipeline out;
+    out.depthPixelFormat = depthPixelFormat;
 
     // Optional: dump raw sources for byte-for-byte comparison against on-disk GLSL.
     if (envFlag("SCENE_WE_DUMP_SHADERS", false)) {

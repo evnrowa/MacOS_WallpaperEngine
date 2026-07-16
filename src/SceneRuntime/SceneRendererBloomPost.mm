@@ -37,7 +37,7 @@ void SceneRenderer::applySceneBloomPostCtx(RenderFrameContext& ctx) {
     const float strength = std::max(0.0f, ctx.scene->bloom.strength);
     if (strength <= 0.0f) return;
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
 
     id<MTLTexture> sceneSource = sampleableSceneTextureCtx(ctx, ctx.full, ctx.fullRtName);
     if (!sceneSource) sceneSource = ctx.full;
@@ -61,7 +61,8 @@ void SceneRenderer::applySceneBloomPostCtx(RenderFrameContext& ctx) {
     };
     drawFullscreen(ctx.cmd, sceneCopy, copySlots, Metal::ShaderKind::Copy, 0,
                    Metal::BlendMode::Disabled, copyUniforms, std::nullopt,
-                   false, true, std::nullopt, "sceneBloomCopy");
+                   false, true, std::nullopt, "sceneBloomCopy",
+                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Bloom);
 
     id<MTLTexture> sceneSample = sampleableSceneTextureCtx(ctx, sceneCopy, sceneCopyName);
     if (!sceneSample) sceneSample = sceneCopy;
@@ -97,19 +98,22 @@ void SceneRenderer::applySceneBloomPostCtx(RenderFrameContext& ctx) {
     };
     drawFullscreen(ctx.cmd, quarter, slots, Metal::ShaderKind::BloomDownsample, 0,
                    Metal::BlendMode::Disabled, bloomUniforms, std::nullopt,
-                   false, true, std::nullopt, "sceneBloomDownsample");
+                   false, true, std::nullopt, "sceneBloomDownsample",
+                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Bloom);
     if (dumpStages) scheduleObjectRtDump(ctx.cmd, quarter, "scene_bloom_quarter");
 
     slots[0] = quarter;
     drawFullscreen(ctx.cmd, eighth, slots, Metal::ShaderKind::BloomBlurHorizontal, 0,
                    Metal::BlendMode::Disabled, bloomUniforms, std::nullopt,
-                   false, true, std::nullopt, "sceneBloomBlurH");
+                   false, true, std::nullopt, "sceneBloomBlurH",
+                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Bloom);
     if (dumpStages) scheduleObjectRtDump(ctx.cmd, eighth, "scene_bloom_blur_h");
 
     slots[0] = eighth;
     drawFullscreen(ctx.cmd, bloom, slots, Metal::ShaderKind::BloomBlurVertical, 0,
                    Metal::BlendMode::Disabled, bloomUniforms, std::nullopt,
-                   false, true, std::nullopt, "sceneBloomBlurV");
+                   false, true, std::nullopt, "sceneBloomBlurV",
+                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Bloom);
     if (dumpStages) scheduleObjectRtDump(ctx.cmd, bloom, "scene_bloom_blur_v");
 
     std::array<id<MTLTexture>, 16> compositeSlots = {
@@ -118,7 +122,8 @@ void SceneRenderer::applySceneBloomPostCtx(RenderFrameContext& ctx) {
     };
     drawFullscreen(ctx.cmd, ctx.full, compositeSlots, Metal::ShaderKind::BloomComposite, 0,
                    Metal::BlendMode::Disabled, bloomUniforms, std::nullopt,
-                   false, true, std::nullopt, "sceneBloomComposite");
+                   false, true, std::nullopt, "sceneBloomComposite",
+                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Bloom);
 
     ctx.fullKnownEmpty = false;
     ctx.writtenRTs.insert((__bridge const void*)ctx.full);

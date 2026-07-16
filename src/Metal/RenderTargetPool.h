@@ -16,8 +16,36 @@
 #include "SceneRuntime/RenderTargetRegistry.h"
 #include "SceneRuntime/RenderResolutionPolicy.h"
 #include "Metal/TextureMemoryStats.h"
+#include "Metal/TransientTextureRetentionPolicy.h"
 
 namespace Metal {
+
+struct TransientRtCacheStats {
+    size_t freeCount = 0;
+    size_t freeAllocatedBytes = 0;
+    size_t budgetAllocatedBytes = 0;
+    size_t countLimit = 0;
+    size_t allocationCount = 0;
+    size_t allocationAllocatedBytes = 0;
+    size_t reuseCount = 0;
+    size_t reuseAllocatedBytes = 0;
+    size_t evictionCount = 0;
+    size_t evictionAllocatedBytes = 0;
+    size_t uncachedReleaseCount = 0;
+    size_t uncachedReleaseAllocatedBytes = 0;
+};
+
+struct TransientRtTrimResult {
+    bool stateChanged = false;
+    size_t beforeCount = 0;
+    size_t beforeAllocatedBytes = 0;
+    size_t releasedCount = 0;
+    size_t releasedAllocatedBytes = 0;
+    size_t afterCount = 0;
+    size_t afterAllocatedBytes = 0;
+    size_t budgetAllocatedBytes = 0;
+    size_t countLimit = 0;
+};
 
 // v0.1：把 Step-1 的“名字系统”升级成“名字 -> MTLTexture”。
 class RenderTargetPool {
@@ -93,8 +121,17 @@ class RenderTargetPool {
     // the physical texture identity to recover the resolved RT name. This
     // keeps aliases and call sites that only carry id<MTLTexture> observable.
     void beginFrame(uint64_t frameIndex);
+    void endFrame(uint64_t frameIndex);
     void noteTextureRead(id<MTLTexture> texture, const char* stage);
     void noteTextureWrite(id<MTLTexture> texture, const char* stage);
+
+    // PERF-21: transient reuse is bounded by both entry count and actual Metal
+    // allocation bytes. Memory pressure and surface suspension only trim the
+    // free list; active transient names and persistent/resolve RTs are never
+    // touched. All calls stay on the renderer's serial queue.
+    TransientRtTrimResult setTransientMemoryPressure(MemoryPressureLevel level);
+    TransientRtTrimResult setTransientSurfaceSuspended(bool suspended);
+    TransientRtCacheStats transientStats() const;
 
     // 返回 _rt_FullFrameBuffer 对应 texture
     id<MTLTexture> fullFramebuffer();
@@ -116,9 +153,32 @@ class RenderTargetPool {
     // getResolveTexture falls back to m_textures.
     std::unordered_map<std::string, id<MTLTexture>> m_textures;
     std::unordered_map<std::string, id<MTLTexture>> m_resolveTextures;
-    std::vector<id<MTLTexture>> m_transientFreeTextures;
+    struct TransientFreeTexture {
+        id<MTLTexture> texture = nil;
+        size_t allocatedBytes = 0;
+    };
+    std::vector<TransientFreeTexture> m_transientFreeTextures;
+    size_t m_transientFreeAllocatedBytes = 0;
     std::unordered_set<std::string> m_activeTransientNames;
     bool m_transientReuseEnabled = true;
+    Detail::TransientTextureRetentionBudgets m_transientBudgets;
+    MemoryPressureLevel m_transientMemoryPressure = MemoryPressureLevel::Normal;
+    bool m_transientSurfaceSuspended = false;
+    size_t m_transientAllocationCount = 0;
+    size_t m_transientAllocationAllocatedBytes = 0;
+    size_t m_transientReuseCount = 0;
+    size_t m_transientReuseAllocatedBytes = 0;
+    size_t m_transientEvictionCount = 0;
+    size_t m_transientEvictionAllocatedBytes = 0;
+    size_t m_transientUncachedReleaseCount = 0;
+    size_t m_transientUncachedReleaseAllocatedBytes = 0;
+    bool m_transientRecoveryPending = false;
+    bool m_transientRecoveryActive = false;
+    uint64_t m_transientRecoveryFrame = 0;
+    size_t m_transientRecoveryAllocationCount = 0;
+    size_t m_transientRecoveryAllocationAllocatedBytes = 0;
+    size_t m_transientRecoveryReuseCount = 0;
+    size_t m_transientRecoveryReuseAllocatedBytes = 0;
     mutable std::unordered_map<std::string, std::string> m_resolvedNames;
     std::unordered_map<std::string, std::pair<int, int>> m_fixedSizes;
     std::unordered_map<std::string, SceneRuntime::RenderTargetExtent> m_configuredExtents;
@@ -168,6 +228,13 @@ class RenderTargetPool {
     id<MTLTexture> ensureResolveTextureForResolvedName(const std::string& resolvedName);
     bool textureMatchesResolvedName(id<MTLTexture> texture,
                                     const std::string& resolvedName) const;
+    Detail::TransientTextureRetentionLimits currentTransientLimits() const;
+    TransientRtTrimResult trimTransientFreeTextures(
+        Detail::TransientTextureRetentionLimits limits,
+        bool armRecoveryFrame);
+    size_t transientTextureAllocatedBytes(id<MTLTexture> texture) const;
+    void noteTransientAllocation(size_t allocatedBytes);
+    void noteTransientReuse(size_t allocatedBytes);
 
     // Compute the expected (w, h) for an entry under current base / drawable
     // sizes.  Used by resize/setBaseSize to keep entries whose target size

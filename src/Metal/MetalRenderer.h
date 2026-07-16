@@ -4,6 +4,7 @@
 #include <string>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 #ifdef __OBJC__
@@ -12,6 +13,8 @@
 #endif
 
 #include "SceneRuntime/SceneRuntime.h"
+#include "Metal/MetalFXAutoPolicy.h"
+#include "Metal/TransientTextureRetentionPolicy.h"
 
 namespace WallpaperEngine::Assets { class AssetLocator; }
 namespace SceneRuntime { class SceneRenderer; }
@@ -45,13 +48,19 @@ enum class MaskBoundaryReconstructionQuality : uint8_t {
 struct EffectQualityAutoState;
 struct ContentAwareQuietState;
 
-enum class MetalFXUpscalingMode : uint8_t {
-    Spatial = 0,
-    Temporal = 1,
+// User-selected routing policy.  Automatic is not an upscaling algorithm: it
+// measures complete Native and Spatial 0.75 command buffers, then keeps one
+// stable route.  Temporal remains a manual-only choice.
+enum class MetalFXRoutingPolicy : uint8_t {
+    Automatic = 0,
+    Native = 1,
+    Spatial = 2,
+    Temporal = 3,
 };
 
 class RenderTargetPool;
 class MetalPipelineCache;
+class GpuTimingAccumulator;
 
 struct MetalRendererOptions {
     // 0 = uncapped (driven by display link refresh)
@@ -62,10 +71,11 @@ struct MetalRendererOptions {
     // becomes exactly maxFps / 2. The configured maxFps itself is never changed.
     bool enableAdaptiveFrameRate = false;
 
-    // MetalFX Spatial Scaler (upscaling) for performance.
-    bool enableMetalFXSpatial = false;
-    MetalFXUpscalingMode metalfxMode = MetalFXUpscalingMode::Spatial;
-    // Render resolution scale (0 < scale <= 1). Only used when MetalFX is enabled.
+    // Fresh installs default to the conservative automatic route. It starts
+    // Native and selects Spatial 0.75 only after a stable full-frame A-B-A win.
+    MetalFXRoutingPolicy metalfxPolicy = MetalFXRoutingPolicy::Automatic;
+    // Manual render-resolution scale (0 < scale <= 1). Automatic always uses
+    // a fixed 0.75 candidate and never mutates this saved manual value.
     float metalfxScale = 0.75f;
 
     // How the authored scene is mapped into the actual output aspect ratio.
@@ -190,15 +200,20 @@ class MetalRenderer {
 
     void drawableSizeChanged(int w, int h);
     void updateOptions(const MetalRendererOptions& options);
+    // Invalidate a completed or in-flight automatic choice after a user
+    // property/component change. Must be called on the serial render queue.
+    void invalidateMetalFXAutoCalibration();
     void markDirty();
     // Records user-facing activity for this renderer only. Continuous scene
     // animation must not call this, otherwise dynamic wallpapers never idle.
     // SceneAppController invokes it on the serial render queue.
     void markInteraction();
-    // Memory-pressure levels 0/1. Always drops diagnostic readbacks; when the
-    // owning surface is paused or occluded, also drops MetalFX/FI resources
-    // that drawableSizeChanged() can rebuild before the next visible frame.
-    void handleMemoryPressure(bool critical, bool releaseDisplayResources);
+    // NORMAL restores cache budgets. WARN drops diagnostic readbacks and
+    // tightens future transient-RT retention. CRITICAL purges the free list;
+    // when the owning surface is paused/occluded, display-sized MetalFX/FI
+    // resources are also dropped and rebuilt before the next visible frame.
+    void handleMemoryPressure(MemoryPressureLevel level,
+                              bool releaseDisplayResources);
     bool needsFrame() const;
     // displayLinkTimeSeconds is the display link's predicted output timestamp.
     // GUI callers provide it so FPS pacing follows the display clock rather
@@ -227,10 +242,10 @@ class MetalRenderer {
     void reanchorAfterSuspension();
     double playbackScale() const { return m_playbackScale.load(std::memory_order_relaxed); }
     double playbackScaleTarget() const { return m_playbackScaleTarget.load(std::memory_order_relaxed); }
-    // Scene-video textures have their own media clock, so freezing only the
-    // animation timeline is insufficient. Called on the render queue by the
-    // app controller whenever its effective pause/occlusion policy changes.
-    void setEmbeddedVideoPaused(bool paused);
+    // Called on the render queue for the effective pause/occlusion state.
+    // Besides pausing Scene video clocks, the suspended edge immediately
+    // releases free transient RTs without touching active or persistent RTs.
+    void setSurfaceSuspended(bool suspended);
 
   private:
     // Encodes one MTLFXFrameInterpolator pass using the current
@@ -242,11 +257,12 @@ class MetalRenderer {
     // on a real-render tick (discard output).
     void encodeFrameInterpolation(id<MTLCommandBuffer> cmd);
 
-    // True when the render path should route through a MetalFX upscaler —
-    // either the manual MetalFX toggle or the dynamic-resolution controller is active.
-    bool spatialUpscaleEnabled() const {
-        return m_options.enableMetalFXSpatial || m_options.enableDynamicResolution;
-    }
+    bool metalfxAutoRequested() const;
+    bool metalfxAutoCalibrationActive() const;
+    bool spatialUpscaleEnabled() const;
+    float effectiveMetalFXScale() const;
+    std::optional<MetalFXAutoSampleTicket> prepareMetalFXAutoForNextFrame();
+    bool metalfxSpatialRouteReady() const;
 
     bool metalfxTemporalRequested() const;
     bool metalfxTemporalHistoryEnabled() const;
@@ -298,6 +314,8 @@ class MetalRenderer {
     uint64_t m_renderResolutionEpoch = 1;
 
     MetalRendererOptions m_options;
+    std::shared_ptr<MetalFXAutoPolicy> m_metalfxAuto;
+    uint64_t m_loggedMetalFXAutoDecisionEpoch = 0;
     std::shared_ptr<EffectQualityAutoState> m_effectQualityAuto;
     std::shared_ptr<ContentAwareQuietState> m_contentQuiet;
     std::atomic_bool m_sceneLikelyDynamic = true;
@@ -431,33 +449,12 @@ class MetalRenderer {
     std::atomic<double> m_playbackScaleTarget{1.0};
     double m_playbackRampSeconds = 0.6;
 
-    // SCENE_GPU_TIMING=1 — rolling GPU-time accumulator sampled from
-    // each command buffer's gpuEndTime - gpuStartTime.  Reported once
-    // per second as (avg_ms, samples, current_fps) so we can
-    // empirically measure optimization effects across commits.
-    double   m_gpuTimingAccumMs = 0.0;
-    uint32_t m_gpuTimingSamples = 0;
-    double   m_gpuTimingLastLogTime = -1.0;
-
-    // Phase 3.3 — per-category GPU-time buckets.  Same source as
-    // m_gpuTimingAccumMs (cmd.GPUEndTime - cmd.GPUStartTime), split
-    // by frame class so we can see what FI / Spatial actually save.
-    //
-    // Logged once per second alongside [GPU-Timing] when SCENE_GPU_TIMING=1:
-    //   real    — plain render tick, no FI active
-    //   realFI  — render tick with FI streaming encode piggy-backed
-    //   interp  — FI-produced synthesized frame (no scene render)
-    //   spatial — render tick with MetalFX Spatial scale pass
-    double   m_gpuTimingRealMs      = 0.0;
-    uint32_t m_gpuTimingRealN       = 0;
-    double   m_gpuTimingRealFiMs    = 0.0;
-    uint32_t m_gpuTimingRealFiN     = 0;
-    double   m_gpuTimingInterpMs    = 0.0;
-    uint32_t m_gpuTimingInterpN     = 0;
-    double   m_gpuTimingSpatialMs   = 0.0;
-    uint32_t m_gpuTimingSpatialN    = 0;
-    double   m_gpuTimingTemporalMs  = 0.0;
-    uint32_t m_gpuTimingTemporalN   = 0;
+    // SCENE_GPU_TIMING=1 — command-buffer completion handlers record into
+    // shared state while drawFrame() atomically drains one-second snapshots.
+    // The shared ownership also keeps late completion handlers independent of
+    // MetalRenderer's lifetime.
+    std::shared_ptr<GpuTimingAccumulator> m_gpuTimingAccumulator;
+    double m_gpuTimingLastLogTime = -1.0;
 
     // Phase 3.3 — programmatic MTLCapture.  SCENE_PROFILE_CAPTURE=<path>
     // starts capture on the first drawFrame after construction, runs

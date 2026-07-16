@@ -16,6 +16,13 @@ static bool cacheDebugEnabled() {
     return s && s[0] == '1' && s[1] == '\0';
 }
 
+static size_t transientBudgetFromEnvironment(const char* name, size_t fallback) {
+    const char* value = ::getenv(name);
+    if (!value || !value[0]) return fallback;
+    const auto parsed = Detail::parseWholeMiB(value);
+    return parsed.value_or(fallback);
+}
+
 static MTLPixelFormat metalPixelFormat(SceneRuntime::RenderTargetPixelFormat format) {
     using SceneRuntime::RenderTargetPixelFormat;
     switch (format) {
@@ -112,6 +119,14 @@ RenderTargetPool::RenderTargetPool(id<MTLDevice> device, SceneRuntime::RenderTar
     const char* transientReuse = ::getenv("SCENE_TRANSIENT_RT_REUSE");
     m_transientReuseEnabled = !(transientReuse && transientReuse[0] == '0' &&
                                 transientReuse[1] == '\0');
+    m_transientBudgets.normalBytes = transientBudgetFromEnvironment(
+        "SCENE_TRANSIENT_RT_BUDGET_MIB",
+        Detail::kDefaultTransientTextureBudgetBytes);
+    m_transientBudgets.warningBytes = transientBudgetFromEnvironment(
+        "SCENE_TRANSIENT_RT_WARN_BUDGET_MIB",
+        Detail::kDefaultTransientTextureWarningBudgetBytes);
+    m_transientBudgets.maxCount = Detail::kDefaultTransientTextureCountLimit;
+    m_transientBudgets = Detail::sanitizeBudgets(m_transientBudgets);
 }
 
 RenderTargetPool::~RenderTargetPool() {
@@ -125,9 +140,9 @@ RenderTargetPool::~RenderTargetPool() {
             NSLog(@"[CacheDebug] RenderTargetPool dtor textures=%zu base=%dx%d drawable=%dx%d",
                   m_textures.size(), m_baseW, m_baseH, m_w, m_h);
         }
+        (void)trimTransientFreeTextures({}, false);
         m_textures.clear();
         m_resolveTextures.clear();
-        m_transientFreeTextures.clear();
         m_activeTransientNames.clear();
         m_resolvedNames.clear();
         m_fixedSizes.clear();
@@ -229,6 +244,164 @@ bool RenderTargetPool::textureMatchesResolvedName(id<MTLTexture> texture,
            (sampleCount > 1 || !mipmapped || texture.mipmapLevelCount > 1);
 }
 
+size_t RenderTargetPool::transientTextureAllocatedBytes(id<MTLTexture> texture) const {
+    if (!texture) return 0;
+    const size_t allocated = static_cast<size_t>(texture.allocatedSize);
+    // allocatedSize is the budget authority because it includes Metal's real
+    // page/alignment cost. Keep a logical fallback for unusual proxy resources
+    // that report zero rather than silently making them free to retain.
+    return allocated > 0 ? allocated : estimateTextureBytes(texture);
+}
+
+Detail::TransientTextureRetentionLimits RenderTargetPool::currentTransientLimits() const {
+    if (!m_transientReuseEnabled) return {};
+    return Detail::transientTextureLimits(
+        m_transientBudgets,
+        m_transientMemoryPressure,
+        m_transientSurfaceSuspended);
+}
+
+void RenderTargetPool::noteTransientAllocation(size_t allocatedBytes) {
+    m_transientAllocationCount = Detail::saturatingAdd(m_transientAllocationCount, 1);
+    m_transientAllocationAllocatedBytes = Detail::saturatingAdd(
+        m_transientAllocationAllocatedBytes, allocatedBytes);
+    if (m_transientRecoveryActive) {
+        m_transientRecoveryAllocationCount = Detail::saturatingAdd(
+            m_transientRecoveryAllocationCount, 1);
+        m_transientRecoveryAllocationAllocatedBytes = Detail::saturatingAdd(
+            m_transientRecoveryAllocationAllocatedBytes, allocatedBytes);
+    }
+}
+
+void RenderTargetPool::noteTransientReuse(size_t allocatedBytes) {
+    m_transientReuseCount = Detail::saturatingAdd(m_transientReuseCount, 1);
+    m_transientReuseAllocatedBytes = Detail::saturatingAdd(
+        m_transientReuseAllocatedBytes, allocatedBytes);
+    if (m_transientRecoveryActive) {
+        m_transientRecoveryReuseCount = Detail::saturatingAdd(
+            m_transientRecoveryReuseCount, 1);
+        m_transientRecoveryReuseAllocatedBytes = Detail::saturatingAdd(
+            m_transientRecoveryReuseAllocatedBytes, allocatedBytes);
+    }
+}
+
+TransientRtTrimResult RenderTargetPool::trimTransientFreeTextures(
+    Detail::TransientTextureRetentionLimits limits,
+    bool armRecoveryFrame) {
+    const auto decision = Detail::decideTransientTextureTrim(
+        m_transientFreeTextures.begin(),
+        m_transientFreeTextures.end(),
+        m_transientFreeAllocatedBytes,
+        limits,
+        [](const TransientFreeTexture& entry) { return entry.allocatedBytes; });
+
+    for (size_t i = 0; i < decision.releasedCount; ++i) {
+        id<MTLTexture> texture = m_transientFreeTextures[i].texture;
+        if (texture) {
+            m_lifetimeNameByTexture.erase((__bridge const void*)texture);
+        }
+    }
+    if (decision.releasedCount > 0) {
+        m_transientFreeTextures.erase(
+            m_transientFreeTextures.begin(),
+            m_transientFreeTextures.begin() +
+                static_cast<std::ptrdiff_t>(decision.releasedCount));
+        m_transientEvictionCount = Detail::saturatingAdd(
+            m_transientEvictionCount, decision.releasedCount);
+        m_transientEvictionAllocatedBytes = Detail::saturatingAdd(
+            m_transientEvictionAllocatedBytes, decision.releasedBytes);
+        if (armRecoveryFrame) m_transientRecoveryPending = true;
+    }
+    m_transientFreeAllocatedBytes = decision.retainedBytes;
+
+    TransientRtTrimResult result;
+    result.beforeCount = decision.beforeCount;
+    result.beforeAllocatedBytes = decision.beforeBytes;
+    result.releasedCount = decision.releasedCount;
+    result.releasedAllocatedBytes = decision.releasedBytes;
+    result.afterCount = decision.retainedCount;
+    result.afterAllocatedBytes = decision.retainedBytes;
+    result.budgetAllocatedBytes = limits.maxBytes;
+    result.countLimit = limits.maxCount;
+    return result;
+}
+
+TransientRtCacheStats RenderTargetPool::transientStats() const {
+    const auto limits = currentTransientLimits();
+    TransientRtCacheStats stats;
+    stats.freeCount = m_transientFreeTextures.size();
+    stats.freeAllocatedBytes = m_transientFreeAllocatedBytes;
+    stats.budgetAllocatedBytes = limits.maxBytes;
+    stats.countLimit = limits.maxCount;
+    stats.allocationCount = m_transientAllocationCount;
+    stats.allocationAllocatedBytes = m_transientAllocationAllocatedBytes;
+    stats.reuseCount = m_transientReuseCount;
+    stats.reuseAllocatedBytes = m_transientReuseAllocatedBytes;
+    stats.evictionCount = m_transientEvictionCount;
+    stats.evictionAllocatedBytes = m_transientEvictionAllocatedBytes;
+    stats.uncachedReleaseCount = m_transientUncachedReleaseCount;
+    stats.uncachedReleaseAllocatedBytes =
+        m_transientUncachedReleaseAllocatedBytes;
+    return stats;
+}
+
+TransientRtTrimResult RenderTargetPool::setTransientMemoryPressure(
+    MemoryPressureLevel level) {
+    const bool changed = level != m_transientMemoryPressure;
+    m_transientMemoryPressure = level;
+    const auto limits = currentTransientLimits();
+    if (level == MemoryPressureLevel::Critical) {
+        // CRITICAL is an immediate stale-cache purge, not a permanent
+        // retention=0 mode for a visible dynamic surface. Subsequent frames
+        // may rebuild only the elevated-pressure working set; keeping zero
+        // until NORMAL would allocate and drop tens of MiB every frame.
+        auto result = trimTransientFreeTextures({}, true);
+        result.budgetAllocatedBytes = limits.maxBytes;
+        result.countLimit = limits.maxCount;
+        result.stateChanged = changed;
+        return result;
+    }
+    if (m_transientSurfaceSuspended) {
+        auto result = trimTransientFreeTextures(limits, true);
+        result.stateChanged = changed;
+        return result;
+    }
+
+    // WARN lowers the limit for future releases but intentionally avoids an
+    // immediate cache walk. The next transient release applies the tighter
+    // limit; NORMAL simply restores the regular budget.
+    TransientRtTrimResult result;
+    result.stateChanged = changed;
+    result.beforeCount = m_transientFreeTextures.size();
+    result.beforeAllocatedBytes = m_transientFreeAllocatedBytes;
+    result.afterCount = result.beforeCount;
+    result.afterAllocatedBytes = result.beforeAllocatedBytes;
+    result.budgetAllocatedBytes = limits.maxBytes;
+    result.countLimit = limits.maxCount;
+    return result;
+}
+
+TransientRtTrimResult RenderTargetPool::setTransientSurfaceSuspended(bool suspended) {
+    const bool changed = suspended != m_transientSurfaceSuspended;
+    m_transientSurfaceSuspended = suspended;
+    const auto limits = currentTransientLimits();
+    if (suspended) {
+        auto result = trimTransientFreeTextures(limits, true);
+        result.stateChanged = changed;
+        return result;
+    }
+
+    TransientRtTrimResult result;
+    result.stateChanged = changed;
+    result.beforeCount = m_transientFreeTextures.size();
+    result.beforeAllocatedBytes = m_transientFreeAllocatedBytes;
+    result.afterCount = result.beforeCount;
+    result.afterAllocatedBytes = result.beforeAllocatedBytes;
+    result.budgetAllocatedBytes = limits.maxBytes;
+    result.countLimit = limits.maxCount;
+    return result;
+}
+
 void RenderTargetPool::resize(int drawableWidth, int drawableHeight) {
     if (drawableWidth <= 0 || drawableHeight <= 0) return;
 
@@ -245,7 +418,7 @@ void RenderTargetPool::resize(int drawableWidth, int drawableHeight) {
     // A drawable-size change may also alter object-local fixed sizes. Avoid
     // retaining stale free textures; active/persistent entries are handled by
     // rebuildMismatched below.
-    m_transientFreeTextures.clear();
+    (void)trimTransientFreeTextures({}, false);
 
     const size_t dropped = rebuildMismatched();
     if (dropped > 0) m_authoredSizesByTexture.clear();
@@ -267,7 +440,7 @@ void RenderTargetPool::setBaseSize(int width, int height) {
     m_baseW = width;
     m_baseH = height;
 
-    m_transientFreeTextures.clear();
+    (void)trimTransientFreeTextures({}, false);
 
     const size_t dropped = rebuildMismatched();
     if (dropped > 0) m_authoredSizesByTexture.clear();
@@ -480,8 +653,12 @@ id<MTLTexture> RenderTargetPool::getTransientTexture(const std::string& name) {
         return it->second;
     }
     for (auto it = m_transientFreeTextures.begin(); it != m_transientFreeTextures.end(); ++it) {
-        if (!textureMatchesResolvedName(*it, resolved)) continue;
-        id<MTLTexture> texture = *it;
+        if (!textureMatchesResolvedName(it->texture, resolved)) continue;
+        id<MTLTexture> texture = it->texture;
+        const size_t allocatedBytes = it->allocatedBytes;
+        m_transientFreeAllocatedBytes = allocatedBytes > m_transientFreeAllocatedBytes
+            ? 0
+            : m_transientFreeAllocatedBytes - allocatedBytes;
         m_transientFreeTextures.erase(it);
         m_textures.emplace(resolved, texture);
         m_activeTransientNames.insert(resolved);
@@ -489,10 +666,14 @@ id<MTLTexture> RenderTargetPool::getTransientTexture(const std::string& name) {
             m_authoredSizesByTexture[(__bridge const void*)texture] = authored->second;
         }
         trackLifetimeTexture(resolved, texture, false);
+        noteTransientReuse(allocatedBytes);
         return texture;
     }
     id<MTLTexture> texture = ensureTextureForResolvedName(resolved);
-    if (texture) m_activeTransientNames.insert(resolved);
+    if (texture) {
+        m_activeTransientNames.insert(resolved);
+        noteTransientAllocation(transientTextureAllocatedBytes(texture));
+    }
     return texture;
 }
 
@@ -504,17 +685,38 @@ void RenderTargetPool::releaseTransientTexture(const std::string& name) {
     if (it == m_textures.end() || !it->second) return;
     id<MTLTexture> texture = it->second;
     m_textures.erase(it);
-    m_resolveTextures.erase(resolved);
-    m_authoredSizesByTexture.erase((__bridge const void*)texture);
-    m_transientFreeTextures.push_back(texture);
-    // Bound stale-size retention when scripts animate an object's local RT
-    // dimensions. The current explicit user (object-space passthrough) needs
-    // only a small number of pairs per frame; 32 leaves ample reuse headroom
-    // without turning the free list into an unbounded scene-lifetime cache.
-    constexpr size_t kMaxTransientFreeTextures = 32;
-    if (m_transientFreeTextures.size() > kMaxTransientFreeTextures) {
-        m_transientFreeTextures.erase(m_transientFreeTextures.begin());
+    if (auto resolveIt = m_resolveTextures.find(resolved);
+        resolveIt != m_resolveTextures.end()) {
+        if (resolveIt->second) {
+            m_lifetimeNameByTexture.erase(
+                (__bridge const void*)resolveIt->second);
+        }
+        m_resolveTextures.erase(resolveIt);
     }
+    m_authoredSizesByTexture.erase((__bridge const void*)texture);
+    const size_t allocatedBytes = transientTextureAllocatedBytes(texture);
+    const auto limits = currentTransientLimits();
+
+    // An individually oversized resource must not flush a useful smaller
+    // cache before being rejected itself. Drop it directly; aggregate
+    // overages continue to use oldest-first eviction below.
+    if (limits.maxCount == 0 || allocatedBytes > limits.maxBytes) {
+        m_lifetimeNameByTexture.erase((__bridge const void*)texture);
+        m_transientUncachedReleaseCount = Detail::saturatingAdd(
+            m_transientUncachedReleaseCount, 1);
+        m_transientUncachedReleaseAllocatedBytes = Detail::saturatingAdd(
+            m_transientUncachedReleaseAllocatedBytes, allocatedBytes);
+        // WARN intentionally defers its cache walk until the next release.
+        // Rejecting an oversized new entry must preserve an old cache that is
+        // already within limits, while still shrinking an old cache that was
+        // above the newly tightened budget.
+        (void)trimTransientFreeTextures(limits, false);
+        return;
+    }
+    m_transientFreeTextures.push_back({texture, allocatedBytes});
+    m_transientFreeAllocatedBytes = Detail::saturatingAdd(
+        m_transientFreeAllocatedBytes, allocatedBytes);
+    (void)trimTransientFreeTextures(limits, false);
 }
 
 id<MTLTexture> RenderTargetPool::getResolveTexture(const std::string& name) {
@@ -642,6 +844,20 @@ void RenderTargetPool::emitLifetimeReport() const {
 }
 
 void RenderTargetPool::beginFrame(uint64_t frameIndex) {
+    if (m_transientRecoveryPending) {
+        m_transientRecoveryPending = false;
+        m_transientRecoveryActive = true;
+        m_transientRecoveryFrame = frameIndex;
+        m_transientRecoveryAllocationCount = 0;
+        m_transientRecoveryAllocationAllocatedBytes = 0;
+        m_transientRecoveryReuseCount = 0;
+        m_transientRecoveryReuseAllocatedBytes = 0;
+    } else if (m_transientRecoveryActive) {
+        // A static/conditional first frame may not need any transient RT. Keep
+        // the recovery window armed until the first frame that actually
+        // allocates or reuses one, rather than logging a misleading zero spike.
+        m_transientRecoveryFrame = frameIndex;
+    }
     if (!m_lifetimeStatsEnabled) return;
     if (m_lifetimeCurrentFrame != frameIndex) {
         finalizeLifetimeFrame();
@@ -654,6 +870,31 @@ void RenderTargetPool::beginFrame(uint64_t frameIndex) {
         m_lifetimeCurrentFrame = frameIndex;
         m_lifetimeAccessOrdinal = 0;
     }
+}
+
+void RenderTargetPool::endFrame(uint64_t frameIndex) {
+    if (!m_transientRecoveryActive || frameIndex != m_transientRecoveryFrame) return;
+    if (m_transientRecoveryAllocationCount == 0 &&
+        m_transientRecoveryReuseCount == 0) {
+        return;
+    }
+    const auto cache = transientStats();
+    std::fprintf(stderr,
+                 "[TransientRT] recoveryFrame=%llu allocations=%zu allocatedMiB=%.3f "
+                 "reuses=%zu reusedMiB=%.3f freeCount=%zu freeMiB=%.3f budgetMiB=%.3f\n",
+                 static_cast<unsigned long long>(frameIndex),
+                 m_transientRecoveryAllocationCount,
+                 static_cast<double>(m_transientRecoveryAllocationAllocatedBytes) /
+                     static_cast<double>(Detail::kMiB),
+                 m_transientRecoveryReuseCount,
+                 static_cast<double>(m_transientRecoveryReuseAllocatedBytes) /
+                     static_cast<double>(Detail::kMiB),
+                 cache.freeCount,
+                 static_cast<double>(cache.freeAllocatedBytes) /
+                     static_cast<double>(Detail::kMiB),
+                 static_cast<double>(cache.budgetAllocatedBytes) /
+                     static_cast<double>(Detail::kMiB));
+    m_transientRecoveryActive = false;
 }
 
 void RenderTargetPool::noteTextureAccess(id<MTLTexture> texture,
@@ -713,9 +954,9 @@ TextureMemoryStats RenderTargetPool::memoryStats() const {
         }
     }
     size_t transientIndex = 0;
-    for (id<MTLTexture> texture : m_transientFreeTextures) {
+    for (const TransientFreeTexture& entry : m_transientFreeTextures) {
         const std::string name = "_transient_free_" + std::to_string(transientIndex++);
-        if (recordUnique(texture, name, "rt-transient-free")) {
+        if (recordUnique(entry.texture, name, "rt-transient-free")) {
             stats.renderTargetCount += 1;
         }
     }

@@ -1,5 +1,6 @@
 // SceneRendererDraw.mm — Draw/pipeline helper methods extracted from SceneRenderer.mm.
 #import "SceneRenderer.h"
+#import "SceneRendererFrameContext.h"
 
 #import <Foundation/Foundation.h>
 
@@ -271,7 +272,7 @@ Metal::ComboMask SceneRenderer::comboMaskForPass(const ScenePass& pass) const {
     return mask;
 }
 
-void SceneRenderer::drawFullscreen(id<MTLCommandBuffer> cmd,
+bool SceneRenderer::drawFullscreen(id<MTLCommandBuffer> cmd,
                                   id<MTLTexture> dst,
                                   const std::array<id<MTLTexture>, 16>& textures,
                                   Metal::ShaderKind kind,
@@ -282,8 +283,10 @@ void SceneRenderer::drawFullscreen(id<MTLCommandBuffer> cmd,
                                   bool preserveDestination,
                                   bool destinationKnownEmpty,
                                   std::optional<MTLClearColor> clearColor,
-                                  const char* debugLabel) {
-    if (!dst || !textures[0]) return;
+                                  const char* debugLabel,
+                                  EncoderBoundaryStats* boundaryStats,
+                                  StandaloneEncoderSource source) {
+    if (!cmd || !dst || !textures[0]) return false;
 
     // Ensure predictable bindings across passes.
     std::array<id<MTLTexture>, 16> texSlots = textures;
@@ -335,6 +338,8 @@ void SceneRenderer::drawFullscreen(id<MTLCommandBuffer> cmd,
     }
 
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return false;
+    if (boundaryStats) boundaryStats->noteStandaloneOpen(source);
     if (debugLabel && debugLabel[0]) {
         enc.label = [NSString stringWithFormat:@"drawFullscreen/%s", debugLabel];
     } else {
@@ -342,11 +347,14 @@ void SceneRenderer::drawFullscreen(id<MTLCommandBuffer> cmd,
     }
     EncoderBindings bindings;
     bindings.reset();
-    drawFullscreenIntoEncoder(enc, dst, texSlots, kind, comboMask, blend, uniforms, scissor, &bindings);
+    const bool drew = drawFullscreenIntoEncoder(
+        enc, dst, texSlots, kind, comboMask, blend, uniforms, scissor, &bindings);
     [enc endEncoding];
+    if (boundaryStats) boundaryStats->noteStandaloneClose(source);
+    return drew;
 }
 
-void SceneRenderer::drawFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
+bool SceneRenderer::drawFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
                                              id<MTLTexture> dst,
                                              const std::array<id<MTLTexture>, 16>& textures,
                                              Metal::ShaderKind kind,
@@ -355,15 +363,15 @@ void SceneRenderer::drawFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
                                              const FragmentUniforms& uniforms,
                                              std::optional<MTLScissorRect> scissor,
                                              EncoderBindings* bindings) {
-    if (!textures[0] || !dst) return;
+    if (!enc || !textures[0] || !dst) return false;
     if (bindings && !bindings->valid) bindings->reset();
-
-    m_rts.noteTextureWrite(dst, "builtin.draw");
 
     bindViewportAndScissor(enc, dst, scissor, bindings);
 
     const uint8_t drawSampleCount = (uint8_t)std::max<NSUInteger>(1u, dst.sampleCount);
     id<MTLRenderPipelineState> pso = m_pso.pipeline(kind, comboMask, blend, drawSampleCount);
+    if (!pso) return false;
+    m_rts.noteTextureWrite(dst, "builtin.draw");
     if (!bindings || bindings->pipelineState != pso) {
         [enc setRenderPipelineState:pso];
         if (bindings) bindings->pipelineState = pso;
@@ -432,6 +440,7 @@ void SceneRenderer::drawFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
     bindSampler(0, bloomPass && m_samplerBloom ? m_samplerBloom : m_sampler);
 
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return true;
 }
 
 bool SceneRenderer::drawWEFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
@@ -506,7 +515,19 @@ bool SceneRenderer::drawWEFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
     std::map<std::string, int> resolvedPipelineCombos;
     const std::map<std::string, int>* pipelineCombosPtr = &combos;
     bool decoratedPipelineCombos = false;
-    if (hasSceneLightCombos) {
+    const auto lightComboMatches = [&](const char* name, size_t count) {
+        const auto it = combos.find(name);
+        return count > 0
+            ? (it != combos.end() && it->second == (int)count)
+            : (it == combos.end() || it->second == 0);
+    };
+    const bool lightCombosAlreadyResolved =
+        lightComboMatches("LIGHTS_POINT", m_activeSceneLights.pointColor.size()) &&
+        lightComboMatches("LIGHTS_SPOT", m_activeSceneLights.spotColor.size()) &&
+        lightComboMatches("LIGHTS_TUBE", m_activeSceneLights.tubeColor.size()) &&
+        lightComboMatches("LIGHTS_DIRECTIONAL",
+                          m_activeSceneLights.directionalColor.size());
+    if (hasSceneLightCombos && !lightCombosAlreadyResolved) {
         if (!decoratedPipelineCombos) resolvedPipelineCombos = combos;
         if (!m_activeSceneLights.pointColor.empty()) {
             resolvedPipelineCombos["LIGHTS_POINT"] = (int)m_activeSceneLights.pointColor.size();
@@ -533,7 +554,22 @@ bool SceneRenderer::drawWEFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
     const Metal::WEPipeline* prog =
         (decoratedPipelineCombos || alphaDomainChangesBlendMode) ? nullptr : preflightPipeline;
     if (!prog) {
-        prog = m_we->get(shaderBase, pipelineCombos, assets, dst.pixelFormat, blendMode, writeMaskOverride, framebufferFetchTexSlot, drawSampleCount, hasMotionOutput);
+        const bool modelDepthAttachment =
+            m_activeModelDraw &&
+            (pass.depthtest ==
+                 WallpaperEngine::Data::Model::DepthtestMode_Enabled ||
+             pass.depthwrite ==
+                 WallpaperEngine::Data::Model::DepthwriteMode_Enabled);
+        const MTLPixelFormat drawDepthPixelFormat = preflightPipeline
+            ? preflightPipeline->depthPixelFormat
+            : (modelDepthAttachment
+                ? MTLPixelFormatDepth32Float
+                : MTLPixelFormatInvalid);
+        prog = m_we->get(
+            shaderBase, pipelineCombos, assets, dst.pixelFormat, blendMode,
+            writeMaskOverride, framebufferFetchTexSlot, drawSampleCount,
+            hasMotionOutput, false, nullptr,
+            drawDepthPixelFormat);
     }
     if (!prog || !prog->ok || !prog->pso) {
         static std::unordered_set<std::string> s_loggedNullProg;
@@ -2183,7 +2219,9 @@ bool SceneRenderer::drawWEFullscreen(id<MTLCommandBuffer> cmd,
                                     bool preserveDestination,
                                     bool destinationKnownEmpty,
                                     float timeSeconds,
-	                std::optional<MTLClearColor> clearColor,
+		                            EncoderBoundaryStats* boundaryStats,
+		                            StandaloneEncoderSource source,
+		                std::optional<MTLClearColor> clearColor,
 	                                    std::optional<MTLColorWriteMask> writeMaskOverride,
 		                                    id<MTLTexture> resolveDst,
 		                                    id<MTLTexture> motionDst,
@@ -2193,9 +2231,9 @@ bool SceneRenderer::drawWEFullscreen(id<MTLCommandBuffer> cmd,
 		                                    const Metal::WEPipeline* motionPreflightPipeline,
 		                                    bool motionStoreDontCare,
 		                                    std::optional<glm::mat4> effectTextureProjectionMatrix,
-                                        const SceneObject* gpuProfileObject,
-                                        const std::string* gpuProfileDstName,
-                                        bool preserveMotionAttachments) {
+		                const SceneObject* gpuProfileObject,
+		                const std::string* gpuProfileDstName,
+		                bool preserveMotionAttachments) {
     if (!m_we || !dst || !textures[0] || !m_fullscreenVB) return false;
 
     const uint8_t sampleCount = (uint8_t)std::max<NSUInteger>(1u, dst.sampleCount);
@@ -2310,11 +2348,13 @@ bool SceneRenderer::drawWEFullscreen(id<MTLCommandBuffer> cmd,
     } else {
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
     }
-    // When dst is MSAA (sampleCount > 1), set storeAction to
-    // MultisampleResolve so the GPU resolves into resolveDst at endEncoding.
+    // Resolve for downstream sampling while retaining the multisample
+    // attachment: a later scene encoder may load and continue blending into
+    // the same dst before the frame ends.
     if (sampleCount > 1 && resolveDst != nil) {
         rp.colorAttachments[0].resolveTexture = resolveDst;
-        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.colorAttachments[0].storeAction =
+            MTLStoreActionStoreAndMultisampleResolve;
     } else {
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     }
@@ -2348,12 +2388,15 @@ bool SceneRenderer::drawWEFullscreen(id<MTLCommandBuffer> cmd,
     }
 
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return false;
+    if (boundaryStats) boundaryStats->noteStandaloneOpen(source);
     enc.label = [NSString stringWithFormat:@"drawWEFullscreen/%s",
                  pass.shaderName.empty() ? "(unnamed)" : pass.shaderName.c_str()];
     EncoderBindings bindings;
     bindings.reset();
     const bool didDraw = drawWEFullscreenIntoEncoder(enc, assets, scene, pass, dst, textures, textureNames, samplers, combos, blendMode, objectAlpha, objectColor4, modelMatrix, viewProjMatrix, modelViewProjMatrix, scissor, uvScale, uvOffset, quadSpace, customVertices, timeSeconds, &bindings, writeMaskOverride, -1, 1.0f, std::nullopt, std::nullopt, 1.0f, preflight, useMotionOutput, motionDeltaTime, previousMotionTexture, effectTextureProjectionMatrix);
     [enc endEncoding];
+    if (boundaryStats) boundaryStats->noteStandaloneClose(source);
     if (effectGpuSampleBuffer && gpuProfileObject) {
         static const std::string kUnnamedProfileDst = "<unnamed>";
         scheduleEffectPassGpuProfile(cmd,

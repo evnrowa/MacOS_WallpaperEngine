@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <cstdint>
 #include <string>
@@ -17,6 +18,7 @@
 @class TextureVideoHost;
 #endif
 
+#include "Assets/VideoPlaybackPolicy.h"
 #include "Metal/TextureMemoryStats.h"
 #include "WallpaperEngine/Assets/AssetLocator.h"
 
@@ -198,6 +200,28 @@ class TextureLoader {
       id<MTLTexture> pendingTexture = nil;
       double pendingTime = -1.0;
       bool conversionInFlight = false;
+      // Diagnostic ownership ticket for the single asynchronous NV12 -> BGRA
+      // conversion allowed per entry.  These fields are populated before the
+      // Metal command buffer is committed and cleared on m_videoQueue only.
+      // They are retained only when texture resource diagnostics are enabled,
+      // so the normal renderer path does not add another queue transaction or
+      // prolong decoder-surface lifetimes.
+      uint64_t inFlightConversionSerial = 0;
+      uint64_t inFlightTransportGeneration = 0;
+      id<MTLTexture> inFlightTexture = nil;
+      bool inFlightHasYPlaneView = false;
+      bool inFlightHasUVPlaneView = false;
+      size_t inFlightYPlaneWidth = 0;
+      size_t inFlightYPlaneHeight = 0;
+      size_t inFlightUVPlaneWidth = 0;
+      size_t inFlightUVPlaneHeight = 0;
+      CVPixelBufferRef inFlightPixelBuffer = nullptr;
+      uint64_t inFlightBackingIdentity = 0;
+      bool inFlightBackingIsIOSurface = false;
+      size_t inFlightBackingBytes = 0;
+      size_t inFlightYLogicalBytes = 0;
+      size_t inFlightUVLogicalBytes = 0;
+      bool inFlightByteEstimateOverflowed = false;
       std::string tempPath;
       bool initializedTimeline = false;
       bool paused = false;
@@ -208,6 +232,10 @@ class TextureLoader {
       double playStartWall = 0.0;
       double playStartMedia = 0.0;
       double timelineRate = 1.0;
+      // Most recent renderer Scene time supplied to loadTextureAtTime(). This
+      // clock is already host-rate integrated and therefore remains frozen
+      // while the display link is suspended.
+      double lastSceneTime = 0.0;
       uint64_t transportGeneration = 0;
       bool transportStarted = false;
       bool prerollReady = false;
@@ -215,14 +243,30 @@ class TextureLoader {
       // speed a non-blocking periodic AVPlayer observation is authoritative.
       bool sceneClockSampling = false;
     };
+    static bool clearVideoConversionResources(VideoEntry& entry,
+                                              uint64_t expectedSerial = 0);
     static void disposeVideoEntry(VideoEntry& entry, bool reusable = false);
     std::map<std::string, std::unique_ptr<VideoEntry>> m_videoCache;
     std::map<std::string, VideoControl> m_videoControls;
 
     dispatch_queue_t m_videoQueue = nullptr;
     void* m_videoQueueKey = nullptr;
+    // Requested state can change on the host/main thread after the render
+    // display link has already stopped.  It is therefore kept separately
+    // from the video-queue-owned effective state.  Repeated steady-state
+    // updates return before touching the dispatch queue.
+    std::mutex m_requestedVideoPlaybackMutex;
+    Detail::GlobalVideoPlaybackPolicy m_requestedVideoPlayback;
+    std::atomic_uint64_t m_requestedVideoPlaybackRevision{0};
+    uint64_t m_appliedVideoPlaybackRevision = 0; // video queue only
+    std::atomic_bool m_videoEntriesExist{false};
     bool m_globalVideoPaused = false;
     double m_globalVideoPlaybackRate = 1.0;
+    uint64_t m_nextVideoConversionSerial = 1; // video queue only
+    void requestGlobalPlaybackState(std::optional<bool> paused,
+                                    std::optional<double> rate);
+    void synchronizeRequestedGlobalPlaybackStateOnVideoQueue(
+        bool pauseExistingTransports);
     id<MTLCommandQueue> m_videoCommandQueue = nil;
     id<MTLLibrary> m_videoLibrary = nil;
     id<MTLComputePipelineState> m_yuvToBgraPipeline = nil;

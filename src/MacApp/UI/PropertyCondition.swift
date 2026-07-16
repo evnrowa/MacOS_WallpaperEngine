@@ -228,7 +228,7 @@ enum PropertyCondition {
                 return .bool(prop.boolValue)
             case .slider:
                 return .number(prop.numberValue)
-            case .combo, .color, .textinput, .scenetexture, .file:
+            case .combo, .color, .textinput, .scenetexture, .file, .directory:
                 if let n = Double(prop.stringValue) { return .number(n) }
                 return .string(prop.stringValue)
             case .text, .group, .unknown:

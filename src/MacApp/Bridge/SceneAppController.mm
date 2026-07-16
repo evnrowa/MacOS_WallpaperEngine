@@ -1,6 +1,7 @@
 #import "SceneAppController.h"
 #import "MetalView.h"
 #import "MacApp/Wallpaper/VideoWallpaperPlayer.h"
+#import "MacApp/Wallpaper/WebWallpaperPlayer.h"
 
 #import <Metal/Metal.h>
 #if defined(__has_include) && __has_include(<MetalFX/MetalFX.h>)
@@ -25,6 +26,7 @@
 #include "Metal/PlaybackTransition.h"
 #include "Metal/SignpostScope.h"
 #include "MacApp/Wallpaper/WallpaperProjectDescriptor.h"
+#include "DisplayLinkPolicy.h"
 #include "DrawableCountPolicy.h"
 #include "SceneRuntime/SceneLoader.h"
 #include "SceneRuntime/ViewportPlacement.h"
@@ -161,12 +163,17 @@ static bool cacheDebugEnabled() {
     std::unique_ptr<Metal::MetalRenderer> _renderer;
     VideoWallpaperPlayer* _videoPlayer;
     std::atomic_bool _mainVideoActive;
+    WebWallpaperPlayer* _webPlayer;
+    std::atomic_bool _mainWebActive;
+    double _webRenderScale;
     std::unique_ptr<WallpaperEngine::Assets::AssetLocator> _previewAssets;
     SceneRuntime::SceneRuntime _previewScene;
     std::filesystem::path _previewProjectJsonPath;
     std::string _previewProjectKey;
     VideoWallpaperPlayer* _previewVideoPlayer;
     std::atomic_bool _previewVideoActive;
+    WebWallpaperPlayer* _previewWebPlayer;
+    std::atomic_bool _previewWebActive;
     std::optional<std::filesystem::path> _assetsDirectoryOverride;
     // Per-wallpaper user-property overrides applied to a scene before shader compile
     // (see -setPersistedPropertyOverrides:).  Mutated/read only on _renderQueue.
@@ -176,6 +183,16 @@ static bool cacheDebugEnabled() {
     std::optional<glm::vec2> _previewMouseInput01;
 
     CVDisplayLinkRef _displayLink;
+    // The CoreVideo object is created, started, stopped and released only on
+    // the main thread. Render/backend state is mirrored into atomics so a
+    // render-queue transition can request a fresh main-thread policy decision
+    // without dereferencing renderer pointers across queues.
+    BOOL _displayLinkRunning;
+    std::atomic_bool _displayLinkShutdown;
+    std::atomic_bool _displayLinkPolicyUpdatePending;
+    std::atomic_bool _displayLinkLifetimeRequested;
+    std::atomic_bool _mainSceneRendererActive;
+    std::atomic_bool _previewSceneRendererActive;
     Metal::MetalRendererOptions _options;
     dispatch_queue_t _renderQueue;
     void* _renderQueueKey;
@@ -186,6 +203,8 @@ static bool cacheDebugEnabled() {
     std::filesystem::path _launchCwd;
     CAMetalLayer* _layer;
     CAMetalLayer* _previewLayer;
+    __weak NSView* _hostView;
+    __weak NSView* _previewHostView;
     NSWindow* _previewWindow;
     BOOL _isLoading;
     std::atomic_bool _paused;
@@ -202,6 +221,7 @@ static bool cacheDebugEnabled() {
     // carries the same playback ramp for their AVPlayer backend. Scene
     // projects use MetalRenderer's scale and forward it to material videos.
     std::atomic<double> _videoPlaybackScale;
+    std::atomic_bool _videoPlaybackClockResetPending;
     double _videoPlaybackClockPrev;
 
     // Window-occlusion pause — suspends drawFrame when the target
@@ -220,13 +240,22 @@ static bool cacheDebugEnabled() {
 - (void)markRenderersDirtyOnQueue;
 - (void)markWallpaperInteractionOnQueue;
 - (void)markPreviewInteractionOnQueue;
+- (void)invalidateWallpaperMetalFXAutoOnQueue;
+- (void)invalidatePreviewMetalFXAutoOnQueue;
 - (void)handleMemoryPressureEvent:(unsigned long)data;
 - (void)syncVideoPlaybackState;
 - (void)syncEmbeddedVideoPlaybackStateOnQueue;
+- (void)requestDisplayLinkPolicyUpdate;
+- (void)applyDisplayLinkPolicyOnMainThread;
+- (void)destroyDisplayLinkOnMainThread;
+- (SceneMacOS::DisplayLinkPolicyState)displayLinkPolicyState;
 - (BOOL)isWallpaperSurfaceSuspended;
 - (BOOL)isPreviewSurfaceSuspended;
 - (void)clearMainVideoPlayer;
 - (void)clearPreviewVideoPlayer;
+- (void)clearMainWebPlayer;
+- (void)clearPreviewWebPlayer;
+- (NSDictionary<NSString*, NSString*>*)persistedPropertyOverridesSnapshot;
 - (BOOL)installMainVideoAtURL:(NSURL*)contentURL
                     projectURL:(NSURL*)projectURL
                          error:(NSError**)error;
@@ -234,6 +263,13 @@ static bool cacheDebugEnabled() {
                        projectURL:(NSURL*)projectURL
                              key:(NSString*)key
                            error:(NSError**)error;
+- (BOOL)installMainWebAtURL:(NSURL*)contentURL
+                  projectURL:(NSURL*)projectURL
+                       error:(NSError**)error;
+- (BOOL)installPreviewWebAtURL:(NSURL*)contentURL
+                     projectURL:(NSURL*)projectURL
+                            key:(NSString*)key
+                          error:(NSError**)error;
 @end
 
 @implementation SceneAppController
@@ -242,15 +278,19 @@ static bool cacheDebugEnabled() {
     _previewPaused = true;
     _previewWindowOccluded = true;
     _previewVideoActive = false;
+    _previewWebActive = false;
+    [self requestDisplayLinkPolicyUpdate];
 
     auto teardownPreview = ^{
         @autoreleasepool {
             _previewRenderer.reset();
+            _previewSceneRendererActive = false;
             _previewAssets.reset();
             _previewScene = SceneRuntime::SceneRuntime();
             _previewProjectKey.clear();
             _previewProjectJsonPath.clear();
         }
+        [self requestDisplayLinkPolicyUpdate];
     };
     if (dispatch_get_specific(_renderQueueKey)) {
         teardownPreview();
@@ -260,6 +300,7 @@ static bool cacheDebugEnabled() {
 
     auto cleanupPreviewWindow = ^{
         [self clearPreviewVideoPlayer];
+        [self clearPreviewWebPlayer];
         NSWindow* window = _previewWindow;
         CAMetalLayer* layer = _previewLayer;
         NSView* contentView = window ? window.contentView : nil;
@@ -281,6 +322,7 @@ static bool cacheDebugEnabled() {
             [window setContentView:nil];
         }
         _previewLayer = nil;
+        _previewHostView = nil;
         _previewWindow = nil;
         if (window) {
             [[NSNotificationCenter defaultCenter] postNotificationName:SceneAppControllerPreviewDidCloseNotification object:self];
@@ -312,6 +354,7 @@ static std::string projectKeyFromURL(NSURL* url) {
 enum class WallpaperLoadKind {
     Scene,
     Video,
+    Web,
 };
 
 struct WallpaperLoadResult {
@@ -320,6 +363,7 @@ struct WallpaperLoadResult {
     SceneRuntime::SceneRuntime scene;
     std::filesystem::path projectJsonPath;
     std::filesystem::path videoPath;
+    std::filesystem::path webPath;
 };
 
 static bool isDirectoryPath(const std::filesystem::path& path) {
@@ -410,6 +454,12 @@ static bool buildWallpaperForURL(NSURL* url,
         out.kind = WallpaperLoadKind::Video;
         out.projectJsonPath = std::move(projectJsonPath);
         out.videoPath = std::move(descriptor.contentPath);
+        return true;
+    }
+    if (descriptor.kind == MacApp::Wallpaper::ProjectKind::Web) {
+        out.kind = WallpaperLoadKind::Web;
+        out.projectJsonPath = std::move(projectJsonPath);
+        out.webPath = std::move(descriptor.contentPath);
         return true;
     }
     if (descriptor.kind != MacApp::Wallpaper::ProjectKind::Scene) {
@@ -541,11 +591,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                                    CVOptionFlags*,
                                    void* ctx) {
     SceneAppController* controller = (__bridge SceneAppController*)ctx;
-    // When every Metal surface is suspended, do not even enqueue a render-queue
-    // tick. CVDisplayLink remains installed because preview/resume can reactivate
-    // it at any time, but the paused steady state performs no renderer work.
-    if ([controller isWallpaperSurfaceSuspended] &&
-        [controller isPreviewSurfaceSuspended]) {
+    // Stop/start requests are serialized on the main thread, but a callback
+    // already entering while CVDisplayLinkStop runs may still reach this gate.
+    // Re-evaluate the same atomic policy here so that stale callbacks never
+    // enqueue an empty render-queue tick.
+    if (SceneMacOS::requiredDisplayLinkWork(
+            [controller displayLinkPolicyState]) ==
+        SceneMacOS::DisplayLinkWorkNone) {
         return kCVReturnSuccess;
     }
     const bool signpostProfile = Metal::signpostProfileEnabled();
@@ -567,6 +619,12 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     self = [super init];
     if (self) {
         _displayLink = nullptr;
+        _displayLinkRunning = NO;
+        _displayLinkShutdown = false;
+        _displayLinkPolicyUpdatePending = false;
+        _displayLinkLifetimeRequested = false;
+        _mainSceneRendererActive = false;
+        _previewSceneRendererActive = false;
         _layer = nil;
         _isLoading = NO;
         _renderQueue = dispatch_queue_create("scene.macos.render", DISPATCH_QUEUE_SERIAL);
@@ -582,8 +640,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             _options.enableAdaptiveFrameRate =
                 s[0] == '1' && s[1] == '\0';
         }
-        _options.enableMetalFXSpatial = false;
-        _options.metalfxMode = Metal::MetalFXUpscalingMode::Spatial;
+        _options.metalfxPolicy = Metal::MetalFXRoutingPolicy::Automatic;
         _options.metalfxScale = 0.75f;
         _options.outputScalingMode = Metal::OutputScalingMode::Cover;
         // Phase 3.4b — default ON (framebuffer-dependent composite fix
@@ -606,21 +663,34 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         _previewPaused = true;
         _mainVideoActive = false;
         _previewVideoActive = false;
+        _mainWebActive = false;
+        _previewWebActive = false;
+        _webRenderScale = 0.75;
+        if (const char* s = ::getenv("SCENE_WEB_RENDER_SCALE"); s && s[0]) {
+            const double requested = std::atof(s);
+            if (std::isfinite(requested)) {
+                _webRenderScale = std::clamp(requested, 0.5, 1.0);
+            }
+        }
         _playbackScaleTarget.store(1.0, std::memory_order_relaxed);
         _wallpaperPlaybackSuspended = false;
         _videoPlaybackScale.store(1.0, std::memory_order_relaxed);
+        _videoPlaybackClockResetPending = false;
         _videoPlaybackClockPrev = -1.0;
         _mainWindowOccluded = false;
         _previewWindowOccluded = true;
 
         // Memory-pressure callbacks run on the same serial queue as rendering,
-        // so cache teardown cannot race command encoding. Level 0 readbacks are
-        // always releasable; Level 1 MetalFX/FI resources are dropped only for
-        // paused/occluded surfaces and rebuilt on their next visible frame.
+        // so cache teardown cannot race command encoding. NORMAL restores the
+        // regular transient-RT budget, WARN tightens it, and CRITICAL purges
+        // the free list. MetalFX/FI resources are dropped only for suspended
+        // surfaces and rebuilt on their next visible frame.
         _memoryPressureSource = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,
             0,
-            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            DISPATCH_MEMORYPRESSURE_NORMAL |
+                DISPATCH_MEMORYPRESSURE_WARN |
+                DISPATCH_MEMORYPRESSURE_CRITICAL,
             _renderQueue);
         if (_memoryPressureSource) {
             __unsafe_unretained SceneAppController* pressureController = self;
@@ -668,6 +738,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             if (w == strongSelf->_previewWindow || [w.identifier isEqualToString:@"PreviewWindow"]) {
                 strongSelf->_previewWindowOccluded = occluded;
                 [strongSelf syncVideoPlaybackState];
+                if (occluded) {
+                    [strongSelf requestDisplayLinkPolicyUpdate];
+                }
                 dispatch_async(strongSelf->_renderQueue, ^{
                     if (!occluded && strongSelf->_previewRenderer) {
                         strongSelf->_previewRenderer->reanchorAfterSuspension();
@@ -676,21 +749,32 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                     if (!occluded) {
                         [strongSelf markPreviewInteractionOnQueue];
                     }
+                    [strongSelf requestDisplayLinkPolicyUpdate];
                 });
             } else if ([w.identifier isEqualToString:@"WallpaperWindow"]) {
+                if (!occluded) {
+                    strongSelf->_videoPlaybackClockResetPending.store(
+                        true, std::memory_order_release);
+                }
                 strongSelf->_mainWindowOccluded = occluded;
                 [strongSelf syncVideoPlaybackState];
+                if (occluded) {
+                    [strongSelf requestDisplayLinkPolicyUpdate];
+                }
                 dispatch_async(strongSelf->_renderQueue, ^{
                     if (!occluded) {
                         if (strongSelf->_renderer) {
                             strongSelf->_renderer->reanchorAfterSuspension();
                         }
                         strongSelf->_videoPlaybackClockPrev = -1.0;
+                        strongSelf->_videoPlaybackClockResetPending.store(
+                            false, std::memory_order_release);
                     }
                     [strongSelf syncEmbeddedVideoPlaybackStateOnQueue];
                     if (!occluded) {
                         [strongSelf markWallpaperInteractionOnQueue];
                     }
+                    [strongSelf requestDisplayLinkPolicyUpdate];
                 });
             }
         }];
@@ -703,6 +787,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     [_videoPlayer invalidate];
     _videoPlayer = nil;
     _mainVideoActive = false;
+    [self requestDisplayLinkPolicyUpdate];
 }
 
 - (void)clearPreviewVideoPlayer {
@@ -710,6 +795,37 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     [_previewVideoPlayer invalidate];
     _previewVideoPlayer = nil;
     _previewVideoActive = false;
+    [self requestDisplayLinkPolicyUpdate];
+}
+
+- (void)clearMainWebPlayer {
+    NSParameterAssert([NSThread isMainThread]);
+    [_webPlayer invalidate];
+    _webPlayer = nil;
+    _mainWebActive = false;
+    [self requestDisplayLinkPolicyUpdate];
+}
+
+- (void)clearPreviewWebPlayer {
+    NSParameterAssert([NSThread isMainThread]);
+    [_previewWebPlayer invalidate];
+    _previewWebPlayer = nil;
+    _previewWebActive = false;
+    [self requestDisplayLinkPolicyUpdate];
+}
+
+- (NSDictionary<NSString*, NSString*>*)persistedPropertyOverridesSnapshot {
+    __block NSMutableDictionary<NSString*, NSString*>* result = [NSMutableDictionary dictionary];
+    void (^copyValues)(void) = ^{
+        for (const auto& [name, value] : _propertyOverrides) {
+            NSString* key = [NSString stringWithUTF8String:name.c_str()];
+            NSString* item = [NSString stringWithUTF8String:value.c_str()];
+            if (key && item) result[key] = item;
+        }
+    };
+    if (dispatch_get_specific(_renderQueueKey)) copyValues();
+    else dispatch_sync(_renderQueue, copyValues);
+    return [result copy];
 }
 
 - (BOOL)isWallpaperSurfaceSuspended {
@@ -726,22 +842,24 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     NSParameterAssert([NSThread isMainThread]);
     const BOOL wallpaperShouldPlay = ![self isWallpaperSurfaceSuspended];
     _videoPlayer.playbackEnabled = wallpaperShouldPlay;
+    _webPlayer.playbackEnabled = wallpaperShouldPlay;
 
     const BOOL previewShouldPlay = ![self isPreviewSurfaceSuspended];
     _previewVideoPlayer.playbackEnabled = previewShouldPlay;
+    _previewWebPlayer.playbackEnabled = previewShouldPlay;
 }
 
 - (void)syncEmbeddedVideoPlaybackStateOnQueue {
     const bool wallpaperPaused = [self isWallpaperSurfaceSuspended];
     _scene.paused = wallpaperPaused;
     if (_renderer) {
-        _renderer->setEmbeddedVideoPaused(wallpaperPaused);
+        _renderer->setSurfaceSuspended(wallpaperPaused);
     }
 
     const bool previewPaused = [self isPreviewSurfaceSuspended];
     _previewScene.paused = previewPaused;
     if (_previewRenderer) {
-        _previewRenderer->setEmbeddedVideoPaused(previewPaused);
+        _previewRenderer->setSurfaceSuspended(previewPaused);
     }
 }
 
@@ -754,6 +872,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                                                                                  error:error];
     if (!candidate) return NO;
 
+    [self clearMainWebPlayer];
     [self clearMainVideoPlayer];
     __block double initialPlaybackScale =
         _videoPlaybackScale.load(std::memory_order_relaxed);
@@ -768,14 +887,18 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 Metal::PlaybackTransition::clampScale(initialPlaybackScale),
                 std::memory_order_relaxed);
             _videoPlaybackClockPrev = -1.0;
+            _videoPlaybackClockResetPending.store(false, std::memory_order_release);
             _previewRenderer.reset();
+            _previewSceneRendererActive = false;
             _renderer.reset();
+            _mainSceneRendererActive = false;
             _assets.reset();
             _scene = SceneRuntime::SceneRuntime();
             _projectJsonPath = std::filesystem::path(projectURL.fileSystemRepresentation);
-            if (_previewLayer && !_previewVideoActive.load()) {
+            if (_previewLayer && !_previewVideoActive.load() && !_previewWebActive.load()) {
                 [self rebuildPreviewRenderer];
             }
+            [self requestDisplayLinkPolicyUpdate];
         }
     });
 
@@ -785,6 +908,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     if (_layer) [_videoPlayer attachToHostLayer:_layer];
     _mainVideoActive = true;
     [self syncVideoPlaybackState];
+    [self requestDisplayLinkPolicyUpdate];
     return YES;
 }
 
@@ -800,16 +924,19 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                                                                                  error:error];
     if (!candidate) return NO;
 
+    [self clearPreviewWebPlayer];
     [self clearPreviewVideoPlayer];
     _previewVideoActive = true;
     const std::string projectKey = key ? std::string(key.UTF8String) : std::string();
     dispatch_sync(_renderQueue, ^{
         @autoreleasepool {
             _previewRenderer.reset();
+            _previewSceneRendererActive = false;
             _previewAssets.reset();
             _previewScene = SceneRuntime::SceneRuntime();
             _previewProjectJsonPath = std::filesystem::path(projectURL.fileSystemRepresentation);
             _previewProjectKey = projectKey;
+            [self requestDisplayLinkPolicyUpdate];
         }
     });
 
@@ -817,18 +944,102 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     _previewVideoPlayer.scalingMode = videoScalingModeForOutput(_options.outputScalingMode);
     if (_previewLayer) [_previewVideoPlayer attachToHostLayer:_previewLayer];
     [self syncVideoPlaybackState];
+    [self requestDisplayLinkPolicyUpdate];
+    return YES;
+}
+
+- (BOOL)installMainWebAtURL:(NSURL*)contentURL
+                  projectURL:(NSURL*)projectURL
+                       error:(NSError**)error {
+    NSParameterAssert([NSThread isMainThread]);
+    WebWallpaperPlayer* candidate = [[WebWallpaperPlayer alloc]
+        initWithProjectURL:projectURL
+                contentURL:contentURL
+                     muted:NO
+         propertyOverrides:[self persistedPropertyOverridesSnapshot]
+                     error:error];
+    if (!candidate) return NO;
+
+    [self clearMainVideoPlayer];
+    [self clearMainWebPlayer];
+    dispatch_sync(_renderQueue, ^{
+        @autoreleasepool {
+            _previewRenderer.reset();
+            _previewSceneRendererActive = false;
+            _renderer.reset();
+            _mainSceneRendererActive = false;
+            _assets.reset();
+            _scene = SceneRuntime::SceneRuntime();
+            _projectJsonPath = std::filesystem::path(projectURL.fileSystemRepresentation);
+            if (_previewLayer && !_previewVideoActive.load() && !_previewWebActive.load()) {
+                [self rebuildPreviewRenderer];
+            }
+            [self requestDisplayLinkPolicyUpdate];
+        }
+    });
+
+    _webPlayer = candidate;
+    _webPlayer.preferredFramesPerSecond = _options.maxFps;
+    _webPlayer.renderScale = _webRenderScale;
+    if (_hostView) [_webPlayer attachToHostView:_hostView];
+    _mainWebActive = true;
+    [self syncVideoPlaybackState];
+    [self requestDisplayLinkPolicyUpdate];
+    return YES;
+}
+
+- (BOOL)installPreviewWebAtURL:(NSURL*)contentURL
+                     projectURL:(NSURL*)projectURL
+                            key:(NSString*)key
+                          error:(NSError**)error {
+    NSParameterAssert([NSThread isMainThread]);
+    WebWallpaperPlayer* candidate = [[WebWallpaperPlayer alloc]
+        initWithProjectURL:projectURL
+                contentURL:contentURL
+                     muted:YES
+         propertyOverrides:[self persistedPropertyOverridesSnapshot]
+                     error:error];
+    if (!candidate) return NO;
+
+    [self clearPreviewVideoPlayer];
+    [self clearPreviewWebPlayer];
+    _previewWebActive = true;
+    const std::string projectKey = key ? std::string(key.UTF8String) : std::string();
+    dispatch_sync(_renderQueue, ^{
+        @autoreleasepool {
+            _previewRenderer.reset();
+            _previewSceneRendererActive = false;
+            _previewAssets.reset();
+            _previewScene = SceneRuntime::SceneRuntime();
+            _previewProjectJsonPath = std::filesystem::path(projectURL.fileSystemRepresentation);
+            _previewProjectKey = projectKey;
+            [self requestDisplayLinkPolicyUpdate];
+        }
+    });
+
+    _previewWebPlayer = candidate;
+    _previewWebPlayer.preferredFramesPerSecond = _options.maxFps;
+    _previewWebPlayer.renderScale = _webRenderScale;
+    if (_previewHostView) [_previewWebPlayer attachToHostView:_previewHostView];
+    [self syncVideoPlaybackState];
+    [self requestDisplayLinkPolicyUpdate];
     return YES;
 }
 
 - (void)handleMemoryPressureEvent:(unsigned long)data {
-    const bool critical = (data & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
+    const Metal::MemoryPressureLevel level =
+        (data & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0
+            ? Metal::MemoryPressureLevel::Critical
+            : ((data & DISPATCH_MEMORYPRESSURE_WARN) != 0
+                   ? Metal::MemoryPressureLevel::Warning
+                   : Metal::MemoryPressureLevel::Normal);
     if (_renderer) {
         const bool releaseDisplayResources = [self isWallpaperSurfaceSuspended];
-        _renderer->handleMemoryPressure(critical, releaseDisplayResources);
+        _renderer->handleMemoryPressure(level, releaseDisplayResources);
     }
     if (_previewRenderer) {
         const bool releaseDisplayResources = [self isPreviewSurfaceSuspended];
-        _previewRenderer->handleMemoryPressure(critical, releaseDisplayResources);
+        _previewRenderer->handleMemoryPressure(level, releaseDisplayResources);
     }
     malloc_zone_pressure_relief(nullptr, 0);
 }
@@ -842,28 +1053,25 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 }
 
 - (void)shutdownRendering {
+    _displayLinkShutdown = true;
     _paused = true;
     _previewPaused = true;
     __unsafe_unretained SceneAppController* controller = self;
-    void (^clearVideoPlayers)(void) = ^{
+    void (^clearPresentationPlayers)(void) = ^{
+        [controller clearPreviewWebPlayer];
+        [controller clearMainWebPlayer];
         [controller clearPreviewVideoPlayer];
         [controller clearMainVideoPlayer];
+        [controller destroyDisplayLinkOnMainThread];
     };
     if ([NSThread isMainThread]) {
-        clearVideoPlayers();
+        clearPresentationPlayers();
     } else {
-        dispatch_sync(dispatch_get_main_queue(), clearVideoPlayers);
+        dispatch_sync(dispatch_get_main_queue(), clearPresentationPlayers);
     }
     if (_memoryPressureSource) {
         dispatch_source_cancel(_memoryPressureSource);
     }
-    if (_displayLink) {
-        CVDisplayLinkStop(_displayLink);
-        CVDisplayLinkRelease(_displayLink);
-        _displayLink = nullptr;
-    }
-    _renderInFlight = false;
-
     // Drain the render queue to ensure no in-flight drawFrame calls access
     // the renderers after we start tearing them down.  Use direct ivar
     // pointers so ARC does not retain/release self inside teardown/dealloc.
@@ -875,6 +1083,8 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         @autoreleasepool {
             previewRenderer->reset();
             renderer->reset();
+            _previewSceneRendererActive = false;
+            _mainSceneRendererActive = false;
             previewAssets->reset();
             assets->reset();
         }
@@ -904,7 +1114,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             const double target = _playbackScaleTarget.load(std::memory_order_relaxed);
             const double previous = _videoPlaybackScale.load(std::memory_order_relaxed);
             double next = previous;
-            if (Metal::PlaybackTransition::active(previous, target)) {
+            const bool transitionWasActive =
+                Metal::PlaybackTransition::active(previous, target);
+            if (transitionWasActive) {
+                if (_videoPlaybackClockResetPending.exchange(
+                        false, std::memory_order_acq_rel)) {
+                    _videoPlaybackClockPrev = -1.0;
+                }
                 const double clockNow = displayTime >= 0.0
                     ? displayTime
                     : CACurrentMediaTime();
@@ -925,6 +1141,15 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                     _videoPlayer.playbackRate = (float)_videoPlaybackScale.load(
                         std::memory_order_relaxed);
                 });
+
+                // Once a resume ramp reaches 1.0, AVPlayerLayer owns all future
+                // presentation and the display link can go completely idle.
+                // The final rate update is enqueued first on the same main
+                // queue, so stopping CoreVideo cannot strand the player at an
+                // intermediate rate.
+                if (!Metal::PlaybackTransition::active(next, target)) {
+                    [self requestDisplayLinkPolicyUpdate];
+                }
             }
         }
 
@@ -943,12 +1168,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 _wallpaperPlaybackSuspended = true;
                 _scene.paused = true;
                 if (_renderer) {
-                    _renderer->setEmbeddedVideoPaused(true);
+                    _renderer->setSurfaceSuspended(true);
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     _videoPlayer.playbackRate = 0.0f;
                     [self syncVideoPlaybackState];
                 });
+                [self requestDisplayLinkPolicyUpdate];
             }
         }
 
@@ -960,11 +1186,21 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 }
 
 - (void)bindMetalLayer:(CAMetalLayer*)layer {
+    NSView* inferredHost = [layer.delegate isKindOfClass:[NSView class]] ? (NSView*)layer.delegate : nil;
+    [self bindMetalLayer:layer inHostView:inferredHost];
+}
+
+- (void)bindMetalLayer:(CAMetalLayer*)layer inHostView:(NSView*)hostView {
     _layer = layer;
+    _hostView = hostView;
+    _displayLinkLifetimeRequested = true;
     if (_videoPlayer) {
         [_videoPlayer attachToHostLayer:layer];
     }
-    [self ensureDisplayLink];
+    if (_webPlayer && hostView) {
+        [_webPlayer attachToHostView:hostView];
+    }
+    [self requestDisplayLinkPolicyUpdate];
     CAMetalLayer* boundLayer = layer;
     dispatch_async(_renderQueue, ^{
         if (!boundLayer || _layer != boundLayer) {
@@ -981,12 +1217,17 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     });
 }
 
-- (void)bindPreviewLayer:(CAMetalLayer*)layer {
+- (void)bindPreviewLayer:(CAMetalLayer*)layer inHostView:(NSView*)hostView {
     _previewLayer = layer;
+    _previewHostView = hostView;
+    _displayLinkLifetimeRequested = true;
     if (_previewVideoPlayer) {
         [_previewVideoPlayer attachToHostLayer:layer];
     }
-    [self ensureDisplayLink];
+    if (_previewWebPlayer && hostView) {
+        [_previewWebPlayer attachToHostView:hostView];
+    }
+    [self requestDisplayLinkPolicyUpdate];
     CAMetalLayer* boundLayer = layer;
     dispatch_async(_renderQueue, ^{
         if (!boundLayer || _previewLayer != boundLayer) {
@@ -1063,6 +1304,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 - (void)setWallpaperPointerDown:(BOOL)down normalizedX:(double)x y:(double)y {
     const double cx = std::max(0.0, std::min(1.0, x));
     const double cy = std::max(0.0, std::min(1.0, y));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_webPlayer sendPointerButtonDown:down normalizedX:cx y:cy];
+    });
     dispatch_async(_renderQueue, ^{
         const glm::vec2 input((float)cx, (float)cy);
         applyMouseInputToRuntime(_scene, input, _layer, _options.outputScalingMode);
@@ -1077,6 +1321,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 - (void)setPreviewPointerDown:(BOOL)down normalizedX:(double)x y:(double)y {
     const double cx = std::max(0.0, std::min(1.0, x));
     const double cy = std::max(0.0, std::min(1.0, y));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_previewWebPlayer sendPointerButtonDown:down normalizedX:cx y:cy];
+    });
     dispatch_async(_renderQueue, ^{
         const glm::vec2 input((float)cx, (float)cy);
         applyMouseInputToRuntime(_previewScene, input, _previewLayer, _options.outputScalingMode);
@@ -1091,6 +1338,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 - (void)setWallpaperClickNormalizedX:(double)x y:(double)y {
     const double cx = std::max(0.0, std::min(1.0, x));
     const double cy = std::max(0.0, std::min(1.0, y));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_webPlayer sendClickNormalizedX:cx y:cy];
+    });
     dispatch_async(_renderQueue, ^{
         const glm::vec2 input((float)cx, (float)cy);
         applyMouseInputToRuntime(_scene, input, _layer, _options.outputScalingMode);
@@ -1102,6 +1352,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 - (void)setPreviewClickNormalizedX:(double)x y:(double)y {
     const double cx = std::max(0.0, std::min(1.0, x));
     const double cy = std::max(0.0, std::min(1.0, y));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_previewWebPlayer sendClickNormalizedX:cx y:cy];
+    });
     dispatch_async(_renderQueue, ^{
         const glm::vec2 input((float)cx, (float)cy);
         applyMouseInputToRuntime(_previewScene, input, _previewLayer, _options.outputScalingMode);
@@ -1118,6 +1371,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     // edges by a sub-pixel).
     const double cx = std::max(0.0, std::min(1.0, x));
     const double cy = std::max(0.0, std::min(1.0, y));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (updateWallpaper) [_webPlayer sendPointerMovedNormalizedX:cx y:cy];
+        if (updatePreview) [_previewWebPlayer sendPointerMovedNormalizedX:cx y:cy];
+    });
     dispatch_async(_renderQueue, ^{
         Metal::OptionalSignpostScope spApplyMouse(Metal::signpostProfileEnabled(), "app.mouse_apply");
         const glm::vec2 input((float)cx, (float)cy);
@@ -1135,11 +1392,96 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     });
 }
 
-- (void)ensureDisplayLink {
-    if (_displayLink) return;
-    CVDisplayLinkCreateWithActiveCGDisplays(&_displayLink);
-    CVDisplayLinkSetOutputCallback(_displayLink, DisplayLinkCallback, (__bridge void*)self);
-    CVDisplayLinkStart(_displayLink);
+- (SceneMacOS::DisplayLinkPolicyState)displayLinkPolicyState {
+    SceneMacOS::DisplayLinkPolicyState state;
+    state.shuttingDown = _displayLinkShutdown.load(std::memory_order_acquire);
+    state.displayLinkLifetimeRequested =
+        _displayLinkLifetimeRequested.load(std::memory_order_acquire);
+    state.wallpaperSurfaceSuspended = [self isWallpaperSurfaceSuspended];
+    state.previewSurfaceSuspended = [self isPreviewSurfaceSuspended];
+    state.mainSceneRendererActive =
+        _mainSceneRendererActive.load(std::memory_order_acquire);
+    state.previewSceneRendererActive =
+        _previewSceneRendererActive.load(std::memory_order_acquire);
+    state.mainTopLevelVideoActive =
+        _mainVideoActive.load(std::memory_order_acquire);
+    state.mainTopLevelVideoTransitionActive =
+        Metal::PlaybackTransition::active(
+            _videoPlaybackScale.load(std::memory_order_relaxed),
+            _playbackScaleTarget.load(std::memory_order_relaxed));
+    return state;
+}
+
+- (void)requestDisplayLinkPolicyUpdate {
+    if ([NSThread isMainThread]) {
+        [self applyDisplayLinkPolicyOnMainThread];
+        return;
+    }
+    if (_displayLinkPolicyUpdatePending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        _displayLinkPolicyUpdatePending.store(false, std::memory_order_release);
+        [self applyDisplayLinkPolicyOnMainThread];
+    });
+}
+
+- (void)applyDisplayLinkPolicyOnMainThread {
+    NSParameterAssert([NSThread isMainThread]);
+    const SceneMacOS::DisplayLinkPolicyState state = [self displayLinkPolicyState];
+    const std::uint8_t work = SceneMacOS::requiredDisplayLinkWork(state);
+    const bool shouldRun = SceneMacOS::shouldRunDisplayLink(state);
+
+    if (shouldRun && !_displayLink) {
+        CVDisplayLinkRef created = nullptr;
+        CVReturn result = CVDisplayLinkCreateWithActiveCGDisplays(&created);
+        if (result == kCVReturnSuccess && created) {
+            result = CVDisplayLinkSetOutputCallback(
+                created, DisplayLinkCallback, (__bridge void*)self);
+        }
+        if (result != kCVReturnSuccess || !created) {
+            if (created) CVDisplayLinkRelease(created);
+            sLog.error("[Pacing] failed to create CVDisplayLink result=", (int)result);
+            return;
+        }
+        _displayLink = created;
+    }
+
+    if (shouldRun && !_displayLinkRunning) {
+        const CVReturn result = CVDisplayLinkStart(_displayLink);
+        _displayLinkRunning = result == kCVReturnSuccess ||
+            CVDisplayLinkIsRunning(_displayLink);
+        if (_displayLinkRunning) {
+            sLog.out("[Pacing] CVDisplayLink started work=", (int)work);
+        } else {
+            sLog.error("[Pacing] failed to start CVDisplayLink result=", (int)result);
+        }
+        return;
+    }
+
+    if (!shouldRun && _displayLink && _displayLinkRunning) {
+        const CVReturn result = CVDisplayLinkStop(_displayLink);
+        _displayLinkRunning = CVDisplayLinkIsRunning(_displayLink);
+        if (!_displayLinkRunning) {
+            sLog.out("[Pacing] CVDisplayLink stopped (no paced work)");
+        } else {
+            sLog.error("[Pacing] failed to stop CVDisplayLink result=", (int)result);
+        }
+    }
+}
+
+- (void)destroyDisplayLinkOnMainThread {
+    NSParameterAssert([NSThread isMainThread]);
+    if (!_displayLink) {
+        _displayLinkRunning = NO;
+        return;
+    }
+    if (_displayLinkRunning || CVDisplayLinkIsRunning(_displayLink)) {
+        CVDisplayLinkStop(_displayLink);
+    }
+    _displayLinkRunning = NO;
+    CVDisplayLinkRelease(_displayLink);
+    _displayLink = nullptr;
 }
 
 - (void)markRenderersDirtyOnQueue {
@@ -1169,15 +1511,35 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     [self markRenderersDirtyOnQueue];
 }
 
+- (void)invalidateWallpaperMetalFXAutoOnQueue {
+    if (_renderer) {
+        _renderer->invalidateMetalFXAutoCalibration();
+    }
+    // With no separately loaded preview assets, the preview renderer points
+    // at the main SceneRuntime and must invalidate the same measured choice.
+    if (_previewRenderer && !_previewAssets) {
+        _previewRenderer->invalidateMetalFXAutoCalibration();
+    }
+}
+
+- (void)invalidatePreviewMetalFXAutoOnQueue {
+    if (_previewRenderer) {
+        _previewRenderer->invalidateMetalFXAutoCalibration();
+    }
+}
+
 - (void)rebuildRenderer {
     auto rebuildBlock = ^{
         CAMetalLayer* layer = _layer;
-        if (_mainVideoActive.load() || !layer || !_assets) {
+        if (_mainVideoActive.load() || _mainWebActive.load() || !layer || !_assets) {
             _renderer.reset();
+            _mainSceneRendererActive = false;
+            [self requestDisplayLinkPolicyUpdate];
             return;
         }
         const CGSize sz = layer.drawableSize;
         _renderer.reset();
+        _mainSceneRendererActive = false;
         _renderer = std::make_unique<Metal::MetalRenderer>(layer, _scene, *_assets, _options);
         layer.drawableSize = sz;
         _renderer->drawableSizeChanged((int)sz.width, (int)sz.height);
@@ -1185,6 +1547,8 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         // reloading a wallpaper while paused doesn't silently resume it.
         _renderer->setPlaybackScaleImmediate(_playbackScaleTarget.load(std::memory_order_relaxed));
         [self syncEmbeddedVideoPlaybackStateOnQueue];
+        _mainSceneRendererActive = true;
+        [self requestDisplayLinkPolicyUpdate];
     };
     if (dispatch_get_specific(_renderQueueKey)) {
         rebuildBlock();
@@ -1209,12 +1573,15 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 - (void)rebuildPreviewRenderer {
     auto rebuildBlock = ^{
         CAMetalLayer* layer = _previewLayer;
-        if (_previewVideoActive.load() || !layer) {
+        if (_previewVideoActive.load() || _previewWebActive.load() || !layer) {
             _previewRenderer.reset();
+            _previewSceneRendererActive = false;
+            [self requestDisplayLinkPolicyUpdate];
             return;
         }
         const CGSize sz = layer.drawableSize;
         _previewRenderer.reset();
+        _previewSceneRendererActive = false;
         const Metal::MetalRendererOptions previewOpts = [self previewSafeOptions];
         if (_previewAssets) {
             _previewRenderer = std::make_unique<Metal::MetalRenderer>(layer, _previewScene, *_previewAssets, previewOpts);
@@ -1222,11 +1589,15 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             _previewRenderer = std::make_unique<Metal::MetalRenderer>(layer, _scene, *_assets, previewOpts);
         } else {
             _previewRenderer.reset();
+            _previewSceneRendererActive = false;
+            [self requestDisplayLinkPolicyUpdate];
             return;
         }
         layer.drawableSize = sz;
         _previewRenderer->drawableSizeChanged((int)sz.width, (int)sz.height);
         [self syncEmbeddedVideoPlaybackStateOnQueue];
+        _previewSceneRendererActive = true;
+        [self requestDisplayLinkPolicyUpdate];
     };
     if (dispatch_get_specific(_renderQueueKey)) {
         rebuildBlock();
@@ -1292,8 +1663,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         NSURL* contentURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:result.videoPath.string().c_str()]];
         return [self installMainVideoAtURL:contentURL projectURL:url error:error];
     }
+    if (result.kind == WallpaperLoadKind::Web) {
+        NSURL* contentURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:result.webPath.string().c_str()]];
+        return [self installMainWebAtURL:contentURL projectURL:url error:error];
+    }
 
     [self clearMainVideoPlayer];
+    [self clearMainWebPlayer];
     auto resultPtr = std::make_shared<WallpaperLoadResult>(std::move(result));
     dispatch_sync(_renderQueue, ^{
         @autoreleasepool {
@@ -1315,7 +1691,8 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
 - (void)loadWallpaperAtURL:(NSURL*)url completion:(void (^)(NSError* _Nullable error))completion {
     const std::string key = projectKeyFromURL(url);
-    if (!key.empty() && key == _previewProjectKey && (_previewAssets || _previewVideoActive.load())) {
+    if (!key.empty() && key == _previewProjectKey &&
+        (_previewAssets || _previewVideoActive.load() || _previewWebActive.load())) {
         [self applyLoadedWallpaperAtURL:url completion:completion];
         return;
     }
@@ -1350,8 +1727,16 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 if (completion) completion(installed ? nil : installError);
                 return;
             }
+            if (result->kind == WallpaperLoadKind::Web) {
+                NSURL* contentURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:result->webPath.string().c_str()]];
+                NSError* installError = nil;
+                const BOOL installed = [self installMainWebAtURL:contentURL projectURL:url error:&installError];
+                if (completion) completion(installed ? nil : installError);
+                return;
+            }
 
             [self clearMainVideoPlayer];
+            [self clearMainWebPlayer];
             dispatch_async(_renderQueue, ^{
                 @autoreleasepool {
                     // Destroy both renderers before rebuilding so shared GPU caches
@@ -1376,7 +1761,8 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
 - (void)loadWallpaperPreviewAtURL:(NSURL*)url completion:(void (^)(NSError* _Nullable error))completion {
     const std::string key = projectKeyFromURL(url);
-    if (!key.empty() && key == _previewProjectKey && (_previewAssets || _previewVideoActive.load())) {
+    if (!key.empty() && key == _previewProjectKey &&
+        (_previewAssets || _previewVideoActive.load() || _previewWebActive.load())) {
         if (completion) completion(nil);
         return;
     }
@@ -1403,8 +1789,20 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 if (completion) completion(installed ? nil : installError);
                 return;
             }
+            if (result->kind == WallpaperLoadKind::Web) {
+                NSURL* contentURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:result->webPath.string().c_str()]];
+                NSString* keyString = [NSString stringWithUTF8String:key.c_str()];
+                NSError* installError = nil;
+                const BOOL installed = [self installPreviewWebAtURL:contentURL
+                                                          projectURL:url
+                                                                 key:keyString
+                                                               error:&installError];
+                if (completion) completion(installed ? nil : installError);
+                return;
+            }
 
             [self clearPreviewVideoPlayer];
+            [self clearPreviewWebPlayer];
             // Move loaded data to a shared pointer so the render queue block
             // captures it by value, avoiding a race where the main queue
             // mutates _previewAssets/_previewScene while the old renderer
@@ -1438,7 +1836,8 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
 - (void)applyLoadedWallpaperAtURL:(NSURL*)url completion:(void (^)(NSError* _Nullable error))completion {
     const std::string key = projectKeyFromURL(url);
-    if (key.empty() || key != _previewProjectKey || (!_previewAssets && !_previewVideoActive.load())) {
+    if (key.empty() || key != _previewProjectKey ||
+        (!_previewAssets && !_previewVideoActive.load() && !_previewWebActive.load())) {
         if (completion) {
             NSError* err = [NSError errorWithDomain:kSceneAppErrorDomain
                                                code:7
@@ -1456,8 +1855,17 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         if (completion) completion(installed ? nil : installError);
         return;
     }
+    if (_previewWebActive.load() && _previewWebPlayer) {
+        NSError* installError = nil;
+        const BOOL installed = [self installMainWebAtURL:_previewWebPlayer.contentURL
+                                               projectURL:url
+                                                    error:&installError];
+        if (completion) completion(installed ? nil : installError);
+        return;
+    }
 
     [self clearMainVideoPlayer];
+    [self clearMainWebPlayer];
     dispatch_async(_renderQueue, ^{
         @autoreleasepool {
             // Destroy both renderers before rebuilding so shared GPU caches
@@ -1511,12 +1919,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 [weakSelf setPreviewPointerDown:pressed normalizedX:pt.x y:pt.y];
             };
             [_previewWindow setContentView:view];
-            [self bindPreviewLayer:view.metalLayer];
+            [self bindPreviewLayer:view.metalLayer inHostView:view];
         }
 
         _previewPaused = false;
         _previewWindowOccluded = false;
         [self syncVideoPlaybackState];
+        [self requestDisplayLinkPolicyUpdate];
         dispatch_async(_renderQueue, ^{
             [self syncEmbeddedVideoPlaybackStateOnQueue];
             if (_previewAssets || _assets) {
@@ -1557,6 +1966,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     if (notification.object == _previewWindow) {
         _previewPaused = true;
         [self syncVideoPlaybackState];
+        [self requestDisplayLinkPolicyUpdate];
         dispatch_async(_renderQueue, ^{
             [self syncEmbeddedVideoPlaybackStateOnQueue];
         });
@@ -1567,6 +1977,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     if (notification.object == _previewWindow) {
         _previewPaused = false;
         [self syncVideoPlaybackState];
+        [self requestDisplayLinkPolicyUpdate];
         dispatch_async(_renderQueue, ^{
             [self syncEmbeddedVideoPlaybackStateOnQueue];
         });
@@ -1696,6 +2107,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 }
             }
         }
+        [self invalidateWallpaperMetalFXAutoOnQueue];
         [self markWallpaperInteractionOnQueue];
     });
 }
@@ -1739,12 +2151,17 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         }
     }
     dispatch_async(_renderQueue, ^{
+        [self invalidatePreviewMetalFXAutoOnQueue];
         [self markPreviewInteractionOnQueue];
     });
 }
 
 - (void)setPropertyEnabled:(NSString*)name enabled:(BOOL)enabled {
     if (!name) return;
+    NSString* value = enabled ? @"true" : @"false";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_webPlayer applyUserPropertyNamed:name stringValue:value];
+    });
     const std::string key = std::string([name UTF8String]);
     dispatch_async(_renderQueue, ^{
         auto it = _scene.properties.find(key);
@@ -1752,6 +2169,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         auto* boolProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyBoolean*>(it->second.get());
         if (!boolProp) return;
         boolProp->update((bool)enabled);
+        [self invalidateWallpaperMetalFXAutoOnQueue];
         [self markWallpaperInteractionOnQueue];
     });
 }
@@ -1766,6 +2184,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         });
         return;
     }
+    [_previewWebPlayer applyUserPropertyNamed:name stringValue:(enabled ? @"true" : @"false")];
     
     const std::string key = std::string([name UTF8String]);
     auto it = _previewScene.properties.find(key);
@@ -1774,51 +2193,47 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     if (!boolProp) return;
     boolProp->update((bool)enabled);
     dispatch_async(_renderQueue, ^{
+        [self invalidatePreviewMetalFXAutoOnQueue];
         [self markPreviewInteractionOnQueue];
     });
 }
 
 - (void)setPropertyValue:(NSString*)name value:(NSString*)value {
     if (!name || !value) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_webPlayer applyUserPropertyNamed:name stringValue:value];
+    });
     const std::string key = std::string([name UTF8String]);
     const std::string val = std::string([value UTF8String]);
     dispatch_async(_renderQueue, ^{
         auto it = _scene.properties.find(key);
         if (it == _scene.properties.end()) return;
+        bool updated = false;
         if (auto* boolProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyBoolean*>(it->second.get())) {
             boolProp->update(val);
-            [self markWallpaperInteractionOnQueue];
-            return;
-        }
-        if (auto* slider = dynamic_cast<WallpaperEngine::Data::Model::PropertySlider*>(it->second.get())) {
+            updated = true;
+        } else if (auto* slider = dynamic_cast<WallpaperEngine::Data::Model::PropertySlider*>(it->second.get())) {
             slider->update(val);
-            [self markWallpaperInteractionOnQueue];
-            return;
-        }
-        if (auto* combo = dynamic_cast<WallpaperEngine::Data::Model::PropertyCombo*>(it->second.get())) {
+            updated = true;
+        } else if (auto* combo = dynamic_cast<WallpaperEngine::Data::Model::PropertyCombo*>(it->second.get())) {
             combo->update(val);
-            [self markWallpaperInteractionOnQueue];
-            return;
-        }
-        if (auto* color = dynamic_cast<WallpaperEngine::Data::Model::PropertyColor*>(it->second.get())) {
+            updated = true;
+        } else if (auto* color = dynamic_cast<WallpaperEngine::Data::Model::PropertyColor*>(it->second.get())) {
             color->update(val);
-            [self markWallpaperInteractionOnQueue];
-            return;
-        }
-        if (auto* textInput = dynamic_cast<WallpaperEngine::Data::Model::PropertyTextInput*>(it->second.get())) {
+            updated = true;
+        } else if (auto* textInput = dynamic_cast<WallpaperEngine::Data::Model::PropertyTextInput*>(it->second.get())) {
             textInput->update(val);
-            [self markWallpaperInteractionOnQueue];
-            return;
-        }
-        if (auto* fileProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyFile*>(it->second.get())) {
+            updated = true;
+        } else if (auto* fileProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyFile*>(it->second.get())) {
             fileProp->update(val);
-            [self markWallpaperInteractionOnQueue];
-            return;
-        }
-        if (auto* sceneTex = dynamic_cast<WallpaperEngine::Data::Model::PropertySceneTexture*>(it->second.get())) {
+            updated = true;
+        } else if (auto* sceneTex = dynamic_cast<WallpaperEngine::Data::Model::PropertySceneTexture*>(it->second.get())) {
             sceneTex->update(val);
+            updated = true;
+        }
+        if (updated) {
+            [self invalidateWallpaperMetalFXAutoOnQueue];
             [self markWallpaperInteractionOnQueue];
-            return;
         }
     });
 }
@@ -1833,58 +2248,40 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         return;
     }
 
+    [_previewWebPlayer applyUserPropertyNamed:name stringValue:value];
+
     const std::string key = std::string([name UTF8String]);
     const std::string val = std::string([value UTF8String]);
     auto it = _previewScene.properties.find(key);
     if (it == _previewScene.properties.end()) return;
+    bool updated = false;
     if (auto* boolProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyBoolean*>(it->second.get())) {
         boolProp->update(val);
-        dispatch_async(_renderQueue, ^{
-            [self markPreviewInteractionOnQueue];
-        });
-        return;
-    }
-    if (auto* slider = dynamic_cast<WallpaperEngine::Data::Model::PropertySlider*>(it->second.get())) {
+        updated = true;
+    } else if (auto* slider = dynamic_cast<WallpaperEngine::Data::Model::PropertySlider*>(it->second.get())) {
         slider->update(val);
-        dispatch_async(_renderQueue, ^{
-            [self markPreviewInteractionOnQueue];
-        });
-        return;
-    }
-    if (auto* combo = dynamic_cast<WallpaperEngine::Data::Model::PropertyCombo*>(it->second.get())) {
+        updated = true;
+    } else if (auto* combo = dynamic_cast<WallpaperEngine::Data::Model::PropertyCombo*>(it->second.get())) {
         combo->update(val);
-        dispatch_async(_renderQueue, ^{
-            [self markPreviewInteractionOnQueue];
-        });
-        return;
-    }
-    if (auto* color = dynamic_cast<WallpaperEngine::Data::Model::PropertyColor*>(it->second.get())) {
+        updated = true;
+    } else if (auto* color = dynamic_cast<WallpaperEngine::Data::Model::PropertyColor*>(it->second.get())) {
         color->update(val);
-        dispatch_async(_renderQueue, ^{
-            [self markPreviewInteractionOnQueue];
-        });
-        return;
-    }
-    if (auto* textInput = dynamic_cast<WallpaperEngine::Data::Model::PropertyTextInput*>(it->second.get())) {
+        updated = true;
+    } else if (auto* textInput = dynamic_cast<WallpaperEngine::Data::Model::PropertyTextInput*>(it->second.get())) {
         textInput->update(val);
-        dispatch_async(_renderQueue, ^{
-            [self markPreviewInteractionOnQueue];
-        });
-        return;
-    }
-    if (auto* fileProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyFile*>(it->second.get())) {
+        updated = true;
+    } else if (auto* fileProp = dynamic_cast<WallpaperEngine::Data::Model::PropertyFile*>(it->second.get())) {
         fileProp->update(val);
-        dispatch_async(_renderQueue, ^{
-            [self markPreviewInteractionOnQueue];
-        });
-        return;
-    }
-    if (auto* sceneTex = dynamic_cast<WallpaperEngine::Data::Model::PropertySceneTexture*>(it->second.get())) {
+        updated = true;
+    } else if (auto* sceneTex = dynamic_cast<WallpaperEngine::Data::Model::PropertySceneTexture*>(it->second.get())) {
         sceneTex->update(val);
+        updated = true;
+    }
+    if (updated) {
         dispatch_async(_renderQueue, ^{
+            [self invalidatePreviewMetalFXAutoOnQueue];
             [self markPreviewInteractionOnQueue];
         });
-        return;
     }
 }
 
@@ -1921,7 +2318,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 }
 
 - (void)setPaused:(BOOL)paused {
+    if (!paused) {
+        _videoPlaybackClockResetPending.store(true, std::memory_order_release);
+    }
     _paused = paused;
+    if (paused) {
+        [self requestDisplayLinkPolicyUpdate];
+    }
     if ([NSThread isMainThread]) {
         [self syncVideoPlaybackState];
     } else {
@@ -1933,15 +2336,28 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 _renderer->reanchorAfterSuspension();
             }
             _videoPlaybackClockPrev = -1.0;
+            _videoPlaybackClockResetPending.store(false, std::memory_order_release);
         }
         [self syncEmbeddedVideoPlaybackStateOnQueue];
         [self markWallpaperInteractionOnQueue];
+        [self requestDisplayLinkPolicyUpdate];
     });
 }
 
 - (void)setWallpaperPlaybackPaused:(BOOL)paused {
     const double target = paused ? 0.0 : 1.0;
     _playbackScaleTarget.store(target, std::memory_order_relaxed);
+    if (_mainWebActive.load()) {
+        // WKWebView has no renderer-owned continuous playback-rate ramp. Move
+        // directly to the requested endpoint and let WebKit retain the last
+        // presented frame while its media + bridge timers are suspended.
+        _wallpaperPlaybackSuspended = paused;
+        [self requestDisplayLinkPolicyUpdate];
+        if ([NSThread isMainThread]) [self syncVideoPlaybackState];
+        else dispatch_async(dispatch_get_main_queue(), ^{ [self syncVideoPlaybackState]; });
+        return;
+    }
+    _videoPlaybackClockResetPending.store(true, std::memory_order_release);
     // A requested transition is runnable until its zero endpoint is actually
     // presented. Clearing this before the render-queue update wakes the outer
     // display-link gate on resume without rebuilding the display link.
@@ -1965,10 +2381,16 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         if (paused && immediatelyBlocked) {
             _videoPlaybackScale.store(0.0, std::memory_order_relaxed);
             _wallpaperPlaybackSuspended = true;
+            [self requestDisplayLinkPolicyUpdate];
         }
         _videoPlaybackClockPrev = -1.0;
+        _videoPlaybackClockResetPending.store(false, std::memory_order_release);
         [self syncEmbeddedVideoPlaybackStateOnQueue];
         [self markWallpaperInteractionOnQueue];
+        // A stable top-level video has no running display link. Restart only
+        // after the render queue has reset its transition clock, preventing
+        // the first callback from absorbing time spent in the stopped state.
+        [self requestDisplayLinkPolicyUpdate];
         if (paused && immediatelyBlocked) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 _videoPlayer.playbackRate = 0.0f;
@@ -1982,11 +2404,26 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     return _playbackScaleTarget.load(std::memory_order_relaxed) < 0.5;
 }
 
-- (BOOL)hasPreviewLoaded {
-    return _previewAssets != nullptr || _previewVideoActive.load();
+- (void)setWebRenderScale:(double)scale {
+    const double normalized = std::clamp(std::isfinite(scale) ? scale : 0.75, 0.5, 1.0);
+    _webRenderScale = normalized;
+    void (^applyScale)(void) = ^{
+        _webPlayer.renderScale = normalized;
+        _previewWebPlayer.renderScale = normalized;
+    };
+    if ([NSThread isMainThread]) applyScale();
+    else dispatch_async(dispatch_get_main_queue(), applyScale);
 }
 
-- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale enableMetalFX:(BOOL)enable metalfxMode:(NSInteger)metalfxMode outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts textSupersampling:(BOOL)textSupersampling {
+- (double)currentWebRenderScale {
+    return _webRenderScale;
+}
+
+- (BOOL)hasPreviewLoaded {
+    return _previewAssets != nullptr || _previewVideoActive.load() || _previewWebActive.load();
+}
+
+- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale metalfxPolicy:(NSInteger)metalfxPolicy outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts textSupersampling:(BOOL)textSupersampling {
     // Normalize sample count to a supported power-of-two.
     int normalizedSampleCount = 1;
     switch (antiAliasingSampleCount) {
@@ -1995,11 +2432,22 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         case 8:  normalizedSampleCount = 8;  break;
         default: normalizedSampleCount = 1;  break;
     }
-    const Metal::MetalFXUpscalingMode normalizedMetalFXMode =
-        metalfxMode == 1 ? Metal::MetalFXUpscalingMode::Temporal
-                         : Metal::MetalFXUpscalingMode::Spatial;
-    const BOOL effectiveMetalFX =
-        enable || normalizedMetalFXMode == Metal::MetalFXUpscalingMode::Temporal;
+    Metal::MetalFXRoutingPolicy normalizedMetalFXPolicy =
+        Metal::MetalFXRoutingPolicy::Automatic;
+    switch (metalfxPolicy) {
+        case 1:
+            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Native;
+            break;
+        case 2:
+            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Spatial;
+            break;
+        case 3:
+            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Temporal;
+            break;
+        default:
+            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Automatic;
+            break;
+    }
     // Runtime gate: if FI is asked for but not actually available on
     // this machine (or the current scene contains a video, which
     // produces obvious ghost artifacts), silently clear the request
@@ -2007,10 +2455,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     // Swift side re-reads isFrameInterpolationEnabled after this call
     // to surface the silently-cleared state back into the UI toggle.
     const BOOL effectiveFI = frameInterpolation
+                          && normalizedMetalFXPolicy != Metal::MetalFXRoutingPolicy::Automatic
                           && [self isFrameInterpolationAvailable]
                           && ![self currentSceneHasVideo];
-    const bool metalfxChanged = (_options.enableMetalFXSpatial != (bool)effectiveMetalFX) ||
-                                (_options.metalfxMode != normalizedMetalFXMode) ||
+    const bool metalfxChanged = (_options.metalfxPolicy != normalizedMetalFXPolicy) ||
                                 (std::fabs(_options.metalfxScale - scale) > 0.0001f);
     const bool msaaChanged = (_options.msaaSampleCount != normalizedSampleCount);
     const bool fiChanged = (_options.enableFrameInterpolation != (bool)effectiveFI);
@@ -2024,22 +2472,27 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     _options.maxFps = std::max(0.0, maxFps);
     _options.enableAdaptiveFrameRate = (bool)adaptiveFrameRate;
     _options.metalfxScale = scale;
-    _options.enableMetalFXSpatial = (bool)effectiveMetalFX;
-    _options.metalfxMode = normalizedMetalFXMode;
+    _options.metalfxPolicy = normalizedMetalFXPolicy;
     _options.enableAggressiveOptimization = aggressiveOptimization;
     _options.msaaSampleCount = normalizedSampleCount;
     // FI can now be chained after MetalFX upscaling: render/Temporal/Spatial
     // produces display-resolution color, then FI consumes that stream.
-    if (effectiveFI && effectiveMetalFX) {
+    const bool manualUpscale =
+        normalizedMetalFXPolicy == Metal::MetalFXRoutingPolicy::Spatial ||
+        normalizedMetalFXPolicy == Metal::MetalFXRoutingPolicy::Temporal;
+    if (effectiveFI && manualUpscale) {
         NSLog(@"[SceneAppController] Frame Interpolation enabled after MetalFX Upscale.");
     }
     _options.enableFrameInterpolation = (bool)effectiveFI;
-    _options.enableShaderMotionInjection = (bool)shaderMotionInjection;
+    _options.enableShaderMotionInjection =
+        normalizedMetalFXPolicy == Metal::MetalFXRoutingPolicy::Temporal &&
+        (bool)shaderMotionInjection;
     // Dynamic resolution: independent toggle.  It owns the internal render
     // scale while active (overriding the manual metalfxScale slider) and is
     // skipped while FI is active.  Routed through updateOptions(), which
     // rebuilds the spatial scaler via drawableSizeChanged() on change.
-    _options.enableDynamicResolution = (bool)dynamicResolution;
+    _options.enableDynamicResolution =
+        manualUpscale && (bool)dynamicResolution;
     _options.enableLoadActionDontCare = (bool)loadActionDontCare;
     _options.enableGodraysSamplePairing = (bool)godraysSamplePairing;
     _options.enableDeferredFinalRoi = (bool)deferredFinalRoi;
@@ -2087,12 +2540,14 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
     const VideoWallpaperScalingMode videoScalingMode =
         videoScalingModeForOutput(_options.outputScalingMode);
-    void (^applyVideoScaling)(void) = ^{
+    void (^applyPresentationOptions)(void) = ^{
         _videoPlayer.scalingMode = videoScalingMode;
         _previewVideoPlayer.scalingMode = videoScalingMode;
+        _webPlayer.preferredFramesPerSecond = _options.maxFps;
+        _previewWebPlayer.preferredFramesPerSecond = _options.maxFps;
     };
-    if ([NSThread isMainThread]) applyVideoScaling();
-    else dispatch_async(dispatch_get_main_queue(), applyVideoScaling);
+    if ([NSThread isMainThread]) applyPresentationOptions();
+    else dispatch_async(dispatch_get_main_queue(), applyPresentationOptions);
 
     dispatch_async(_renderQueue, ^{
         applyDrawableCountPolicy(_layer, _options.maxFps);
@@ -2132,15 +2587,15 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     return _options.metalfxScale;
 }
 
-- (BOOL)isMetalFXEnabled {
-    return _options.enableMetalFXSpatial;
-}
-
-- (NSInteger)currentMetalFXUpscalingMode {
-    switch (_options.metalfxMode) {
-        case Metal::MetalFXUpscalingMode::Temporal:
+- (NSInteger)currentMetalFXPolicy {
+    switch (_options.metalfxPolicy) {
+        case Metal::MetalFXRoutingPolicy::Native:
             return 1;
-        case Metal::MetalFXUpscalingMode::Spatial:
+        case Metal::MetalFXRoutingPolicy::Spatial:
+            return 2;
+        case Metal::MetalFXRoutingPolicy::Temporal:
+            return 3;
+        case Metal::MetalFXRoutingPolicy::Automatic:
         default:
             return 0;
     }

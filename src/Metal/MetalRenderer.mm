@@ -52,6 +52,7 @@
 
 #include "Metal/AdaptiveFrameRate.h"
 #include "Metal/ContentAwareQuiet.h"
+#include "Metal/GpuTimingAccumulator.h"
 #include "Metal/PlaybackTransition.h"
 #include "Metal/ProcessMemoryStats.h"
 #include "Metal/RenderTargetPool.h"
@@ -750,8 +751,7 @@ uint64_t MetalRenderer::effectQualityAutoFingerprint() const {
     appendValue(m_options.enableDeferredFinalRoi);
     appendValue(m_options.enableLazyImagePingRts);
     appendValue(m_options.msaaSampleCount);
-    appendValue(m_options.enableMetalFXSpatial);
-    appendValue(m_options.metalfxMode);
+    appendValue(m_options.metalfxPolicy);
     appendValue(m_options.metalfxScale);
     appendValue(m_options.enableDynamicResolution);
     appendValue(m_options.enableLoadActionDontCare);
@@ -1113,6 +1113,29 @@ static std::string textureTopRecords(const TextureMemoryStats& stats, size_t lim
     return oss.str();
 }
 
+static std::string videoResourceSummary(const TextureMemoryStats& stats) {
+    const VideoResourceMemoryStats& video = stats.videoResources;
+    std::ostringstream oss;
+    oss << "inflight=" << video.inFlightConversionCount
+        << " uniqueBGRA=" << stats.videoTextureCount
+        << " decoderSurfaces=" << video.decoderSurfaceCount
+        << " decoderMiB=" << bytesToMiB(video.decoderSurfaceEstimatedBytes)
+        << " loaderAccountedMiB="
+        << (bytesToMiB(stats.totalEstimatedBytes) +
+            bytesToMiB(video.decoderSurfaceEstimatedBytes))
+        << " planeViews=" << video.planeViewCount
+        << " planeLogicalMiB="
+        << bytesToMiB(video.planeLogicalEstimatedBytes)
+        << " pixelBuffers=" << video.pixelBufferReferenceCount
+        << " cvCaches=" << video.textureCacheCount
+        << " roleRefs=" << video.roleReferenceCount
+        << " identityAliases=" << video.sharedIdentityAliasCount
+        << " invalid=" << video.invalidDescriptorCount
+        << " conflicts=" << video.descriptorConflictCount
+        << " overflow=" << (video.estimatedBytesOverflowed ? 1 : 0);
+    return oss.str();
+}
+
 MetalRenderer::MetalRenderer(CAMetalLayer* layer,
                              SceneRuntime::SceneRuntime& scene,
                                                          WallpaperEngine::Assets::AssetLocator& assets,
@@ -1123,6 +1146,9 @@ MetalRenderer::MetalRenderer(CAMetalLayer* layer,
       m_scene(scene),
             m_assets(assets),
             m_options(options) {
+
+    m_metalfxAuto = std::make_shared<MetalFXAutoPolicy>();
+    m_gpuTimingAccumulator = std::make_shared<GpuTimingAccumulator>();
 
     m_layer.device = m_device;
     m_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -1234,8 +1260,7 @@ void MetalRenderer::updateOptions(const MetalRendererOptions& options) {
         m_options.enableDeferredFinalRoi != options.enableDeferredFinalRoi ||
         m_options.enableLazyImagePingRts != options.enableLazyImagePingRts ||
         m_options.msaaSampleCount != options.msaaSampleCount ||
-        m_options.enableMetalFXSpatial != options.enableMetalFXSpatial ||
-        m_options.metalfxMode != options.metalfxMode ||
+        m_options.metalfxPolicy != options.metalfxPolicy ||
         std::fabs(m_options.metalfxScale - options.metalfxScale) > 0.0001f ||
         m_options.enableDynamicResolution != options.enableDynamicResolution ||
         m_options.enableLoadActionDontCare != options.enableLoadActionDontCare ||
@@ -1247,13 +1272,23 @@ void MetalRenderer::updateOptions(const MetalRendererOptions& options) {
     const bool shaderMotionChanged =
         (m_options.enableShaderMotionInjection != options.enableShaderMotionInjection);
     const bool dynResChanged = (m_options.enableDynamicResolution != options.enableDynamicResolution);
-    const bool spatialChanged = (m_options.enableMetalFXSpatial != options.enableMetalFXSpatial) ||
-                                (m_options.metalfxMode != options.metalfxMode) ||
-                                (std::fabs(m_options.metalfxScale - options.metalfxScale) > 0.0001f);
+    const bool wasMetalFXAuto =
+        m_options.metalfxPolicy == MetalFXRoutingPolicy::Automatic;
+    const bool willMetalFXAuto =
+        options.metalfxPolicy == MetalFXRoutingPolicy::Automatic;
+    const bool wasMetalFXAutoSpatial = wasMetalFXAuto && m_metalfxAuto &&
+        m_metalfxAuto->effectiveRoute() == MetalFXAutoRoute::Spatial075;
+    const bool metalfxAutoConfigChanged =
+        m_options.maxFps != options.maxFps ||
+        m_options.enableAdaptiveFrameRate != options.enableAdaptiveFrameRate ||
+        effectQualityAutoConfigChanged ||
+        m_options.enableFrameInterpolation != options.enableFrameInterpolation ||
+        m_options.enableShaderMotionInjection != options.enableShaderMotionInjection;
+    bool spatialChanged = (m_options.metalfxPolicy != options.metalfxPolicy) ||
+                          (std::fabs(m_options.metalfxScale - options.metalfxScale) > 0.0001f);
     m_options.maxFps = std::max(0.0, options.maxFps);
     m_options.enableAdaptiveFrameRate = options.enableAdaptiveFrameRate;
-    m_options.enableMetalFXSpatial = options.enableMetalFXSpatial;
-    m_options.metalfxMode = options.metalfxMode;
+    m_options.metalfxPolicy = options.metalfxPolicy;
     m_options.metalfxScale = options.metalfxScale;
     m_options.outputScalingMode = options.outputScalingMode;
     m_options.enableAggressiveOptimization = options.enableAggressiveOptimization;
@@ -1269,6 +1304,18 @@ void MetalRenderer::updateOptions(const MetalRendererOptions& options) {
     m_options.enableTextSupersampling = options.enableTextSupersampling;
     m_options.maskBoundaryReconstructionQuality =
         options.maskBoundaryReconstructionQuality;
+    if ((wasMetalFXAuto || willMetalFXAuto) && metalfxAutoConfigChanged) {
+        if (!m_metalfxAuto) {
+            m_metalfxAuto = std::make_shared<MetalFXAutoPolicy>();
+        } else {
+            m_metalfxAuto->reset();
+        }
+        m_loggedMetalFXAutoDecisionEpoch = 0;
+        // A resolved Auto route may currently own 0.75-sized RTs. Rebuild
+        // even when the user-visible policy itself did not change so the new
+        // A-B-A starts from its fail-closed Native baseline.
+        spatialChanged = spatialChanged || wasMetalFXAutoSpatial;
+    }
     const bool newFramebufferOnlyPresent =
         framebufferOnlyPresentRequested() &&
         !m_options.enableFrameInterpolation &&
@@ -1312,9 +1359,150 @@ void MetalRenderer::updateOptions(const MetalRendererOptions& options) {
 
 bool MetalRenderer::metalfxTemporalRequested() const {
     const bool uiTemporal =
-        m_options.enableMetalFXSpatial &&
-        m_options.metalfxMode == MetalFXUpscalingMode::Temporal;
+        m_options.metalfxPolicy == MetalFXRoutingPolicy::Temporal;
     return uiTemporal || SceneRuntime::envFlag("SCENE_METALFX_TEMPORAL", false);
+}
+
+bool MetalRenderer::metalfxAutoRequested() const {
+    // Diagnostic overrides and independently variable routes cannot be
+    // labelled as the fixed Native/Spatial-0.75 experiment.
+    return m_options.metalfxPolicy == MetalFXRoutingPolicy::Automatic &&
+           !m_options.enableDynamicResolution &&
+           !m_options.enableFrameInterpolation &&
+           !SceneRuntime::envFlag("SCENE_METALFX_TEMPORAL", false);
+}
+
+bool MetalRenderer::metalfxAutoCalibrationActive() const {
+    return metalfxAutoRequested() && m_metalfxAuto &&
+           m_metalfxAuto->calibrationActive();
+}
+
+bool MetalRenderer::spatialUpscaleEnabled() const {
+    switch (m_options.metalfxPolicy) {
+        case MetalFXRoutingPolicy::Automatic:
+            return metalfxAutoRequested() && m_metalfxAuto &&
+                   m_metalfxAuto->effectiveRoute() ==
+                       MetalFXAutoRoute::Spatial075;
+        case MetalFXRoutingPolicy::Native:
+            return false;
+        case MetalFXRoutingPolicy::Spatial:
+        case MetalFXRoutingPolicy::Temporal:
+            return true;
+    }
+    return false;
+}
+
+float MetalRenderer::effectiveMetalFXScale() const {
+    if (m_options.enableDynamicResolution &&
+        (m_options.metalfxPolicy == MetalFXRoutingPolicy::Spatial ||
+         m_options.metalfxPolicy == MetalFXRoutingPolicy::Temporal)) {
+        return std::clamp(m_dynResScale, 0.6f, 1.0f);
+    }
+    if (m_options.metalfxPolicy == MetalFXRoutingPolicy::Automatic &&
+        spatialUpscaleEnabled()) {
+        return 0.75f;
+    }
+    if (m_options.metalfxPolicy == MetalFXRoutingPolicy::Spatial ||
+        m_options.metalfxPolicy == MetalFXRoutingPolicy::Temporal) {
+        return std::clamp(m_options.metalfxScale, 0.1f, 1.0f);
+    }
+    return 1.0f;
+}
+
+bool MetalRenderer::metalfxSpatialRouteReady() const {
+#if SCENE_HAVE_METALFX
+    if (@available(macOS 13.0, *)) {
+        return m_mfxSpatialScaler && m_mfxInput && m_mfxOutput;
+    }
+#endif
+    return false;
+}
+
+void MetalRenderer::invalidateMetalFXAutoCalibration() {
+    if (m_options.metalfxPolicy != MetalFXRoutingPolicy::Automatic) return;
+    const bool wasSpatial = m_metalfxAuto &&
+        m_metalfxAuto->effectiveRoute() == MetalFXAutoRoute::Spatial075;
+    if (!m_metalfxAuto) {
+        m_metalfxAuto = std::make_shared<MetalFXAutoPolicy>();
+    } else {
+        m_metalfxAuto->reset();
+    }
+    m_loggedMetalFXAutoDecisionEpoch = 0;
+    m_needsRedraw = true;
+    m_fiHistoryValid = false;
+    m_fiHistoryResetPending = true;
+    m_fiParity = 0;
+    if (wasSpatial && m_w > 0 && m_h > 0) {
+        drawableSizeChanged(m_w, m_h);
+    }
+}
+
+std::optional<MetalFXAutoSampleTicket>
+MetalRenderer::prepareMetalFXAutoForNextFrame() {
+    const bool trace =
+        SceneRuntime::envFlag("SCENE_METALFX_AUTO_TRACE", false);
+    if (!metalfxAutoRequested() || !m_metalfxAuto) {
+        if (trace) {
+            static bool s_loggedUnavailable = false;
+            if (!s_loggedUnavailable) {
+                s_loggedUnavailable = true;
+                sLog.out("[MetalFXAuto] inactive policy=",
+                         (int)m_options.metalfxPolicy,
+                         " dynamicResolution=",
+                         m_options.enableDynamicResolution ? 1 : 0,
+                         " frameInterpolation=",
+                         m_options.enableFrameInterpolation ? 1 : 0,
+                         " temporalOverride=",
+                         SceneRuntime::envFlag("SCENE_METALFX_TEMPORAL", false) ? 1 : 0,
+                         " hasState=", m_metalfxAuto ? 1 : 0);
+            }
+        }
+        return std::nullopt;
+    }
+    if (effectQualityAutoCalibrationActive()) {
+        return std::nullopt;
+    }
+
+    MetalFXAutoFramePlan plan = m_metalfxAuto->nextFrame();
+    if (trace && (plan.routeChanged || plan.sample.has_value())) {
+        sLog.out("[MetalFXAuto] phase=", metalFXAutoPhaseName(plan.phase),
+                 " route=", metalFXAutoRouteName(plan.route),
+                 " attempt=", plan.attempt + 1,
+                 " routeChanged=", plan.routeChanged ? 1 : 0,
+                 " sample=", plan.sample ? plan.sample->sampleId : 0,
+                 " epoch=", m_metalfxAuto->epoch());
+    }
+    if (plan.routeChanged && m_w > 0 && m_h > 0) {
+        drawableSizeChanged(m_w, m_h);
+    }
+
+    if (plan.route == MetalFXAutoRoute::Spatial075 &&
+        !metalfxSpatialRouteReady()) {
+        m_metalfxAuto->spatialRouteUnavailable();
+        plan = m_metalfxAuto->nextFrame();
+        if (plan.routeChanged && m_w > 0 && m_h > 0) {
+            drawableSizeChanged(m_w, m_h);
+        }
+    }
+
+    const MetalFXAutoDecision decision = m_metalfxAuto->decision();
+    const uint64_t epoch = m_metalfxAuto->epoch();
+    if (decision.resolved && m_loggedMetalFXAutoDecisionEpoch != epoch) {
+        m_loggedMetalFXAutoDecisionEpoch = epoch;
+        sLog.out("[MetalFXAuto] decision=", metalFXAutoRouteName(decision.route),
+                 " reason=", metalFXAutoDecisionReasonName(decision.reason),
+                 " gpuMs{native=", decision.nativeGpuMedianMs,
+                 " spatial075=", decision.spatialGpuMedianMs, "}",
+                 " cpuMs{native=", decision.nativeCpuMedianMs,
+                 " spatial075=", decision.spatialCpuMedianMs, "}",
+                 " nativeDrift=", decision.nativeLegDrift,
+                 " relativeMad{native=", decision.nativeRelativeMad,
+                 " spatial075=", decision.spatialRelativeMad, "}",
+                 " stabilityRetries=", decision.stabilityRetries,
+                 " cacheable=", decision.cacheable ? 1 : 0);
+    }
+    if (plan.calibrationActive) m_needsRedraw = true;
+    return plan.sample;
 }
 
 bool MetalRenderer::metalfxTemporalHistoryEnabled() const {
@@ -1372,7 +1560,8 @@ bool MetalRenderer::contentAwareQuietActive() const {
         m_options.enableFrameInterpolation ||
         m_options.enableDynamicResolution ||
         metalfxTemporalRequested() ||
-        effectQualityAutoCalibrationActive()) {
+        effectQualityAutoCalibrationActive() ||
+        metalfxAutoCalibrationActive()) {
         return false;
     }
     const double currentScale = m_playbackScale.load(std::memory_order_relaxed);
@@ -1629,7 +1818,47 @@ void MetalRenderer::markInteraction() {
     resetContentAwareQuiet("interaction");
 }
 
-void MetalRenderer::handleMemoryPressure(bool critical, bool releaseDisplayResources) {
+static const char* memoryPressureName(MemoryPressureLevel level) {
+    switch (level) {
+        case MemoryPressureLevel::Normal: return "normal";
+        case MemoryPressureLevel::Warning: return "warn";
+        case MemoryPressureLevel::Critical: return "critical";
+    }
+    return "unknown";
+}
+
+static void logTransientRtTrim(const char* reason,
+                               const TransientRtTrimResult& result) {
+    sLog.out("[TransientRT] reason=", reason ? reason : "unknown",
+             " stateChanged=", result.stateChanged ? 1 : 0,
+             " beforeCount=", result.beforeCount,
+             " beforeMiB=", bytesToMiB(result.beforeAllocatedBytes),
+             " releasedCount=", result.releasedCount,
+             " releasedMiB=", bytesToMiB(result.releasedAllocatedBytes),
+             " afterCount=", result.afterCount,
+             " afterMiB=", bytesToMiB(result.afterAllocatedBytes),
+             " budgetMiB=", bytesToMiB(result.budgetAllocatedBytes),
+             " countLimit=", result.countLimit);
+}
+
+void MetalRenderer::handleMemoryPressure(MemoryPressureLevel level,
+                                         bool releaseDisplayResources) {
+    const bool critical = level == MemoryPressureLevel::Critical;
+    if (m_rts) {
+        logTransientRtTrim(memoryPressureName(level),
+                           m_rts->setTransientMemoryPressure(level));
+    }
+    if (level == MemoryPressureLevel::Normal) {
+        sLog.out("[MemoryPressure] level=normal transientBudgetRestored=1");
+        return;
+    }
+
+    if (metalfxAutoCalibrationActive() && m_metalfxAuto) {
+        m_metalfxAuto->reset();
+        m_loggedMetalFXAutoDecisionEpoch = 0;
+        m_needsRedraw = true;
+    }
+
     resetContentAwareQuiet("memory_pressure");
     const size_t readbackCount = (m_readback ? 1u : 0u) + m_maskReadbacks.size();
     const size_t readbackBytes = m_readbackSizeBytes * readbackCount;
@@ -1671,7 +1900,7 @@ void MetalRenderer::handleMemoryPressure(bool critical, bool releaseDisplayResou
     }
 
     malloc_zone_pressure_relief(nullptr, 0);
-    sLog.out("[MemoryPressure] critical=", critical ? 1 : 0,
+    sLog.out("[MemoryPressure] level=", memoryPressureName(level),
              " releasedReadbacks=", readbackCount,
              " releasedReadbackMiB=", (double)readbackBytes / (1024.0 * 1024.0),
              " releasedDisplayResources=", displayResourceCount,
@@ -1683,7 +1912,8 @@ bool MetalRenderer::needsFrame() const {
         m_playbackScale.load(std::memory_order_relaxed),
         m_playbackScaleTarget.load(std::memory_order_relaxed));
     return m_sceneLikelyDynamic.load() || m_needsRedraw.load() ||
-           playbackTransitionActive || effectQualityAutoCalibrationActive();
+           playbackTransitionActive || effectQualityAutoCalibrationActive() ||
+           metalfxAutoCalibrationActive();
 }
 
 void MetalRenderer::setPlaybackScaleTarget(double target) {
@@ -1729,12 +1959,23 @@ void MetalRenderer::reanchorAfterSuspension() {
     m_fiHistoryValid = false;
     m_fiHistoryResetPending = true;
     m_mfxTemporalHistoryResetPending = true;
+    if (metalfxAutoCalibrationActive() && m_metalfxAuto) {
+        m_metalfxAuto->reset();
+        m_loggedMetalFXAutoDecisionEpoch = 0;
+    }
     m_needsRedraw = true;
 }
 
-void MetalRenderer::setEmbeddedVideoPaused(bool paused) {
+void MetalRenderer::setSurfaceSuspended(bool suspended) {
     if (m_sceneRenderer) {
-        m_sceneRenderer->setVideoPlaybackPaused(paused);
+        m_sceneRenderer->setVideoPlaybackPaused(suspended);
+    }
+    if (m_rts) {
+        const TransientRtTrimResult result =
+            m_rts->setTransientSurfaceSuspended(suspended);
+        if (result.stateChanged) {
+            logTransientRtTrim(suspended ? "suspended" : "resumed", result);
+        }
     }
     m_needsRedraw = true;
 }
@@ -1752,15 +1993,19 @@ void MetalRenderer::drawableSizeChanged(int w, int h) {
     m_needsRedraw = true;
     if (outputSizeChanged) resetContentAwareQuiet("resize");
 
-    // Compute internal render resolution.  Dynamic resolution owns the
-    // scale while active (overriding the manual metalfxScale slider);
-    // otherwise the manual MetalFX scale applies.
-    float scale = 1.0f;
-    if (m_options.enableDynamicResolution) {
-        scale = std::max(0.6f, std::min(1.0f, m_dynResScale));
-    } else if (m_options.enableMetalFXSpatial) {
-        scale = std::max(0.1f, std::min(1.0f, m_options.metalfxScale));
+    if (outputSizeChanged &&
+        m_options.metalfxPolicy == MetalFXRoutingPolicy::Automatic) {
+        if (!m_metalfxAuto) {
+            m_metalfxAuto = std::make_shared<MetalFXAutoPolicy>();
+        } else {
+            m_metalfxAuto->reset();
+        }
+        m_loggedMetalFXAutoDecisionEpoch = 0;
     }
+
+    // Manual Spatial/Temporal use the saved slider; Auto owns one fixed 0.75
+    // candidate and otherwise renders at native resolution.
+    const float scale = effectiveMetalFXScale();
 
     m_renderW = std::max(1, (int)std::lround((double)w * (double)scale));
     m_renderH = std::max(1, (int)std::lround((double)h * (double)scale));
@@ -2108,6 +2353,10 @@ fragment float4 fs_fi_mv(constant float2& motion [[buffer(0)]]) {
         m_options.enableFrameInterpolation = false;
     }
 #endif
+    if (m_options.metalfxPolicy == MetalFXRoutingPolicy::Automatic &&
+        m_metalfxAuto) {
+        m_metalfxAuto->acknowledgeRouteApplied();
+    }
 }
 
 void MetalRenderer::encodeFrameInterpolation(id<MTLCommandBuffer> cmd) {
@@ -2332,13 +2581,6 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
             drawableSizeChanged(m_w, m_h);
         }
 
-        id<CAMetalDrawable> drawable = nil;
-        {
-            Metal::OptionalSignpostScope spNextDrawable(signpostProfile, "frame.next_drawable");
-            drawable = [m_layer nextDrawable];
-        }
-        if (!drawable) return;
-
         const CGSize sz = m_layer.drawableSize;
         const int w = (int)sz.width;
         const int h = (int)sz.height;
@@ -2350,6 +2592,27 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
         prepareEffectQualityAutoIfNeeded();
         finishEffectQualityAutoIfReady();
         const bool effectQualityAutoCalibrating = effectQualityAutoCalibrationActive();
+        const std::optional<MetalFXAutoSampleTicket> metalfxAutoSample =
+            prepareMetalFXAutoForNextFrame();
+        const std::shared_ptr<MetalFXAutoPolicy> metalfxAutoSampleState =
+            metalfxAutoSample ? m_metalfxAuto : nullptr;
+
+        // Route/resource switches stay on the serial render queue and happen
+        // before acquiring a drawable, so calibration never holds scarce
+        // CAMetalLayer buffers while rebuilding display-sized RTs/scalers.
+        id<CAMetalDrawable> drawable = nil;
+        {
+            Metal::OptionalSignpostScope spNextDrawable(signpostProfile, "frame.next_drawable");
+            drawable = [m_layer nextDrawable];
+        }
+        if (!drawable) {
+            if (metalfxAutoSample && metalfxAutoSampleState) {
+                (void)metalfxAutoSampleState->cancel(*metalfxAutoSample);
+            }
+            return;
+        }
+
+        const auto metalfxAutoCpuStart = std::chrono::steady_clock::now();
 
         id<MTLCommandBuffer> cmd = nil;
         {
@@ -2469,7 +2732,10 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
         {
             Metal::OptionalSignpostScope spDynRes(signpostProfile, "frame.dynamic_resolution");
             if (@available(macOS 13.0, *)) {
-                if (m_options.enableDynamicResolution && !fiActive &&
+                if (m_options.enableDynamicResolution &&
+                    (m_options.metalfxPolicy == MetalFXRoutingPolicy::Spatial ||
+                     m_options.metalfxPolicy == MetalFXRoutingPolicy::Temporal) &&
+                    !fiActive &&
                     !effectQualityAutoCalibrating) {
                     const double gpu = m_lastGpuMs.load(std::memory_order_relaxed);
                     if (gpu > 0.0) {
@@ -3404,6 +3670,8 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
                 sLog.out("[TextureStats] topTextures ", textureTopRecords(textureStats));
                 sLog.out("[TextureStats] topRTs ", textureTopRecords(rtStats));
                 sLog.out("[TextureStats] topTotal ", textureTopRecords(totalStats));
+                sLog.out("[TextureStats] videoResources ",
+                         videoResourceSummary(textureStats));
             }
         }
 
@@ -3430,12 +3698,11 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
             //   spatial — real render + MetalFX Spatial scale encode
             //   temporal — real render + MetalFX Temporal scale encode
             //   real    — plain render (baseline)
-            enum class FrameClass { Real, RealFI, Interp, Spatial, Temporal };
-            FrameClass frameClass = FrameClass::Real;
+            GpuTimingFrameClass frameClass = GpuTimingFrameClass::Real;
             if (interpFrame) {
-                frameClass = FrameClass::Interp;
+                frameClass = GpuTimingFrameClass::Interp;
             } else if (fiActive) {
-                frameClass = FrameClass::RealFI;
+                frameClass = GpuTimingFrameClass::RealFI;
             } else {
                 bool spatialActive = false;
                 bool temporalActive = false;
@@ -3447,43 +3714,52 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
                                      m_mfxTemporalDepth && m_mfxTemporalMotion;
                 }
             #endif
-                if (temporalActive) frameClass = FrameClass::Temporal;
-                else if (spatialActive) frameClass = FrameClass::Spatial;
+                if (temporalActive) frameClass = GpuTimingFrameClass::Temporal;
+                else if (spatialActive) frameClass = GpuTimingFrameClass::Spatial;
             }
 
+            const auto timingAccumulator = m_gpuTimingAccumulator;
             [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
                 const double durMs = (completed.GPUEndTime - completed.GPUStartTime) * 1000.0;
-                // The completion handler fires on an arbitrary Metal
-                // scheduler thread — read-modify-write our counters
-                // without cross-thread sync is OK since we log
-                // from the renderer's main thread using a separate
-                // timer: we accept minor torn reads in the average.
-                m_gpuTimingAccumMs += durMs;
-                m_gpuTimingSamples += 1;
-                switch (frameClass) {
-                    case FrameClass::Real:
-                        m_gpuTimingRealMs += durMs;    m_gpuTimingRealN    += 1; break;
-                    case FrameClass::RealFI:
-                        m_gpuTimingRealFiMs += durMs;  m_gpuTimingRealFiN  += 1; break;
-                    case FrameClass::Interp:
-                        m_gpuTimingInterpMs += durMs;  m_gpuTimingInterpN  += 1; break;
-                    case FrameClass::Spatial:
-                        m_gpuTimingSpatialMs += durMs; m_gpuTimingSpatialN += 1; break;
-                    case FrameClass::Temporal:
-                        m_gpuTimingTemporalMs += durMs; m_gpuTimingTemporalN += 1; break;
+                if (completed.status == MTLCommandBufferStatusError ||
+                    !GpuTimingAccumulator::isValidDurationMs(durMs)) {
+                    return;
                 }
+                (void)timingAccumulator->record(frameClass, durMs);
             }];
         }
 
         // Feed the dynamic-resolution controller a fresh GPU frame time.
         // (The richer SCENE_GPU_TIMING handler above is debug-gated, so the
         // controller keeps its own always-on, minimal sample.)
-        if (m_options.enableDynamicResolution) {
+        if (m_options.enableDynamicResolution &&
+            (m_options.metalfxPolicy == MetalFXRoutingPolicy::Spatial ||
+             m_options.metalfxPolicy == MetalFXRoutingPolicy::Temporal)) {
             [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
                 const double durMs = (completed.GPUEndTime - completed.GPUStartTime) * 1000.0;
                 if (durMs > 0.0 && durMs < 1000.0) {
                     m_lastGpuMs.store(durMs, std::memory_order_relaxed);
                 }
+            }];
+        }
+
+        // Auto compares the complete command buffer: scene passes, MetalFX
+        // encode, display-resolution copy/present pass, and every other GPU
+        // encoder above.  The ticket binds this asynchronous completion to the
+        // exact route/phase/epoch that produced it.
+        if (metalfxAutoSample && metalfxAutoSampleState) {
+            const MetalFXAutoSampleTicket ticket = *metalfxAutoSample;
+            const double cpuMs =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - metalfxAutoCpuStart).count();
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                const double gpuMs =
+                    (completed.GPUEndTime - completed.GPUStartTime) * 1000.0;
+                (void)metalfxAutoSampleState->record(
+                    ticket,
+                    gpuMs,
+                    cpuMs,
+                    completed.status == MTLCommandBufferStatusCompleted);
             }];
         }
 
@@ -3511,41 +3787,44 @@ void MetalRenderer::drawFrame(double displayLinkTimeSeconds) {
 
         if (kGpuTiming) {
             if (m_gpuTimingLastLogTime < 0.0) m_gpuTimingLastLogTime = now;
-            if (now - m_gpuTimingLastLogTime >= 1.0 && m_gpuTimingSamples > 0) {
-                const double avg = m_gpuTimingAccumMs / (double)m_gpuTimingSamples;
-                sLog.out("[GPU-Timing] avg=", avg, "ms samples=", m_gpuTimingSamples,
-                         " pace=", (int)std::round((double)m_gpuTimingSamples / (now - m_gpuTimingLastLogTime)), "fps");
-
-                // Phase 3.3 — per-category breakdown.  Only emits rows
-                // with non-zero samples so the baseline (no FI, no
-                // Spatial) stays a single line.  The "realFI" row
-                // should match the "real" baseline cost plus ~1ms of
-                // FI stream encode; the delta is the warmup overhead.
-                // The "interp" row is the pure FI encode and should
-                // be markedly lower than real — that's the GPU
-                // saving FI buys us.
-                auto dumpRow = [&](const char* name, double ms, uint32_t n) {
-                    if (n == 0) return;
-                    sLog.out("[GPU-Timing]   ", name, " avg=", ms / (double)n, "ms samples=", n);
-                };
-                dumpRow("real   ", m_gpuTimingRealMs,    m_gpuTimingRealN);
-                dumpRow("realFI ", m_gpuTimingRealFiMs,  m_gpuTimingRealFiN);
-                dumpRow("interp ", m_gpuTimingInterpMs,  m_gpuTimingInterpN);
-                dumpRow("spatial", m_gpuTimingSpatialMs, m_gpuTimingSpatialN);
-                dumpRow("temporal", m_gpuTimingTemporalMs, m_gpuTimingTemporalN);
-
-                m_gpuTimingAccumMs = 0.0;
-                m_gpuTimingSamples = 0;
-                m_gpuTimingRealMs = 0.0;    m_gpuTimingRealN    = 0;
-                m_gpuTimingRealFiMs = 0.0;  m_gpuTimingRealFiN  = 0;
-                m_gpuTimingInterpMs = 0.0;  m_gpuTimingInterpN  = 0;
-                m_gpuTimingSpatialMs = 0.0; m_gpuTimingSpatialN = 0;
-                m_gpuTimingTemporalMs = 0.0; m_gpuTimingTemporalN = 0;
+            const double reportingInterval = now - m_gpuTimingLastLogTime;
+            if (reportingInterval >= 1.0) {
+                const GpuTimingSnapshot snapshot = m_gpuTimingAccumulator->drain();
                 m_gpuTimingLastLogTime = now;
+                if (!snapshot.empty()) {
+                    const uint64_t samples = snapshot.sampleCount();
+                    sLog.out("[GPU-Timing] avg=", snapshot.averageMs(),
+                             "ms samples=", samples,
+                             " pace=", (int)std::round((double)samples / reportingInterval), "fps");
+
+                    // Phase 3.3 — per-category breakdown. Only emits rows
+                    // with non-zero samples so the baseline (no FI, no
+                    // Spatial) stays a single line. The "realFI" row should
+                    // match the "real" baseline cost plus ~1ms of FI stream
+                    // encode; the delta is the warmup overhead. The "interp"
+                    // row is the pure FI encode and should be markedly lower
+                    // than real — that's the GPU saving FI buys us.
+                    auto dumpRow = [&](const char* name, GpuTimingFrameClass bucketClass) {
+                        const auto& bucket = snapshot.bucket(bucketClass);
+                        if (bucket.samples == 0) return;
+                        sLog.out("[GPU-Timing]   ", name,
+                                 " avg=", bucket.averageMs(),
+                                 "ms samples=", bucket.samples);
+                    };
+                    dumpRow("real   ", GpuTimingFrameClass::Real);
+                    dumpRow("realFI ", GpuTimingFrameClass::RealFI);
+                    dumpRow("interp ", GpuTimingFrameClass::Interp);
+                    dumpRow("spatial", GpuTimingFrameClass::Spatial);
+                    dumpRow("temporal", GpuTimingFrameClass::Temporal);
+                }
             }
         }
 
-        if (!m_sceneLikelyDynamic.load()) {
+        // Keep one follow-up frame armed while an Auto ticket is in flight.
+        // The final Native-B completion can resolve to Spatial after this
+        // function returns; that next frame consumes routeChanged and rebuilds
+        // the 0.75x resources even for an otherwise static/idle scene.
+        if (!m_sceneLikelyDynamic.load() && !metalfxAutoSample) {
             m_needsRedraw = false;
         }
     }

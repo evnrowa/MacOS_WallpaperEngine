@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 
 #include "Metal/RenderTargetPool.h"
+#include "SceneRendererFrameContext.h"
 
 namespace SceneRuntime {
 
@@ -38,7 +39,8 @@ bool updateMipMappedFrameBuffer(id<MTLCommandBuffer> cmd,
 
 bool clearMipMappedFrameBuffer(id<MTLCommandBuffer> cmd,
                                Metal::RenderTargetPool& rts,
-                               MTLClearColor clearColor) {
+                               MTLClearColor clearColor,
+                               EncoderBoundaryStats* boundaryStats) {
     if (!cmd) return false;
     id<MTLTexture> dst = rts.getTexture("_rt_MipMappedFrameBuffer");
     if (!dst || dst.sampleCount > 1 || dst.width == 0 || dst.height == 0) return false;
@@ -50,8 +52,16 @@ bool clearMipMappedFrameBuffer(id<MTLCommandBuffer> cmd,
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
     if (!enc) return false;
+    if (boundaryStats) {
+        boundaryStats->noteStandaloneOpen(
+            StandaloneEncoderSource::Reflection);
+    }
     enc.label = @"SceneReflectionClear";
     [enc endEncoding];
+    if (boundaryStats) {
+        boundaryStats->noteStandaloneClose(
+            StandaloneEncoderSource::Reflection);
+    }
 
     if (dst.mipmapLevelCount > 1) {
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];

@@ -2,13 +2,13 @@
 
 **简体中文** | [English](README_EN.md)
 
-一个运行在 macOS 上的开源 Wallpaper Engine 兼容播放器，专注于 Scene
-壁纸，并提供原生壁纸窗口、视频播放、脚本、音频响应和 MetalFX 实验性
+一个运行在 macOS 上的开源 Wallpaper Engine 兼容播放器，支持 Scene、
+Video 和 Web 壁纸，并提供原生壁纸窗口、脚本、音频响应和 MetalFX 实验性
 渲染功能。
 
 项目使用 C++20、Objective-C++ 与 Swift 编写。界面基于 SwiftUI，渲染后端
 使用 Metal，脚本运行在 JavaScriptCore，音频分析使用 Accelerate/vDSP，视频
-播放和视频纹理由 AVFoundation 提供。
+播放和视频纹理由 AVFoundation 提供，Web 壁纸由隔离的 WebKit 运行时提供。
 
 > [!IMPORTANT]
 > SceneMacOS 不是 Wallpaper Engine 官方产品，与 Wallpaper Engine
@@ -51,7 +51,7 @@ Issue 或 PR。
 | --- | :---: | --- |
 | Scene 壁纸 | ✅ | 支持 `project.json`、`scene.pkg`、`gifscene.pkg` 和解包后的项目目录 |
 | Video 壁纸 | ✅ | 顶层 `type: video` 项目由 AVFoundation 原生播放 |
-| Web 壁纸 | ❌ | 可以识别类型，但当前 macOS 前端会明确拒绝加载 |
+| Web 壁纸 | ⚠️ | 使用 WebKit 加载本地 HTML/ES module，支持用户属性、目录文件、OGG Vorbis 音频、立体声频谱、媒体状态/信息、基础鼠标事件和可调 Retina 清晰度；Windows RGB/iCUE 插件不适用于 macOS |
 | 壁纸库 | ✅ | 导入、搜索、类型筛选、预览、记住上次选择和应用状态 |
 | 桌面壁纸窗口 | ✅ | 在主显示器 Finder 桌面层展示，并可从状态栏恢复主界面 |
 | 图片与材质 | ✅ | 支持纹理、材质组合、混合、遮罩及常见纹理动画 |
@@ -78,6 +78,7 @@ SceneMacOS 不是简单地把所有内容画到一个全分辨率纹理。渲染
 
 - 拉伸、适应、裁切三种画面填充方式；
 - 关闭、2×、4×、8× MSAA；
+- Web 壁纸省电、平衡、原生三档 Retina 清晰度；
 - 最大帧率与空闲时自适应降帧；
 - 静态图层缓存；
 - 特效内部高、中、低或自动分辨率；
@@ -88,6 +89,7 @@ SceneMacOS 不是简单地把所有内容画到一个全分辨率纹理。渲染
 
 | 选项 | 状态 | 注意事项 |
 | --- | :---: | --- |
+| MetalFX 自动（默认） | 🧪 | 启动后用 A-B-A 采样在原生渲染和 Spatial 0.75× 两档间选择；收益不足、样本不稳定或 CPU 回退时保留原生渲染 |
 | MetalFX Spatial | 🧪 | 以手动内部倍率渲染后放大到显示分辨率；不同壁纸收益差异很大甚至产生负收益 |
 | MetalFX Temporal | 🧪 | 使用历史帧和运动信息；透明层、粒子和不支持的 shader 可能产生重影 |
 | 着色器运动向量 | 🧪 | 为已支持的 shader 路径生成 motion vector，不支持的路径会重置历史 |
@@ -198,7 +200,7 @@ export SCENE_NOWPLAYING_CATALOG_ARTWORK=0
 
 - 不支持 Intel Mac；
 - 当前只有主显示器壁纸窗口；
-- Web / HTML 壁纸暂不支持；
+- Web / HTML 兼容层已覆盖属性、`ondemand` / `fetchall` 目录、128 值立体声音频和媒体回调；Windows 专属 RGB/iCUE 插件及 Ogg/Theora 视频不在当前兼容范围内；
 - SceneScript 是兼容实现，不保证覆盖所有官方接口和边界行为；
 - 少数专用 shader、复杂 Puppet、粒子、投影、反射或媒体场景可能存在差异；
 - MetalFX Temporal、帧插值、动态分辨率和有损特效优化仍属于实验功能；

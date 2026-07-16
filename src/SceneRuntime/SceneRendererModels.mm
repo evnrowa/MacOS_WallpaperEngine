@@ -57,6 +57,27 @@ bool shaderUsesMipMappedReflection(const std::string& shaderName) {
            shaderName == "chroma4";
 }
 
+bool modelEncoderReuseEnabled() {
+    static const bool enabled = envFlag("SCENE_MODEL_ENCODER_REUSE", true);
+    return enabled;
+}
+
+uint32_t modelEncoderReuseMaxDraws() {
+    static const uint32_t maxDraws = [] {
+        const std::optional<int> configured =
+            envInt("SCENE_MODEL_ENCODER_REUSE_MAX_DRAWS");
+        // Long model runs were measurably slower on Apple Silicon even though
+        // they opened fewer encoders.  Four draws is the measured knee: it
+        // keeps encoder savings while avoiding the >=8-draw GPU regression.
+        // An explicit value <=0 retains the unlimited diagnostic mode.
+        if (!configured.has_value()) return 4u;
+        return *configured > 0
+            ? (uint32_t)std::clamp(*configured, 1, 1024)
+            : 0u;
+    }();
+    return maxDraws;
+}
+
 } // namespace
 
 id<MTLTexture> SceneRenderer::modelDepthTextureForColorTarget(id<MTLTexture> colorTexture) {
@@ -142,13 +163,23 @@ void SceneRenderer::renderModelPhase(RenderFrameContext& ctx) {
 
         if (node->kind == LayerKind::Image && node->object) {
             if (preparedImages.insert(id).second) {
+                // A model pass may have left the shared scene encoder open.
+                // Image dependencies can create local render/compute/blit
+                // encoders, so establish an explicit subsystem boundary.
+                if (modelEncoderReuseEnabled()) {
+                    endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+                    ctx.modelSceneEncoder = nil;
+                    ctx.modelSceneEncoderDraws = 0;
+                }
                 renderImageObjectImpl(ctx, *node->object, false);
                 ctx.preparedImageSourceIds.insert(id);
             }
         } else if (node->kind == LayerKind::Model && node->model) {
             if (renderedModels.insert(id).second) {
                 flushPendingColorBlendBatchCtx(ctx);
-                endSceneEncoderCtx(ctx);
+                if (!modelEncoderReuseEnabled()) {
+                    endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+                }
                 renderModelObject(ctx, *node->model);
             }
         }
@@ -162,7 +193,9 @@ void SceneRenderer::renderModelPhase(RenderFrameContext& ctx) {
         }
         if (renderedModels.insert(model.id).second) {
             flushPendingColorBlendBatchCtx(ctx);
-            endSceneEncoderCtx(ctx);
+            if (!modelEncoderReuseEnabled()) {
+                endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+            }
             renderModelObject(ctx, model);
         }
     }
@@ -478,16 +511,118 @@ void SceneRenderer::renderModelObject(RenderFrameContext& ctx,
         }
 
         const uint8_t blendMode = static_cast<uint8_t>(pass.blending);
-        const Metal::WEPipeline* preflight = m_we->get(pass.shaderName, combos, *ctx.assets,
-                                                       ctx.full.pixelFormat, blendMode,
-                                                       std::nullopt, -1,
-                                                       (uint8_t)std::max<NSUInteger>(1u, ctx.full.sampleCount),
-                                                       false, false, nullptr, depthPixelFormat);
-        if (!preflight || !preflight->ok || !preflight->pso) continue;
+        const bool reflectionPass =
+            comboEnabled(combos, "REFLECTION") &&
+            shaderUsesMipMappedReflection(pass.shaderName);
+        id<MTLTexture> sceneSampleable =
+            sampleableSceneTextureCtx(ctx, ctx.full, ctx.fullRtName);
+        const bool samplesActiveScene = std::any_of(
+            texSlots.begin(), texSlots.end(), [&](id<MTLTexture> texture) {
+                return texture &&
+                       (texture == ctx.full || texture == sceneSampleable);
+            });
+        const bool baseReuseCandidate =
+            modelEncoderReuseEnabled() &&
+            passes->size() == 1 &&
+            pass.type == PassType::Material &&
+            !pass.source.has_value() &&
+            !pass.target.has_value() &&
+            pass.binds.empty() &&
+            ctx.full.sampleCount == 1 &&
+            !reflectionPass &&
+            !samplesActiveScene;
+        bool hasImplicitRenderTargetDefault = false;
+        const Metal::WEPipeline* reuseGuardPreflight = nullptr;
+        if (baseReuseCandidate) {
+            // drawWEFullscreenIntoEncoder() fills missing slots from shader
+            // metadata after this point.  Any implicit RT dependency is hard
+            // to prove independent of the active scene attachment, so keep
+            // that shader on the standalone path.  This closes the feedback
+            // loop that an otherwise empty texSlots scan would miss.
+            reuseGuardPreflight = m_we->get(
+                pass.shaderName, combos, *ctx.assets,
+                ctx.full.pixelFormat, blendMode,
+                ctx.finalSceneWriteMask, -1,
+                (uint8_t)std::max<NSUInteger>(1u, ctx.full.sampleCount),
+                false, false, nullptr, depthPixelFormat);
+            if (!reuseGuardPreflight || !reuseGuardPreflight->ok ||
+                !reuseGuardPreflight->pso) {
+                hasImplicitRenderTargetDefault = true;
+            } else {
+                using SamplerDefaultKind = Metal::WESamplerDefault::Kind;
+                hasImplicitRenderTargetDefault = std::any_of(
+                    reuseGuardPreflight->parsedSamplerDefaults.begin(),
+                    reuseGuardPreflight->parsedSamplerDefaults.end(),
+                    [&](const Metal::WESamplerDefault& def) {
+                        return def.kind == SamplerDefaultKind::RenderTarget &&
+                               def.slot < texSlots.size() &&
+                               texSlots[def.slot] == nil;
+                    });
+            }
+        }
+        // First conservative slice: one-sample, non-reflective model passes
+        // that do not sample the active scene target may share the ordinary
+        // scene encoder. Pipeline, mesh, textures, samplers, blend/depth state
+        // and uniforms remain freely mutable inside one Metal render encoder.
+        const bool reuseSceneEncoder =
+            baseReuseCandidate && !hasImplicitRenderTargetDefault;
 
-        if (comboEnabled(combos, "REFLECTION") &&
-            shaderUsesMipMappedReflection(pass.shaderName) &&
-            !texSlots[3]) {
+        const Metal::WEPipeline* preflight = nullptr;
+        id<MTLRenderCommandEncoder> enc = nil;
+        EncoderBindings localBindings;
+        EncoderBindings* bindings = nullptr;
+        bool standaloneEncoder = false;
+
+        if (reuseSceneEncoder) {
+            const bool continuingModelBatch =
+                ctx.sceneEnc && ctx.modelSceneEncoder == ctx.sceneEnc;
+            if (!continuingModelBatch) {
+                ctx.modelSceneEncoder = nil;
+                ctx.modelSceneEncoderDraws = 0;
+            }
+            const uint32_t maxDraws = modelEncoderReuseMaxDraws();
+            if (continuingModelBatch && maxDraws > 0 &&
+                ctx.modelSceneEncoderDraws >= maxDraws) {
+                endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+            }
+            id<MTLRenderCommandEncoder> previousEncoder = ctx.sceneEnc;
+            enc = ensureSceneEncoderCtx(
+                ctx, pass, ctx.full, combos,
+                std::optional<uint8_t>(blendMode),
+                !ctx.fullKnownEmpty,
+                ctx.fullKnownEmpty,
+                ctx.finalSceneClear,
+                ctx.finalSceneWriteMask,
+                &preflight,
+                reuseGuardPreflight);
+            if (!enc || !preflight || !preflight->ok || !preflight->pso) continue;
+            if (enc != previousEncoder) {
+                ctx.frameStats.materialEncoders++;
+            }
+            if (ctx.modelSceneEncoder != enc) {
+                ctx.modelSceneEncoderDraws = 0;
+            }
+            ctx.modelSceneEncoder = enc;
+            enc.label = @"modelSceneEnc";
+            bindings = &ctx.sceneBindings;
+        } else {
+            preflight = m_we->get(
+                pass.shaderName, combos, *ctx.assets,
+                ctx.full.pixelFormat, blendMode,
+                std::nullopt, -1,
+                (uint8_t)std::max<NSUInteger>(1u, ctx.full.sampleCount),
+                false, false, nullptr, depthPixelFormat);
+            if (!preflight || !preflight->ok || !preflight->pso) continue;
+            // Reflection snapshots and any scene-read dependency require the
+            // previous shared render pass to be fully stored/resolved first.
+            endSceneEncoderCtx(ctx, reflectionPass
+                ? EncoderBreakReason::ReflectionSnapshot
+                : EncoderBreakReason::ReadAfterWrite);
+            ctx.modelSceneEncoder = nil;
+            ctx.modelSceneEncoderDraws = 0;
+        }
+
+        if (!reuseSceneEncoder && reflectionPass && !texSlots[3]) {
             bool capturedReflection = false;
             if (!ctx.fullKnownEmpty) {
                 id<MTLTexture> source = sampleableSceneTextureCtx(ctx, ctx.full, ctx.fullRtName);
@@ -505,51 +640,76 @@ void SceneRenderer::renderModelObject(RenderFrameContext& ctx,
             }
         }
 
-        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = ctx.full;
-        rp.colorAttachments[0].loadAction = ctx.fullKnownEmpty ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.colorAttachments[0].clearColor = ctx.finalSceneClear.value_or(MTLClearColorMake(0.0, 0.0, 0.0, 0.0));
-        if (ctx.full.sampleCount > 1) {
-            id<MTLTexture> resolveTex = m_rts.getResolveTexture(ctx.fullRtName);
-            rp.colorAttachments[0].resolveTexture = resolveTex;
-            rp.colorAttachments[0].storeAction = resolveTex ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
-        } else {
-            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        }
-        if (depthTexture) {
-            const bool clearDepth = (m_modelDepthClearedFrame != ctx.frameIndex);
-            rp.depthAttachment.texture = depthTexture;
-            rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
-            rp.depthAttachment.clearDepth = 1.0;
-            rp.depthAttachment.storeAction = MTLStoreActionStore;
+        if (!reuseSceneEncoder) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = ctx.full;
+            rp.colorAttachments[0].loadAction =
+                ctx.fullKnownEmpty ? MTLLoadActionClear : MTLLoadActionLoad;
+            rp.colorAttachments[0].clearColor = ctx.finalSceneClear.value_or(
+                MTLClearColorMake(0.0, 0.0, 0.0, 0.0));
+            if (ctx.full.sampleCount > 1) {
+                id<MTLTexture> resolveTex = m_rts.getResolveTexture(ctx.fullRtName);
+                rp.colorAttachments[0].resolveTexture = resolveTex;
+                rp.colorAttachments[0].storeAction = resolveTex
+                    ? MTLStoreActionStoreAndMultisampleResolve
+                    : MTLStoreActionStore;
+            } else {
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            }
+            const bool clearDepth =
+                depthTexture && m_modelDepthClearedFrame != ctx.frameIndex;
+            if (depthTexture) {
+                rp.depthAttachment.texture = depthTexture;
+                rp.depthAttachment.loadAction =
+                    clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
+                rp.depthAttachment.clearDepth = 1.0;
+                rp.depthAttachment.storeAction = MTLStoreActionStore;
+            }
+            enc = [ctx.cmd renderCommandEncoderWithDescriptor:rp];
+            if (!enc) continue;
+            ctx.encoderBoundaryStats.noteStandaloneOpen(
+                StandaloneEncoderSource::Model);
             if (clearDepth) {
                 m_modelDepthClearedFrame = ctx.frameIndex;
             }
+            enc.label = @"renderModelObject";
+            localBindings.reset();
+            bindings = &localBindings;
+            standaloneEncoder = true;
+            ctx.frameStats.renderEncoders++;
+            ctx.frameStats.materialEncoders++;
+            ctx.encoderBoundaryStats.noteLegacyStandalone(
+                StandaloneEncoderSource::Model);
         }
 
-        id<MTLRenderCommandEncoder> enc = [ctx.cmd renderCommandEncoderWithDescriptor:rp];
-        if (!enc) continue;
-        enc.label = @"renderModelObject";
-        EncoderBindings bindings;
-        bindings.reset();
         const bool drew = drawWEFullscreenIntoEncoder(enc, *ctx.assets, *ctx.scene, pass, ctx.full,
                                                       texSlots, &texNames, samplers, combos,
                                                       std::nullopt, objectAlpha, objectColor,
                                                       modelMatrix, viewProj, mvp,
                                                       std::nullopt, std::nullopt, std::nullopt,
                                                       WEQuadSpace::Scene, std::nullopt,
-                                                      ctx.timeSeconds, &bindings,
+                                                      ctx.timeSeconds, bindings,
                                                       ctx.finalSceneWriteMask,
                                                       -1, 1.0f, std::nullopt, std::nullopt, 1.0f,
                                                       preflight, false, 0.0f, nil,
                                                       std::nullopt);
-        [enc endEncoding];
-        ctx.frameStats.renderEncoders++;
-        ctx.frameStats.materialEncoders++;
+        if (!standaloneEncoder) {
+            ctx.modelSceneEncoderDraws++;
+        }
+        if (standaloneEncoder) {
+            [enc endEncoding];
+            ctx.encoderBoundaryStats.noteStandaloneClose(
+                StandaloneEncoderSource::Model);
+        }
         if (drew) {
             ctx.fullKnownEmpty = false;
             ctx.writtenRTs.insert((__bridge const void*)ctx.full);
             if (envFlag("SCENE_DUMP_MODEL_RT", false)) {
+                if (!standaloneEncoder) {
+                    endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
+                    ctx.modelSceneEncoder = nil;
+                    ctx.modelSceneEncoderDraws = 0;
+                }
                 std::ostringstream label;
                 label << "model_" << model.sceneIndex << "_" << model.id << "_" << model.name;
                 scheduleObjectRtDump(ctx.cmd, ctx.full, label.str());

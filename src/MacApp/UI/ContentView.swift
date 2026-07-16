@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct ContentView: View {
     @ObservedObject var model: AppViewModel
@@ -741,10 +742,10 @@ private struct SettingsExperimentalNotice: View {
                 .font(.system(size: 16, weight: .semibold))
                 .frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
-                Text("实验性功能保持默认关闭")
+                Text("MetalFX 自动档默认启用")
                     .font(.subheadline)
                     .fontWeight(.semibold)
-                Text("这些选项依赖具体壁纸和硬件。建议一次只开启一项，并观察画面、帧时间与功耗变化。")
+                Text("自动档只在完整链路确认更快时使用 0.75× 空域放大，否则保持原生渲染；其余实验性选项默认关闭。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -788,7 +789,7 @@ struct SettingsSheet: View {
         .frame(width: 860, height: 640)
         .onAppear {
             fpsDraft = model.maxFps
-            metalfxDraft = model.metalfxScale
+            metalfxDraft = model.metalfxPolicy == .automatic ? 0.75 : model.metalfxScale
             model.refreshPrivacyPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -801,7 +802,12 @@ struct SettingsSheet: View {
         }
         .onChange(of: model.metalfxScale) { newValue in
             if !metalfxEditing {
-                metalfxDraft = newValue
+                metalfxDraft = model.metalfxPolicy == .automatic ? 0.75 : newValue
+            }
+        }
+        .onChange(of: model.metalfxPolicy) { newValue in
+            if !metalfxEditing {
+                metalfxDraft = newValue == .automatic ? 0.75 : model.metalfxScale
             }
         }
         .onChange(of: metalfxDraft) { newValue in
@@ -853,6 +859,30 @@ struct SettingsSheet: View {
                         .frame(width: 285)
                     }
                     .onChange(of: model.antiAliasingMode) { _ in
+                        model.updateRenderOptions()
+                    }
+
+                    Divider().padding(.leading, 16)
+
+                    SettingsControlRow(
+                        "Web 清晰度",
+                        info: [
+                            "提高未适配 Retina 的 WebGL/Canvas 壁纸内部画布尺寸，减少放大锯齿。",
+                            "• 省电：0.5×，保持旧版低功耗行为",
+                            "• 平衡：0.75×，默认兼顾边缘质量和 GPU 负载",
+                            "• 原生：1.0×，按显示器物理像素渲染",
+                            "• 仅影响 Web 壁纸，不改变 Scene/Video 渲染管线",
+                        ]) {
+                        Picker("", selection: $model.webRenderScale) {
+                            ForEach(WebRenderScale.allCases) { scale in
+                                Text(scale.displayName).tag(scale)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 285)
+                    }
+                    .onChange(of: model.webRenderScale) { _ in
                         model.updateRenderOptions()
                     }
                 }
@@ -962,41 +992,30 @@ struct SettingsSheet: View {
         case .performanceExperimental:
             settingsPage(
                 title: "实验性",
-                subtitle: "场景相关的高级性能路径，默认均保持关闭。") {
+                subtitle: "MetalFX 自动档默认启用，其余高级性能路径保持关闭。") {
                 SettingsExperimentalNotice()
 
                 SettingsCard("MetalFX", badge: "实验性") {
                     SettingsControlRow(
-                        "启用超分辨率",
+                        "渲染策略",
                         info: [
-                            "先以较低分辨率渲染，再通过 MetalFX 放大到显示分辨率。",
-                            "• 不同壁纸的收益与清晰度差异较大",
+                            "• 自动：比较完整原生链路与 0.75× 空域放大，仅在确认更快时启用 MetalFX",
+                            "• 原生：始终按显示分辨率渲染，不运行 MetalFX",
+                            "• 空域 / 时域：按下方手动倍率渲染并放大",
                             "• 时域模式依赖运动信息，透明和粒子内容可能产生重影",
                         ],
                         warning: true) {
-                        Toggle("", isOn: $model.metalfxEnabled)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .disabled(model.metalfxMode == .temporal)
-                    }
-                    .onChange(of: model.metalfxEnabled) { _ in
-                        model.updateRenderOptions()
-                    }
-
-                    Divider().padding(.leading, 16)
-
-                    SettingsControlRow("模式") {
-                        Picker("", selection: $model.metalfxMode) {
-                            ForEach(MetalFXUpscalingMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
+                        Picker("", selection: $model.metalfxPolicy) {
+                            ForEach(MetalFXPolicy.allCases) { policy in
+                                Text(policy.displayName).tag(policy)
                             }
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(width: 190)
+                        .frame(width: 320)
                     }
-                    .onChange(of: model.metalfxMode) { _ in
-                        model.applyMetalFXModeSelection()
+                    .onChange(of: model.metalfxPolicy) { _ in
+                        model.applyMetalFXPolicySelection()
                     }
 
                     Divider().padding(.leading, 16)
@@ -1015,7 +1034,7 @@ struct SettingsSheet: View {
                                 .monospacedDigit()
                                 .frame(width: 38, alignment: .trailing)
                         }
-                        .disabled(model.dynamicResolutionEnabled)
+                        .disabled(!model.metalfxPolicy.usesManualScale || model.dynamicResolutionEnabled)
                     }
 
                     Divider().padding(.leading, 16)
@@ -1031,6 +1050,7 @@ struct SettingsSheet: View {
                         Toggle("", isOn: $model.dynamicResolutionEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .disabled(!model.metalfxPolicy.usesManualScale)
                     }
                     .onChange(of: model.dynamicResolutionEnabled) { _ in
                         model.updateRenderOptions()
@@ -1047,7 +1067,7 @@ struct SettingsSheet: View {
                         Toggle("", isOn: $model.textSupersamplingEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
-                            .disabled(!(model.metalfxEnabled || model.dynamicResolutionEnabled))
+                            .disabled(!(model.metalfxPolicy.mayUpscale || model.dynamicResolutionEnabled))
                     }
                     .onChange(of: model.textSupersamplingEnabled) { _ in
                         model.updateRenderOptions()
@@ -1062,7 +1082,7 @@ struct SettingsSheet: View {
                         Toggle("", isOn: $model.shaderMotionInjectionEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
-                            .disabled(model.metalfxMode != .temporal)
+                            .disabled(model.metalfxPolicy != .temporal)
                     }
                     .onChange(of: model.shaderMotionInjectionEnabled) { _ in
                         model.updateRenderOptions()
@@ -1078,7 +1098,7 @@ struct SettingsSheet: View {
                             Toggle("", isOn: $model.frameInterpolationEnabled)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
-                                .disabled(model.currentSceneHasVideo)
+                                .disabled(model.currentSceneHasVideo || model.metalfxPolicy == .automatic)
                         }
                         .onChange(of: model.frameInterpolationEnabled) { _ in
                             model.updateRenderOptions()
@@ -1194,12 +1214,20 @@ struct SettingsSheet: View {
         if model.currentSceneHasVideo {
             lines.append("• 当前壁纸含视频组件，已自动禁用")
         }
+        if model.metalfxPolicy == .automatic {
+            lines.append("• MetalFX 自动档下已禁用")
+        }
         return lines
     }
 
     private func commitMetalFXScale(_ editing: Bool) {
         metalfxEditing = editing
         if !editing {
+            guard model.metalfxPolicy.usesManualScale,
+                  !model.dynamicResolutionEnabled else {
+                metalfxDraft = model.metalfxPolicy == .automatic ? 0.75 : model.metalfxScale
+                return
+            }
             let rounded = roundedValue(metalfxDraft, step: 0.05)
             metalfxDraft = rounded
             if rounded != model.metalfxScale {
@@ -2040,7 +2068,7 @@ private extension WallpaperSettingsPanel {
                 }))
                 .labelsHidden()
             }
-        case .textinput, .scenetexture, .file:
+        case .textinput, .scenetexture:
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     HTMLText(html: labelHTML, attributed: prop.renderedText)
@@ -2054,6 +2082,36 @@ private extension WallpaperSettingsPanel {
                     model.updateProperty(prop, stringValue: newValue, preview: preview)
                 }))
                 .textFieldStyle(.roundedBorder)
+            }
+        case .file, .directory:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    HTMLText(html: labelHTML, attributed: prop.renderedText)
+                        .font(.callout)
+                    Spacer()
+                    resetButton(for: prop, preview: preview)
+                }
+                HStack(spacing: 8) {
+                    TextField("", text: Binding(get: {
+                        prop.stringValue
+                    }, set: { newValue in
+                        model.updateProperty(prop, stringValue: newValue, preview: preview)
+                    }))
+                    .textFieldStyle(.roundedBorder)
+                    Button("选择…") {
+                        let panel = NSOpenPanel()
+                        let choosesDirectory = prop.kind == .directory
+                        panel.canChooseDirectories = choosesDirectory
+                        panel.canChooseFiles = !choosesDirectory
+                        panel.allowsMultipleSelection = false
+                        panel.canCreateDirectories = choosesDirectory
+                        if panel.runModal() == .OK, let url = panel.url {
+                            model.updateProperty(prop,
+                                                 stringValue: url.standardizedFileURL.path,
+                                                 preview: preview)
+                        }
+                    }
+                }
             }
         case .unknown:
             HStack(spacing: 8) {

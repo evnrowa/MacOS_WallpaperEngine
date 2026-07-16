@@ -563,6 +563,8 @@ struct ParticleDrawUniforms {
 // Shared state across particle objects within a single frame.
 struct ParticleRenderState {
     id<MTLRenderCommandEncoder> particleEnc = nil;
+    bool particleEncOwnsTrackedSceneEncoder = false;
+    bool particleEncOwnsStandaloneEncoder = false;
     SceneRenderer::EncoderBindings particleBindings;
     id<MTLRenderPipelineState> lastParticlePso = nil;
     id<MTLBuffer> lastParticleInstanceBuffer = nil;
@@ -632,10 +634,25 @@ void SceneRenderer::interleavedParticlesFlushUpTo(RenderFrameContext& ctx,
     }
 }
 
-void SceneRenderer::interleavedParticlesEnd(InterleavedParticleState& state) {
+void SceneRenderer::interleavedParticlesEnd(RenderFrameContext& ctx,
+                                             InterleavedParticleState& state) {
     if (state.prs.particleEnc) {
+        const bool ownedTracked =
+            state.prs.particleEncOwnsTrackedSceneEncoder;
+        const bool ownedStandalone =
+            state.prs.particleEncOwnsStandaloneEncoder;
         [state.prs.particleEnc endEncoding];
+        if (ownedTracked) {
+            ctx.encoderBoundaryStats.noteClose(
+                TrackedEncoderKind::Scene,
+                EncoderBreakReason::SubsystemBoundary);
+        } else if (ownedStandalone) {
+            ctx.encoderBoundaryStats.noteStandaloneClose(
+                StandaloneEncoderSource::Particle);
+        }
         state.prs.particleEnc = nil;
+        state.prs.particleEncOwnsTrackedSceneEncoder = false;
+        state.prs.particleEncOwnsStandaloneEncoder = false;
         state.prs.particleBindings.reset();
     }
 }
@@ -725,6 +742,10 @@ void SceneRenderer::renderSingleParticleObject(
 
     // -- Alias particle render state (zero-diff body) --
     auto& particleEnc = prs.particleEnc;
+    auto& particleEncOwnsTrackedSceneEncoder =
+        prs.particleEncOwnsTrackedSceneEncoder;
+    auto& particleEncOwnsStandaloneEncoder =
+        prs.particleEncOwnsStandaloneEncoder;
     auto& particleBindings = prs.particleBindings;
     auto& lastParticlePso = prs.lastParticlePso;
     auto& lastParticleInstanceBuffer = prs.lastParticleInstanceBuffer;
@@ -737,7 +758,9 @@ void SceneRenderer::renderSingleParticleObject(
     const bool doParticleLogThisFrame = prs.doParticleLogThisFrame;
 
     // -- Wrap utility methods as lambdas for code compatibility --
-    auto endSceneEncoder = [&]() { endSceneEncoderCtx(ctx); };
+    auto endSceneEncoder = [&]() {
+        endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+    };
     auto invalidateFullPingPongSync = [&]() { invalidateFullPingPongSyncCtx(ctx); };
     const bool isVisible = ctx.transformResolver
         ? ctx.transformResolver->resolveParticleVisible(pobj)
@@ -3798,8 +3821,20 @@ void SceneRenderer::renderSingleParticleObject(
 
     auto endParticleEncoderForSync = [&]() {
         if (!particleEnc) return;
+        const bool ownedTracked = particleEncOwnsTrackedSceneEncoder;
+        const bool ownedStandalone = particleEncOwnsStandaloneEncoder;
         [particleEnc endEncoding];
+        if (ownedTracked) {
+            ctx.encoderBoundaryStats.noteClose(
+                TrackedEncoderKind::Scene,
+                EncoderBreakReason::SubsystemBoundary);
+        } else if (ownedStandalone) {
+            ctx.encoderBoundaryStats.noteStandaloneClose(
+                StandaloneEncoderSource::Particle);
+        }
         particleEnc = nil;
+        particleEncOwnsTrackedSceneEncoder = false;
+        particleEncOwnsStandaloneEncoder = false;
         resetParticleEncoderCache();
     };
 
@@ -3888,10 +3923,18 @@ void SceneRenderer::renderSingleParticleObject(
 
     // Reuse a single encoder for all particle draws in this frame.
     if (!particleEnc) {
-        if (sceneEnc && sceneEncDst == full) {
+        // Particle PSOs are compiled without a depth attachment format.  A
+        // scene encoder left open by a model depth pass therefore cannot be
+        // handed off even when the color attachment matches.
+        if (sceneEnc && sceneEncDst == full && ctx.sceneEncDepth == nil) {
             particleEnc = sceneEnc;
+            particleEncOwnsTrackedSceneEncoder = true;
+            particleEncOwnsStandaloneEncoder = false;
             sceneEnc = nil;
             sceneEncDst = nil;
+            ctx.sceneEncDepth = nil;
+            ctx.modelSceneEncoder = nil;
+            ctx.modelSceneEncoderDraws = 0;
             particleBindings = sceneBindings;
             sceneBindings.reset();
             particleEnc.label = @"particleEnc";
@@ -3930,10 +3973,18 @@ void SceneRenderer::renderSingleParticleObject(
                 rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             }
             particleEnc = [cmd renderCommandEncoderWithDescriptor:rp];
-            particleEnc.label = @"particleEnc";
-            particleBindings.reset();
-            frameStats.renderEncoders++;
-            frameStats.otherEncoders++;
+            if (particleEnc) {
+                particleEncOwnsTrackedSceneEncoder = false;
+                particleEncOwnsStandaloneEncoder = true;
+                ctx.encoderBoundaryStats.noteStandaloneOpen(
+                    StandaloneEncoderSource::Particle);
+                particleEnc.label = @"particleEnc";
+                particleBindings.reset();
+                frameStats.renderEncoders++;
+                frameStats.otherEncoders++;
+                ctx.encoderBoundaryStats.noteLegacyStandalone(
+                    StandaloneEncoderSource::Particle);
+            }
         }
         if (particleBindings.cullMode != (int)MTLCullModeNone) {
             [particleEnc setCullMode:MTLCullModeNone];
@@ -4934,7 +4985,19 @@ void SceneRenderer::renderParticlesImpl(RenderFrameContext& ctx) {
     }
 
     if (prs.particleEnc) {
+        const bool ownedTracked = prs.particleEncOwnsTrackedSceneEncoder;
+        const bool ownedStandalone = prs.particleEncOwnsStandaloneEncoder;
         [prs.particleEnc endEncoding];
+        if (ownedTracked) {
+            ctx.encoderBoundaryStats.noteClose(
+                TrackedEncoderKind::Scene,
+                EncoderBreakReason::SubsystemBoundary);
+        } else if (ownedStandalone) {
+            ctx.encoderBoundaryStats.noteStandaloneClose(
+                StandaloneEncoderSource::Particle);
+        }
+        prs.particleEncOwnsTrackedSceneEncoder = false;
+        prs.particleEncOwnsStandaloneEncoder = false;
     }
 
     if (!overlayAfterParticles.empty()) {
@@ -4943,7 +5006,7 @@ void SceneRenderer::renderParticlesImpl(RenderFrameContext& ctx) {
         }
         flushPendingColorBlendBatchCtx(ctx);
     }
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ScopeComplete);
 }
 
 } // namespace SceneRuntime

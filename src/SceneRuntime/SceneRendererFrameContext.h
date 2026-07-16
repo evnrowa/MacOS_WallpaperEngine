@@ -5,6 +5,7 @@
 
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -20,6 +21,7 @@
 
 #include "SceneRuntime/SceneRenderer.h"    // WEQuadVertex, EncoderBindings
 #include "SceneRuntime/EvaluatedScene.h"
+#include "SceneRuntime/MainPingCursorPolicy.h"
 #include "SceneRuntime/PuppetRenderPlan.h"
 
 namespace WallpaperEngine::Assets { class AssetLocator; }
@@ -32,6 +34,213 @@ class TransformResolver;
 struct SceneObject;
 struct SceneGraph;
 struct ScriptAnimationEventState;
+
+// ---------------------------------------------------------------------------
+// PERF-43: attribution for the three render encoders whose lifetime is
+// intentionally reused across draws.  Keep this separate from
+// FrameEncoderStats: ObjectEncoderTrace snapshots that compact aggregate once
+// per image object, while these arrays are only useful for an explicitly
+// enabled frame-level diagnostic.
+// ---------------------------------------------------------------------------
+enum class TrackedEncoderKind : uint8_t {
+    Scene,
+    Material,
+    Effect,
+    Count,
+};
+
+enum class EncoderBreakReason : uint8_t {
+    ScopeComplete,
+    ColorAttachment,
+    DepthAttachment,
+    MrtAttachments,
+    ObjectLocalPasses,
+    ColorBlendBatch,
+    ColorBlendFetch,
+    ComposeBoundary,
+    MotionBoundary,
+    MaskBoundary,
+    ReflectionSnapshot,
+    ScissorPreserve,
+    ReadAfterWrite,
+    SubsystemBoundary,
+    Probe,
+    Debug,
+    Unknown,
+    Count,
+};
+
+enum class FramebufferFetchRejectReason : uint8_t {
+    CurrentAttachment,
+    SourceBinding,
+    ExplicitTarget,
+    Distortion,
+    MaskBoundary,
+    ShapeDirect,
+    MotionOutput,
+    BlendMode,
+    ShaderIneligible,
+    Count,
+};
+
+enum class PassthroughSceneFetchRejectReason : uint8_t {
+    DeferredOrReconstruct,
+    PassShape,
+    PassContract,
+    Compose,
+    Attachment,
+    EmptyScene,
+    Multisample,
+    Depth,
+    Motion,
+    ActiveDrawState,
+    SceneLights,
+    GpuProfile,
+    WriteMask,
+    ShaderIneligible,
+    SamplerDefault,
+    Pipeline,
+    Draw,
+    Count,
+};
+
+struct EncoderBoundaryStats {
+    static constexpr size_t kKindCount =
+        static_cast<size_t>(TrackedEncoderKind::Count);
+    static constexpr size_t kReasonCount =
+        static_cast<size_t>(EncoderBreakReason::Count);
+    static constexpr size_t kFetchRejectCount =
+        static_cast<size_t>(FramebufferFetchRejectReason::Count);
+    static constexpr size_t kPassthroughSceneFetchRejectCount =
+        static_cast<size_t>(PassthroughSceneFetchRejectReason::Count);
+    static constexpr size_t kStandaloneSourceCount =
+        static_cast<size_t>(StandaloneEncoderSource::Count);
+
+    bool enabled = false;
+    std::array<uint32_t, kKindCount> opened{};
+    std::array<uint32_t, kKindCount> closed{};
+    std::array<uint32_t, kKindCount> activeDepth{};
+    std::array<uint32_t, kKindCount> maxActiveDepth{};
+    std::array<uint32_t, kKindCount> closeUnderflows{};
+    uint32_t activeTracked = 0;
+    uint32_t maxActiveTracked = 0;
+    std::array<std::array<uint32_t, kReasonCount>, kKindCount> breaks{};
+    uint32_t framebufferFetchOpportunities = 0;
+    uint32_t framebufferFetchApplied = 0;
+    std::array<uint32_t, kFetchRejectCount> framebufferFetchRejects{};
+    uint32_t passthroughSceneFetchAttempts = 0;
+    uint32_t passthroughSceneFetchApplied = 0;
+    std::array<uint32_t, kPassthroughSceneFetchRejectCount>
+        passthroughSceneFetchRejects{};
+    std::array<uint32_t, kStandaloneSourceCount> legacyStandaloneBySource{};
+    std::array<uint32_t, kStandaloneSourceCount> standaloneOpenedBySource{};
+    std::array<uint32_t, kStandaloneSourceCount> standaloneClosedBySource{};
+    std::array<uint32_t, kStandaloneSourceCount> standaloneActiveDepth{};
+    std::array<uint32_t, kStandaloneSourceCount> standaloneMaxActiveDepth{};
+    std::array<uint32_t, kStandaloneSourceCount> standaloneCloseUnderflows{};
+    // Whole-render-factory cursor: reusable tracked encoders and standalone
+    // encoders both participate. Metal permits only one active render command
+    // encoder on a command buffer, so maxActiveRenderFactory > 1 is a useful
+    // instrumentation/ownership failure even when each individual source is
+    // locally balanced.
+    uint32_t activeRenderFactory = 0;
+    uint32_t maxActiveRenderFactory = 0;
+
+    void noteOpen(TrackedEncoderKind kind) noexcept {
+        if (!enabled) return;
+        const size_t kindIndex = static_cast<size_t>(kind);
+        ++opened[kindIndex];
+        ++activeDepth[kindIndex];
+        maxActiveDepth[kindIndex] =
+            std::max(maxActiveDepth[kindIndex], activeDepth[kindIndex]);
+        ++activeTracked;
+        maxActiveTracked = std::max(maxActiveTracked, activeTracked);
+        ++activeRenderFactory;
+        maxActiveRenderFactory =
+            std::max(maxActiveRenderFactory, activeRenderFactory);
+    }
+
+    void noteClose(TrackedEncoderKind kind, EncoderBreakReason reason) noexcept {
+        if (!enabled) return;
+        const size_t kindIndex = static_cast<size_t>(kind);
+        ++closed[kindIndex];
+        ++breaks[kindIndex][static_cast<size_t>(reason)];
+        if (activeDepth[kindIndex] == 0) {
+            ++closeUnderflows[kindIndex];
+        } else {
+            --activeDepth[kindIndex];
+            if (activeTracked > 0) {
+                --activeTracked;
+            }
+            if (activeRenderFactory > 0) {
+                --activeRenderFactory;
+            }
+        }
+    }
+
+    void noteStandaloneOpen(StandaloneEncoderSource source) noexcept {
+        if (!enabled) return;
+        const size_t sourceIndex = static_cast<size_t>(source);
+        ++standaloneOpenedBySource[sourceIndex];
+        ++standaloneActiveDepth[sourceIndex];
+        standaloneMaxActiveDepth[sourceIndex] = std::max(
+            standaloneMaxActiveDepth[sourceIndex],
+            standaloneActiveDepth[sourceIndex]);
+        ++activeRenderFactory;
+        maxActiveRenderFactory =
+            std::max(maxActiveRenderFactory, activeRenderFactory);
+    }
+
+    void noteStandaloneClose(StandaloneEncoderSource source) noexcept {
+        if (!enabled) return;
+        const size_t sourceIndex = static_cast<size_t>(source);
+        ++standaloneClosedBySource[sourceIndex];
+        if (standaloneActiveDepth[sourceIndex] == 0) {
+            ++standaloneCloseUnderflows[sourceIndex];
+            return;
+        }
+        --standaloneActiveDepth[sourceIndex];
+        if (activeRenderFactory > 0) {
+            --activeRenderFactory;
+        }
+    }
+
+    void noteFramebufferFetchOpportunity() noexcept {
+        if (!enabled) return;
+        ++framebufferFetchOpportunities;
+    }
+
+    void noteFramebufferFetchApplied() noexcept {
+        if (!enabled) return;
+        ++framebufferFetchApplied;
+    }
+
+    void noteFramebufferFetchReject(FramebufferFetchRejectReason reason) noexcept {
+        if (!enabled) return;
+        ++framebufferFetchRejects[static_cast<size_t>(reason)];
+    }
+
+    void notePassthroughSceneFetchAttempt() noexcept {
+        if (!enabled) return;
+        ++passthroughSceneFetchAttempts;
+    }
+
+    void notePassthroughSceneFetchApplied() noexcept {
+        if (!enabled) return;
+        ++passthroughSceneFetchApplied;
+    }
+
+    void notePassthroughSceneFetchReject(
+        PassthroughSceneFetchRejectReason reason) noexcept {
+        if (!enabled) return;
+        ++passthroughSceneFetchRejects[static_cast<size_t>(reason)];
+    }
+
+    void noteLegacyStandalone(StandaloneEncoderSource source) noexcept {
+        if (!enabled) return;
+        ++legacyStandaloneBySource[static_cast<size_t>(source)];
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Frame-level encoder statistics for performance tracking.
@@ -87,23 +296,32 @@ struct FrameEncoderStats {
     int shaderMotionTemporalCompositeBatches = 0;
     // Ping-pong RT footprint probe (SCENE_PINGPONG_PROBE=1 prints; counted always,
     // read-only — does not change rendering). Measures the RESIDUAL ping-pong RT
-    // bandwidth the scene commits per object that is NOT already optimized away by
-    // skipMaterialAndEffects / directToScene. This is the ceiling for the
-    // "single-effect skip ping-pong" (CPU+GPU) and "cross-object RT pool" (GPU) wins.
-    int pingPayObjects = 0;             // objects that allocate per-object main ping A/B
-    long long pingPayPixels = 0;        // Σ scaledW*scaledH*2 (A+B) over pingPayObjects
+    // pair contract the scene would commit per object that is NOT already optimized
+    // away by skipMaterialAndEffects / directToScene. mainPingRequestedPixels is
+    // the footprint requested through the owner cursor after side-lazy
+    // materialization; TextureStats remains authoritative for total RT inventory
+    // because an explicit name binding can resolve a sibling outside that cursor.
+    int pingPayObjects = 0;             // objects that require a per-object main ping contract
+    long long pingPayPixels = 0;        // Σ scaledW*scaledH*2 planned A+B footprint
     int pingPaySingleEffect = 0;        // of pingPayObjects: effectDrawPassCount == 1
     int pingPayMultiEffect = 0;         // effectDrawPassCount > 1
     int pingPayZeroEffect = 0;          // effectDrawPassCount == 0 (material-only into ping)
     int pingSkipMatEffObjects = 0;      // already optimized (skipMaterialAndEffects)
     int pingSkippedUnused = 0;          // SCENE_SKIP_UNUSED_PING: provably-unused ping reclaimed
     long long pingSkippedUnusedPixels = 0;
+    int mainPingSideARequests = 0;      // owner-cursor render invocations requesting A
+    int mainPingSideBRequests = 0;      // owner-cursor render invocations requesting B
+    int mainPingSidesRequested = 0;     // A+B request count, not pair contracts
+    long long mainPingRequestedPixels = 0;
 
-    // MetalFX resolution-domain probe.  Counts only RT pairs actually
-    // materialized through the object-local main/distort paths.
+    // MetalFX resolution-domain probe. Pair counts require both sides; side and
+    // pixel counts reflect the surfaces actually materialized/used this frame.
     int objectInternalRtPairs = 0;
     int objectInternalRtScaledPairs = 0;
     int objectInternalRtMaskedPairs = 0;
+    int objectInternalRtSides = 0;
+    int objectInternalRtScaledSides = 0;
+    int objectInternalRtMaskedSides = 0;
     int objectInternalRtRejectedMask = 0;
     int objectInternalRtRejectedContract = 0;
     int objectInternalRtRejectedGeometry = 0;
@@ -232,7 +450,7 @@ struct ImageObjectRenderCursor {
     // Ping-pong texture handles for the effect chain (main / text-effect / distort)
     // plus the text-effect local-RT activation flag.
     bool textEffectLocalRTActive = false;
-    id<MTLTexture> nextPing = nil;
+    MainPingCursorPolicy mainPing;
     id<MTLTexture> pingTexA = nil;
     id<MTLTexture> pingTexB = nil;
     id<MTLTexture> nextTextEffectPing = nil;
@@ -353,6 +571,7 @@ struct RenderFrameContext {
 
     // --- Frame statistics -------------------------------------------------
     FrameEncoderStats frameStats;
+    EncoderBoundaryStats encoderBoundaryStats;
 
     // --- Debug flags ------------------------------------------------------
     bool finalQuadDebug = false;
@@ -392,6 +611,8 @@ struct RenderFrameContext {
     id<MTLTexture> sceneEncDst = nil;
     id<MTLTexture> sceneEncDepth = nil;
     SceneRenderer::EncoderBindings sceneBindings;
+    id<MTLRenderCommandEncoder> modelSceneEncoder = nil;
+    uint32_t modelSceneEncoderDraws = 0;
 
     // --- Color blend batch ------------------------------------------------
     std::vector<PendingColorBlendComposite> pendingColorBlendBatch;

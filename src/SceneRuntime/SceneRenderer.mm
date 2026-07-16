@@ -25,6 +25,7 @@
 #include "SceneParallaxPolicy.h"
 #include "SceneConstantAnimation.h"
 #include "NowPlayingState.h"
+#include "SystemAudioSpectrum.h"
 #include "SceneScriptAnimation.h"
 #include "SceneScriptAnimationReadback.h"
 #include "SceneScriptSharedState.h"
@@ -46,6 +47,7 @@
 
 #include <unordered_set>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <charconv>
 #include <cstdlib>
@@ -67,6 +69,8 @@
 #include "SceneRendererHelpers.h"
 
 namespace SceneRuntime {
+
+static std::atomic<uint64_t> s_nextRendererInstanceId{1};
 class LiveSystemAudioSpectrumProvider;
 }
 
@@ -110,10 +114,309 @@ void SceneRenderer::presentDisplayTexture(id<MTLCommandBuffer> cmd,
     drawFullscreen(cmd, drawableTexture, textureSlots,
                    Metal::ShaderKind::Copy, 0, Metal::BlendMode::Disabled,
                    uniforms, std::nullopt, false, false, std::nullopt,
-                   "framebufferOnlyPresent");
+                   "framebufferOnlyPresent", nullptr,
+                   StandaloneEncoderSource::Present);
 }
 
 static const char* kCopilotSceneRendererMarker = "COPILOT_SCENERENDERER_MARKER";
+
+static constexpr std::array<const char*, EncoderBoundaryStats::kKindCount>
+    kTrackedEncoderKindNames = {"scene", "material", "effect"};
+
+static constexpr std::array<const char*, EncoderBoundaryStats::kReasonCount>
+    kEncoderBreakReasonNames = {
+        "scope_complete",
+        "color_attachment",
+        "depth_attachment",
+        "mrt_attachments",
+        "object_local_passes",
+        "color_blend_batch",
+        "color_blend_fetch",
+        "compose_boundary",
+        "motion_boundary",
+        "mask_boundary",
+        "reflection_snapshot",
+        "scissor_preserve",
+        "read_after_write",
+        "subsystem_boundary",
+        "probe",
+        "debug",
+        "unknown",
+    };
+
+static constexpr std::array<const char*, EncoderBoundaryStats::kFetchRejectCount>
+    kFramebufferFetchRejectNames = {
+        "current_attachment",
+        "source_binding",
+        "explicit_target",
+        "distortion",
+        "mask_boundary",
+        "shape_direct",
+        "motion_output",
+        "blend_mode",
+        "shader_ineligible",
+    };
+
+static constexpr std::array<
+    const char*, EncoderBoundaryStats::kPassthroughSceneFetchRejectCount>
+    kPassthroughSceneFetchRejectNames = {
+        "deferred_or_reconstruct",
+        "pass_shape",
+        "pass_contract",
+        "compose",
+        "attachment",
+        "empty_scene",
+        "multisample",
+        "depth",
+        "motion",
+        "active_draw_state",
+        "scene_lights",
+        "gpu_profile",
+        "write_mask",
+        "shader_ineligible",
+        "sampler_default",
+        "pipeline",
+        "draw",
+    };
+
+static constexpr std::array<const char*, EncoderBoundaryStats::kStandaloneSourceCount>
+    kStandaloneEncoderSourceNames = {
+        "reflection",
+        "compose",
+        "motion",
+        "puppet",
+        "mask",
+        "text",
+        "effect_scissor",
+        "passthrough",
+        "color_blend",
+        "deferred_final",
+        "model",
+        "shadow",
+        "dynamic_layer",
+        "particle",
+        "bloom",
+        "present",
+        "clear",
+        "debug",
+        "fallback",
+        "other",
+    };
+
+static void logEncoderBoundaryStats(const EncoderBoundaryStats& stats,
+                                    int legacyRenderEncoders,
+                                    uint64_t rendererInstanceId,
+                                    uint64_t frameIndex) {
+    if (!stats.enabled) return;
+
+    uint32_t totalOpened = 0;
+    uint32_t totalClosed = 0;
+    uint32_t totalActive = 0;
+    uint32_t totalCloseUnderflows = 0;
+    bool trackedCursorBalanced = true;
+    bool trackedReasonsBalanced = true;
+    bool trackedSingleCursorBalanced = true;
+    for (size_t kind = 0; kind < EncoderBoundaryStats::kKindCount; ++kind) {
+        totalOpened += stats.opened[kind];
+        totalClosed += stats.closed[kind];
+        totalActive += stats.activeDepth[kind];
+        totalCloseUnderflows += stats.closeUnderflows[kind];
+        trackedCursorBalanced =
+            trackedCursorBalanced && stats.opened[kind] == stats.closed[kind];
+        trackedSingleCursorBalanced =
+            trackedSingleCursorBalanced && stats.maxActiveDepth[kind] <= 1;
+        uint32_t reasonTotal = 0;
+        for (size_t reason = 0;
+             reason < EncoderBoundaryStats::kReasonCount;
+             ++reason) {
+            reasonTotal += stats.breaks[kind][reason];
+        }
+        trackedReasonsBalanced =
+            trackedReasonsBalanced && reasonTotal == stats.closed[kind];
+    }
+    const bool trackedCountBalanced =
+        trackedCursorBalanced && trackedReasonsBalanced;
+    const bool trackedLifecycleBalanced =
+        trackedCountBalanced && totalActive == 0 && stats.activeTracked == 0 &&
+        totalCloseUnderflows == 0 && trackedSingleCursorBalanced &&
+        stats.maxActiveTracked <= 1;
+
+    uint32_t standaloneOpened = 0;
+    uint32_t standaloneClosed = 0;
+    uint32_t standaloneActive = 0;
+    uint32_t standaloneCloseUnderflows = 0;
+    bool standaloneCursorBalanced = true;
+    bool standaloneSingleCursorBalanced = true;
+    for (size_t source = 0;
+         source < EncoderBoundaryStats::kStandaloneSourceCount;
+         ++source) {
+        standaloneOpened += stats.standaloneOpenedBySource[source];
+        standaloneClosed += stats.standaloneClosedBySource[source];
+        standaloneActive += stats.standaloneActiveDepth[source];
+        standaloneCloseUnderflows +=
+            stats.standaloneCloseUnderflows[source];
+        standaloneCursorBalanced =
+            standaloneCursorBalanced &&
+            stats.standaloneOpenedBySource[source] ==
+                stats.standaloneClosedBySource[source];
+        standaloneSingleCursorBalanced =
+            standaloneSingleCursorBalanced &&
+            stats.standaloneMaxActiveDepth[source] <= 1;
+    }
+    const bool standaloneLifecycleBalanced =
+        standaloneCursorBalanced && standaloneActive == 0 &&
+        standaloneCloseUnderflows == 0 && standaloneSingleCursorBalanced;
+    const uint32_t factoryOpened = totalOpened + standaloneOpened;
+    const uint32_t factoryClosed = totalClosed + standaloneClosed;
+    const bool lifecycleBalanced =
+        trackedLifecycleBalanced && standaloneLifecycleBalanced &&
+        factoryOpened == factoryClosed && stats.activeRenderFactory == 0 &&
+        stats.maxActiveRenderFactory <= 1;
+    // Keep this signed: a negative value is useful evidence that the legacy
+    // call-site counter trails the actual encoder cursor accounting.
+    // The legacy counters are deliberately coarse and are not a closure
+    // invariant; opened/closed and the per-reason totals below are.
+    const int legacyDelta = legacyRenderEncoders - (int)totalOpened;
+    uint32_t legacyStandaloneTotal = 0;
+    for (uint32_t count : stats.legacyStandaloneBySource) {
+        legacyStandaloneTotal += count;
+    }
+    const int legacyAccountingDelta =
+        legacyRenderEncoders - (int)totalOpened -
+        (int)legacyStandaloneTotal;
+    sLog.out("[EncoderBreaks] renderer=", rendererInstanceId,
+             " frame=", frameIndex,
+             " legacyRender=", legacyRenderEncoders,
+             " trackedOpened=", totalOpened,
+             " trackedClosed=", totalClosed,
+             " standaloneOpened=", standaloneOpened,
+             " standaloneClosed=", standaloneClosed,
+             " factoryOpened=", factoryOpened,
+             " factoryClosed=", factoryClosed,
+             " legacyStandalone=", legacyStandaloneTotal,
+             " legacyDelta=", legacyDelta,
+             " legacyAccountingDelta=", legacyAccountingDelta,
+             " balanced=", lifecycleBalanced ? 1 : 0,
+             " trackedBalanced=", trackedLifecycleBalanced ? 1 : 0,
+             " standaloneBalanced=", standaloneLifecycleBalanced ? 1 : 0,
+             " trackedCountBalanced=", trackedCountBalanced ? 1 : 0,
+             " active=", totalActive,
+             " activeTracked=", stats.activeTracked,
+             " maxActiveTracked=", stats.maxActiveTracked,
+             " activeStandalone=", standaloneActive,
+             " activeFactory=", stats.activeRenderFactory,
+             " maxActiveFactory=", stats.maxActiveRenderFactory,
+             " closeUnderflow=", totalCloseUnderflows,
+             " standaloneCloseUnderflow=", standaloneCloseUnderflows,
+             " singleCursorBalanced=", trackedSingleCursorBalanced ? 1 : 0,
+             " cursorBalanced=", trackedCursorBalanced ? 1 : 0,
+             " reasonsBalanced=", trackedReasonsBalanced ? 1 : 0);
+
+    for (size_t kind = 0; kind < EncoderBoundaryStats::kKindCount; ++kind) {
+        std::ostringstream line;
+        line << "[EncoderBreaks] renderer=" << rendererInstanceId
+             << " frame=" << frameIndex
+             << " kind=" << kTrackedEncoderKindNames[kind]
+             << " opened=" << stats.opened[kind]
+             << " closed=" << stats.closed[kind]
+             << " active=" << stats.activeDepth[kind]
+             << " maxActive=" << stats.maxActiveDepth[kind]
+             << " closeUnderflow=" << stats.closeUnderflows[kind];
+        for (size_t reason = 0; reason < EncoderBoundaryStats::kReasonCount; ++reason) {
+            line << ' ' << kEncoderBreakReasonNames[reason]
+                 << '=' << stats.breaks[kind][reason];
+        }
+        sLog.out(line.str());
+    }
+
+    std::ostringstream standaloneLine;
+    standaloneLine << "[EncoderBreaks] renderer=" << rendererInstanceId
+                   << " frame=" << frameIndex
+                   << " legacy_standalone_sources total="
+                   << legacyStandaloneTotal;
+    for (size_t source = 0;
+         source < EncoderBoundaryStats::kStandaloneSourceCount;
+         ++source) {
+        standaloneLine << ' ' << kStandaloneEncoderSourceNames[source]
+                       << '=' << stats.legacyStandaloneBySource[source];
+    }
+    sLog.out(standaloneLine.str());
+
+    std::ostringstream factoryStandaloneLine;
+    factoryStandaloneLine << "[EncoderBreaks] renderer=" << rendererInstanceId
+                          << " frame=" << frameIndex
+                          << " factory_standalone_sources opened="
+                          << standaloneOpened
+                          << " closed=" << standaloneClosed
+                          << " active=" << standaloneActive
+                          << " format=open/close/active/max/underflow"
+                          << " balanced="
+                          << (standaloneLifecycleBalanced ? 1 : 0);
+    for (size_t source = 0;
+         source < EncoderBoundaryStats::kStandaloneSourceCount;
+         ++source) {
+        factoryStandaloneLine
+            << ' ' << kStandaloneEncoderSourceNames[source]
+            << '=' << stats.standaloneOpenedBySource[source]
+            << '/' << stats.standaloneClosedBySource[source]
+            << '/' << stats.standaloneActiveDepth[source]
+            << '/' << stats.standaloneMaxActiveDepth[source]
+            << '/' << stats.standaloneCloseUnderflows[source];
+    }
+    sLog.out(factoryStandaloneLine.str());
+
+    std::ostringstream fetchLine;
+    uint32_t fetchRejectTotal = 0;
+    for (size_t reason = 0;
+         reason < EncoderBoundaryStats::kFetchRejectCount;
+         ++reason) {
+        fetchRejectTotal += stats.framebufferFetchRejects[reason];
+    }
+    const bool fetchBalanced =
+        stats.framebufferFetchOpportunities ==
+        stats.framebufferFetchApplied + fetchRejectTotal;
+    fetchLine << "[EncoderBreaks] renderer=" << rendererInstanceId
+              << " frame=" << frameIndex
+              << " framebuffer_fetch opportunities="
+              << stats.framebufferFetchOpportunities
+              << " applied=" << stats.framebufferFetchApplied
+              << " balanced=" << (fetchBalanced ? 1 : 0);
+    for (size_t reason = 0;
+         reason < EncoderBoundaryStats::kFetchRejectCount;
+         ++reason) {
+        fetchLine << ' ' << kFramebufferFetchRejectNames[reason]
+                  << '=' << stats.framebufferFetchRejects[reason];
+    }
+    sLog.out(fetchLine.str());
+
+    std::ostringstream passthroughFetchLine;
+    uint32_t passthroughFetchRejectTotal = 0;
+    for (size_t reason = 0;
+         reason < EncoderBoundaryStats::kPassthroughSceneFetchRejectCount;
+         ++reason) {
+        passthroughFetchRejectTotal +=
+            stats.passthroughSceneFetchRejects[reason];
+    }
+    const bool passthroughFetchBalanced =
+        stats.passthroughSceneFetchAttempts ==
+        stats.passthroughSceneFetchApplied + passthroughFetchRejectTotal;
+    passthroughFetchLine
+        << "[EncoderBreaks] renderer=" << rendererInstanceId
+        << " frame=" << frameIndex
+        << " passthrough_scene_fetch attempts="
+        << stats.passthroughSceneFetchAttempts
+        << " applied=" << stats.passthroughSceneFetchApplied
+        << " rejected=" << passthroughFetchRejectTotal
+        << " balanced=" << (passthroughFetchBalanced ? 1 : 0);
+    for (size_t reason = 0;
+         reason < EncoderBoundaryStats::kPassthroughSceneFetchRejectCount;
+         ++reason) {
+        passthroughFetchLine
+            << ' ' << kPassthroughSceneFetchRejectNames[reason]
+            << '=' << stats.passthroughSceneFetchRejects[reason];
+    }
+    sLog.out(passthroughFetchLine.str());
+}
 
 static ViewportScaleMode viewportScaleModeForOutput(Metal::OutputScalingMode mode) {
     switch (mode) {
@@ -241,7 +544,10 @@ static void clearMotionTextureCtx(RenderFrameContext& ctx,
     enc.label = label;
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.otherEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
 }
 
 static void clearMotionCoverageTextureCtx(RenderFrameContext& ctx,
@@ -256,10 +562,14 @@ static void clearMotionCoverageTextureCtx(RenderFrameContext& ctx,
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
     id<MTLRenderCommandEncoder> enc = [ctx.cmd renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return;
     enc.label = label;
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.otherEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
 }
 
 void SceneRenderer::clearTemporalMotionTextureIfNeededCtx(RenderFrameContext& ctx,
@@ -506,18 +816,10 @@ class LiveSystemAudioSpectrumProvider {
 
         if (!m_fftSetup) return false;
 
-        float mean = 0.0f;
-        vDSP_meanv(samples.data(), 1, &mean, kAudioFFTSize);
-        const float negMean = -mean;
-        vDSP_vsadd(samples.data(), 1, &negMean, samples.data(), 1, kAudioFFTSize);
-        vDSP_vmul(samples.data(), 1, m_window.data(), 1, samples.data(), 1, kAudioFFTSize);
-
-        std::array<float, kAudioFFTSize / 2> real{};
-        std::array<float, kAudioFFTSize / 2> imag{};
-        DSPSplitComplex split{real.data(), imag.data()};
-        vDSP_ctoz(reinterpret_cast<const DSPComplex*>(samples.data()), 2, &split, 1, kAudioFFTSize / 2);
-        vDSP_fft_zrip(m_fftSetup, &split, 1, kAudioFFTLog2, FFT_FORWARD);
-        fillDest64FromSplitFFT(split, dest64);
+        {
+            std::lock_guard<std::mutex> processLock(m_fftMutex);
+            processSamples(samples, dest64);
+        }
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_processed64 = dest64;
@@ -533,6 +835,71 @@ class LiveSystemAudioSpectrumProvider {
                 sLog.out("[Audio/Live] system spectrum max=", maxBand,
                          " samples=", (int)m_sampleCount);
             }
+        }
+        return true;
+    }
+
+    bool stereoSpectrum(std::array<float, 64>& left64,
+                        std::array<float, 64>& right64) {
+        ensureStarted();
+
+        std::array<float, kAudioFFTSize> leftSamples{};
+        std::array<float, kAudioFFTSize> rightSamples{};
+        const double now = nowSeconds();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_hasStereoSpectrum &&
+                (now - m_lastStereoProcessTime) < audioProcessIntervalSeconds()) {
+                left64 = m_processedLeft64;
+                right64 = m_processedRight64;
+                return true;
+            }
+            if (m_sampleCount < kAudioFFTSize) {
+                if (m_active) {
+                    left64.fill(0.0f);
+                    right64.fill(0.0f);
+                    m_processedLeft64 = left64;
+                    m_processedRight64 = right64;
+                    m_hasStereoSpectrum = true;
+                    m_lastStereoProcessTime = now;
+                    return true;
+                }
+                return false;
+            }
+            const double age = now - m_lastSampleTime;
+            if (age > 0.75) {
+                left64.fill(0.0f);
+                right64.fill(0.0f);
+                m_processedLeft64 = left64;
+                m_processedRight64 = right64;
+                m_hasStereoSpectrum = true;
+                m_lastStereoProcessTime = now;
+                return m_active || m_hasStereoSpectrum;
+            }
+
+            const size_t start =
+                (m_writeIndex + m_ring.size() - kAudioFFTSize) % m_ring.size();
+            for (size_t i = 0; i < kAudioFFTSize; ++i) {
+                const size_t index = (start + i) % m_ring.size();
+                leftSamples[i] = m_leftRing[index];
+                rightSamples[i] = m_rightRing[index];
+            }
+        }
+
+        if (!m_fftSetup) return false;
+        {
+            // vDSP FFT setups may be reused, but not concurrently. Scene and
+            // Web previews can query the shared provider from different queues.
+            std::lock_guard<std::mutex> processLock(m_fftMutex);
+            processSamples(leftSamples, left64);
+            processSamples(rightSamples, right64);
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_processedLeft64 = left64;
+            m_processedRight64 = right64;
+            m_hasStereoSpectrum = true;
+            m_lastStereoProcessTime = now;
         }
         return true;
     }
@@ -573,8 +940,10 @@ class LiveSystemAudioSpectrumProvider {
             return 0.0f;
         };
 
-        auto appendLocked = [&](float sample) {
-            m_ring[m_writeIndex] = std::clamp(sample, -1.0f, 1.0f);
+        auto appendLocked = [&](float mono, float left, float right) {
+            m_ring[m_writeIndex] = std::clamp(mono, -1.0f, 1.0f);
+            m_leftRing[m_writeIndex] = std::clamp(left, -1.0f, 1.0f);
+            m_rightRing[m_writeIndex] = std::clamp(right, -1.0f, 1.0f);
             m_writeIndex = (m_writeIndex + 1) % m_ring.size();
             m_sampleCount = std::min(m_sampleCount + 1, m_ring.size());
         };
@@ -590,16 +959,22 @@ class LiveSystemAudioSpectrumProvider {
 
             for (size_t frame = 0; frame < frames; ++frame) {
                 float sum = 0.0f;
+                float left = 0.0f;
+                float right = 0.0f;
                 UInt32 count = 0;
                 for (UInt32 b = 0; b < audioList->mNumberBuffers; ++b) {
                     const AudioBuffer& buffer = audioList->mBuffers[b];
                     const UInt32 channelCount = std::max<UInt32>(1, buffer.mNumberChannels);
                     for (UInt32 ch = 0; ch < channelCount; ++ch) {
-                        sum += readSample(buffer.mData, frame * channelCount + ch);
+                        const float sample = readSample(buffer.mData, frame * channelCount + ch);
+                        if (count == 0) left = sample;
+                        if (count == 1) right = sample;
+                        sum += sample;
                         ++count;
                     }
                 }
-                appendLocked(sum / (float)std::max<UInt32>(1, count));
+                if (count < 2) right = left;
+                appendLocked(sum / (float)std::max<UInt32>(1, count), left, right);
                 ++appended;
             }
         } else {
@@ -611,7 +986,11 @@ class LiveSystemAudioSpectrumProvider {
                 for (UInt32 ch = 0; ch < channelCount; ++ch) {
                     sum += readSample(buffer.mData, frame * channelCount + ch);
                 }
-                appendLocked(sum / (float)channelCount);
+                const float left = readSample(buffer.mData, frame * channelCount);
+                const float right = channelCount > 1
+                    ? readSample(buffer.mData, frame * channelCount + 1)
+                    : left;
+                appendLocked(sum / (float)channelCount, left, right);
                 ++appended;
             }
         }
@@ -622,7 +1001,10 @@ class LiveSystemAudioSpectrumProvider {
     }
 
   private:
-    LiveSystemAudioSpectrumProvider() : m_ring(48000, 0.0f) {
+    LiveSystemAudioSpectrumProvider()
+        : m_ring(48000, 0.0f),
+          m_leftRing(48000, 0.0f),
+          m_rightRing(48000, 0.0f) {
         m_fftSetup = vDSP_create_fftsetup(kAudioFFTLog2, kFFTRadix2);
         vDSP_hann_window(m_window.data(), kAudioFFTSize, vDSP_HANN_NORM);
     }
@@ -638,6 +1020,23 @@ class LiveSystemAudioSpectrumProvider {
     static double nowSeconds() {
         using clock = std::chrono::steady_clock;
         return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+    }
+
+    void processSamples(std::array<float, kAudioFFTSize>& samples,
+                        std::array<float, 64>& destination) {
+        float mean = 0.0f;
+        vDSP_meanv(samples.data(), 1, &mean, kAudioFFTSize);
+        const float negMean = -mean;
+        vDSP_vsadd(samples.data(), 1, &negMean, samples.data(), 1, kAudioFFTSize);
+        vDSP_vmul(samples.data(), 1, m_window.data(), 1, samples.data(), 1, kAudioFFTSize);
+
+        std::array<float, kAudioFFTSize / 2> real{};
+        std::array<float, kAudioFFTSize / 2> imag{};
+        DSPSplitComplex split{real.data(), imag.data()};
+        vDSP_ctoz(reinterpret_cast<const DSPComplex*>(samples.data()), 2,
+                  &split, 1, kAudioFFTSize / 2);
+        vDSP_fft_zrip(m_fftSetup, &split, 1, kAudioFFTLog2, FFT_FORWARD);
+        fillDest64FromSplitFFT(split, destination);
     }
 
     void failOnce(const char* message, NSError* error = nil) {
@@ -858,13 +1257,19 @@ class LiveSystemAudioSpectrumProvider {
     }
 
     std::mutex m_mutex;
+    std::mutex m_fftMutex;
     std::vector<float> m_ring;
+    std::vector<float> m_leftRing;
+    std::vector<float> m_rightRing;
     size_t m_writeIndex = 0;
     size_t m_sampleCount = 0;
     double m_lastSampleTime = -1000.0;
     double m_lastProcessTime = -1000.0;
+    double m_lastStereoProcessTime = -1000.0;
     double m_lastDebugLogTime = -1000.0;
     std::array<float, 64> m_processed64{};
+    std::array<float, 64> m_processedLeft64{};
+    std::array<float, 64> m_processedRight64{};
     std::array<float, kAudioFFTSize> m_window{};
     FFTSetup m_fftSetup = nullptr;
     static constexpr double kCaptureRetrySeconds = 8.0;
@@ -872,6 +1277,7 @@ class LiveSystemAudioSpectrumProvider {
     bool m_startAttempted = false;
     bool m_active = false;
     bool m_hasSpectrum = false;
+    bool m_hasStereoSpectrum = false;
     bool m_failed = false;
     bool m_failureLogged = false;
     AudioStreamBasicDescription m_tapFormat{};
@@ -887,11 +1293,19 @@ class LiveSystemAudioSpectrumProvider {
 
 namespace SceneRuntime {
 
-static bool liveSystemAudioSpectrum(std::array<float, 64>& dest64) {
+bool liveSystemAudioSpectrum(std::array<float, 64>& dest64) {
     const char* mode = std::getenv("SCENE_AUDIO_SOURCE");
     if (mode && std::string_view(mode) == "file") return false;
     if (!envFlag("SCENE_AUDIO_LIVE", true)) return false;
     return LiveSystemAudioSpectrumProvider::shared().spectrum(dest64);
+}
+
+bool liveSystemAudioSpectrumStereo(std::array<float, 64>& left,
+                                   std::array<float, 64>& right) {
+    const char* mode = std::getenv("SCENE_AUDIO_SOURCE");
+    if (mode && std::string_view(mode) == "file") return false;
+    if (!envFlag("SCENE_AUDIO_LIVE", true)) return false;
+    return LiveSystemAudioSpectrumProvider::shared().stereoSpectrum(left, right);
 }
 
 class VDSPSoundSpectrumAnalyzer {
@@ -1387,6 +1801,9 @@ static void updateScaleAnimations(SceneRuntime& scene,
 SceneRenderer::SceneRenderer(id<MTLDevice> device, Metal::RenderTargetPool& rts, Metal::MetalPipelineCache& pso, Assets::TextureLoader& textures)
     : m_device(device), m_rts(rts), m_pso(pso), m_textures(textures), m_we(nullptr), m_fullscreenVB(nil), m_sampler(nil), m_samplerClamp(nil), m_samplerBloom(nil), m_samplerRepeat(nil), m_samplerParticle(nil), m_depthNoWrite(nil) {
 
+    m_rendererInstanceId =
+        s_nextRendererInstanceId.fetch_add(1, std::memory_order_relaxed);
+
     sLog.out("[MARKER] COPILOT_SCENERENDERER_MARKER");
 
     {
@@ -1790,14 +2207,21 @@ void SceneRenderer::beginCommandBuffer(id<MTLCommandBuffer> cmd) {
 
 // ─── Utility Ctx methods (operate on per-frame context) ──────────────────────
 
-void SceneRenderer::endSceneEncoderCtx(RenderFrameContext& ctx) {
+void SceneRenderer::endSceneEncoderCtx(RenderFrameContext& ctx,
+                                       EncoderBreakReason reason) {
     if (ctx.sceneEnc) {
         [ctx.sceneEnc endEncoding];
+        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Scene, reason);
         ctx.sceneEnc = nil;
         ctx.sceneEncDst = nil;
         ctx.sceneEncDepth = nil;
         ctx.sceneBindings.reset();
     }
+    // The model batching cursor is meaningful only for the currently open
+    // shared scene encoder.  Centralizing the reset here prevents a helper
+    // that closes/replaces sceneEnc from leaving a stale batch count behind.
+    ctx.modelSceneEncoder = nil;
+    ctx.modelSceneEncoderDraws = 0;
 }
 
 void SceneRenderer::invalidateFullPingPongSyncCtx(RenderFrameContext& ctx) {
@@ -1815,7 +2239,8 @@ id<MTLRenderCommandEncoder> SceneRenderer::ensureSceneEncoderCtx(
     bool destinationKnownEmpty,
     std::optional<MTLClearColor> clearColor,
     std::optional<MTLColorWriteMask> writeMaskOverride,
-    const Metal::WEPipeline** outPreflightPipeline) {
+    const Metal::WEPipeline** outPreflightPipeline,
+    const Metal::WEPipeline* preflightPipelineHint) {
     if (outPreflightPipeline) {
         *outPreflightPipeline = nullptr;
     }
@@ -1853,10 +2278,14 @@ id<MTLRenderCommandEncoder> SceneRenderer::ensureSceneEncoderCtx(
         }
         preflightCombosPtr = &preflightCombosWithLights;
     }
-    const Metal::WEPipeline* preflight =
-        m_we->get(pass.shaderName, *preflightCombosPtr, *ctx.assets,
-                  dst.pixelFormat, blendMode, writeMaskOverride,
-                  -1, encSampleCount, false, false, nullptr, depthPixelFormat);
+    const Metal::WEPipeline* preflight = preflightPipelineHint;
+    if (!preflight || !preflight->ok || !preflight->pso ||
+        preflight->depthPixelFormat != depthPixelFormat) {
+        preflight = m_we->get(pass.shaderName, *preflightCombosPtr, *ctx.assets,
+                              dst.pixelFormat, blendMode, writeMaskOverride,
+                              -1, encSampleCount, false, false, nullptr,
+                              depthPixelFormat);
+    }
     if (!preflight || !preflight->ok || !preflight->pso) return nil;
     if (outPreflightPipeline) {
         *outPreflightPipeline = preflight;
@@ -1865,7 +2294,14 @@ id<MTLRenderCommandEncoder> SceneRenderer::ensureSceneEncoderCtx(
         return ctx.sceneEnc;
     }
 
-    endSceneEncoderCtx(ctx);
+    const EncoderBreakReason incompatibleReason = reflectionPass
+        ? EncoderBreakReason::ReflectionSnapshot
+        : ((ctx.sceneEncDst != dst)
+            ? EncoderBreakReason::ColorAttachment
+            : ((ctx.sceneEncDepth != depthTexture)
+                ? EncoderBreakReason::DepthAttachment
+                : EncoderBreakReason::Unknown));
+    endSceneEncoderCtx(ctx, incompatibleReason);
 
     if (reflectionPass && dst == ctx.full) {
         bool preparedReflection = false;
@@ -1879,9 +2315,13 @@ id<MTLRenderCommandEncoder> SceneRenderer::ensureSceneEncoderCtx(
         if (!preparedReflection) {
             const MTLClearColor reflectionClear =
                 clearColor.value_or(MTLClearColorMake(0.0, 0.0, 0.0, 0.0));
-            if (clearMipMappedFrameBuffer(ctx.cmd, m_rts, reflectionClear)) {
+            if (clearMipMappedFrameBuffer(
+                    ctx.cmd, m_rts, reflectionClear,
+                    &ctx.encoderBoundaryStats)) {
                 ctx.frameStats.renderEncoders++;
                 ctx.frameStats.blitEncoders++;
+                ctx.encoderBoundaryStats.noteLegacyStandalone(
+                    StandaloneEncoderSource::Reflection);
             }
         }
     }
@@ -1919,24 +2359,32 @@ id<MTLRenderCommandEncoder> SceneRenderer::ensureSceneEncoderCtx(
     } else {
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     }
+    const bool clearDepth =
+        depthTexture && m_modelDepthClearedFrame != ctx.frameIndex;
     if (depthTexture) {
-        const bool clearDepth = (m_modelDepthClearedFrame != ctx.frameIndex);
         rp.depthAttachment.texture = depthTexture;
         rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
         rp.depthAttachment.clearDepth = 1.0;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
-        if (clearDepth) {
-            m_modelDepthClearedFrame = ctx.frameIndex;
-        }
     }
 
     ctx.sceneEnc = [ctx.cmd renderCommandEncoderWithDescriptor:rp];
+    if (!ctx.sceneEnc) {
+        ctx.sceneEncDst = nil;
+        ctx.sceneEncDepth = nil;
+        ctx.sceneBindings.reset();
+        return nil;
+    }
+    if (clearDepth) {
+        m_modelDepthClearedFrame = ctx.frameIndex;
+    }
     ctx.sceneEnc.label = @"sceneEnc";
     ctx.sceneEncDst = dst;
     ctx.sceneEncDepth = depthTexture;
     ctx.sceneBindings.reset();
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.sceneEncoders++;
+    ctx.encoderBoundaryStats.noteOpen(TrackedEncoderKind::Scene);
     return ctx.sceneEnc;
 }
 
@@ -1994,7 +2442,7 @@ void SceneRenderer::flushPendingColorBlendBatchCtx(RenderFrameContext& ctx) {
         }
     }
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ColorBlendBatch);
 
     // MSAA: the resolve texture is already kept in sync by
     // StoreAndMultisampleResolve at each scene-encoder endEncoding, so
@@ -2173,7 +2621,7 @@ void SceneRenderer::flushComposeDeferredSceneCompositesCtx(RenderFrameContext& c
                     composeLayer.hasMotionOutput = false;
                 }
                 if (!composeLayer.motionTextureCleared && !deferComposeMotionClear) {
-                    endSceneEncoderCtx(ctx);
+                    endSceneEncoderCtx(ctx, EncoderBreakReason::MotionBoundary);
                     clearMotionTextureCtx(ctx, motionDst, @"composeShaderMotionClear");
                     composeLayer.motionTextureCleared = true;
                 }
@@ -2194,7 +2642,7 @@ void SceneRenderer::flushComposeDeferredSceneCompositesCtx(RenderFrameContext& c
                         composeLayer.hasMotionCoverage = false;
                     }
                     if (!composeLayer.motionCoverageTextureCleared && !deferComposeMotionClear) {
-                        endSceneEncoderCtx(ctx);
+                        endSceneEncoderCtx(ctx, EncoderBreakReason::MotionBoundary);
                         clearMotionCoverageTextureCtx(ctx, coverageDst,
                                                       @"composeShaderMotionCoverageClear");
                         composeLayer.motionCoverageTextureCleared = true;
@@ -2265,7 +2713,7 @@ void SceneRenderer::flushComposeDeferredSceneCompositesCtx(RenderFrameContext& c
 
         bool didDraw = false;
         if (useMotionOutput && motionDst) {
-            endSceneEncoderCtx(ctx);
+            endSceneEncoderCtx(ctx, EncoderBreakReason::MotionBoundary);
             const bool clearMotionOnThisPass =
                 !composeLayer.motionTextureCleared;
             const bool clearCoverageOnThisPass =
@@ -2307,6 +2755,10 @@ void SceneRenderer::flushComposeDeferredSceneCompositesCtx(RenderFrameContext& c
                 enc.label = @"composeDeferredSceneCompositeMotion";
                 ctx.frameStats.renderEncoders++;
                 ctx.frameStats.sceneEncoders++;
+                ctx.encoderBoundaryStats.noteLegacyStandalone(
+                    StandaloneEncoderSource::Compose);
+                ctx.encoderBoundaryStats.noteStandaloneOpen(
+                    StandaloneEncoderSource::Compose);
                 EncoderBindings motionBindings;
                 motionBindings.reset();
                 didDraw = drawWEFullscreenIntoEncoder(
@@ -2326,6 +2778,8 @@ void SceneRenderer::flushComposeDeferredSceneCompositesCtx(RenderFrameContext& c
                     pending.textureSpaceScalarScale,
 	                    motionPreflight, true, ctx.dtSeconds);
                 [enc endEncoding];
+                ctx.encoderBoundaryStats.noteStandaloneClose(
+                    StandaloneEncoderSource::Compose);
                 if (clearMotionOnThisPass) {
                     composeLayer.motionTextureCleared = true;
                 }
@@ -2451,7 +2905,7 @@ void SceneRenderer::flushComposePendingMotionCompositesCtx(RenderFrameContext& c
         return;
     }
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::MotionBoundary);
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = motionTarget;
     const bool clearMotionOnThisPass = !composeLayer.motionTextureCleared;
@@ -2475,6 +2929,8 @@ void SceneRenderer::flushComposePendingMotionCompositesCtx(RenderFrameContext& c
     ctx.frameStats.shaderMotionCompositeBatches++;
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.otherEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
     [enc setRenderPipelineState:pso];
     [enc setFragmentSamplerState:m_samplerClamp atIndex:0];
 
@@ -2508,6 +2964,7 @@ void SceneRenderer::flushComposePendingMotionCompositesCtx(RenderFrameContext& c
         draws++;
     }
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
     if (clearMotionOnThisPass) {
         composeLayer.motionTextureCleared = true;
     }
@@ -2553,7 +3010,7 @@ void SceneRenderer::flushPendingTemporalMotionCompositesCtx(RenderFrameContext& 
         return;
     }
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::MotionBoundary);
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = motionTarget;
     const bool clearTemporalMotionOnThisPass = ctx.temporalMotionTextureNeedsClear;
@@ -2571,6 +3028,8 @@ void SceneRenderer::flushPendingTemporalMotionCompositesCtx(RenderFrameContext& 
     ctx.frameStats.shaderMotionTemporalCompositeBatches++;
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.otherEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
     [enc setRenderPipelineState:pso];
     [enc setFragmentSamplerState:m_samplerClamp atIndex:0];
 
@@ -2605,6 +3064,7 @@ void SceneRenderer::flushPendingTemporalMotionCompositesCtx(RenderFrameContext& 
         draws++;
     }
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
     if (clearTemporalMotionOnThisPass) {
         ctx.temporalMotionTextureNeedsClear = false;
     }
@@ -3214,7 +3674,7 @@ bool SceneRenderer::renderComposeGroupCtx(
     int dumpComposeRtIndex = 0;
     auto dumpComposeRtTexture = [&](id<MTLTexture> tex, const std::string& stage) {
         if (!dumpComposeRt || !tex) return;
-        endSceneEncoderCtx(ctx);
+        endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
         std::ostringstream label;
         label << "obj" << composeOwner.id << "_" << dumpComposeRtIndex++ << "_" << stage;
         scheduleObjectRtDump(ctx.cmd, tex, label.str());
@@ -3238,7 +3698,7 @@ bool SceneRenderer::renderComposeGroupCtx(
         cacheIt->second.width == composeTexW &&
         cacheIt->second.height == composeTexH;
     if (cacheHit) {
-        endSceneEncoderCtx(ctx);
+        endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
         ctx.frameStats.composeGroups++;
         ctx.frameStats.composeChildren += (int)fboChildIds.size();
         ctx.frameStats.composeCacheHits++;
@@ -3290,7 +3750,7 @@ bool SceneRenderer::renderComposeGroupCtx(
         }
     }
     // --- Snapshot ctx target state ---
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
 
     // Capture the active scene FB source we'll prime the compose RT from,
     // BEFORE we overwrite ctx.full with composePrimary.  If the active
@@ -3333,7 +3793,7 @@ bool SceneRenderer::renderComposeGroupCtx(
     if (ownerLocalRt || (ownerColorBlendComposite &&
                          composeOwner.copybackgroundSpecified &&
                          !composeOwner.copybackground)) {
-        endSceneEncoderCtx(ctx);
+        endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = composePrimary;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -3348,7 +3808,10 @@ bool SceneRenderer::renderComposeGroupCtx(
         enc.label = ownerLocalRt ? @"composeLayerOwnerClear" : @"composeLayerColorBlendClear";
         ctx.frameStats.renderEncoders++;
         ctx.frameStats.composePrimeEncoders++;
+        ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Compose);
+        ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Compose);
         [enc endEncoding];
+        ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
     } else {
         // This copies the outer scene FB's rectangle at
         // (composeSceneTopLeft, composeSize) into composePrimary, scaled to
@@ -3481,7 +3944,7 @@ bool SceneRenderer::renderComposeGroupCtx(
     } else if (!partialChildFilter && ownerLocalRt && !composeOwner.effectPasses.empty()) {
         logComposeTrace("[ComposeGroupFBO] owner_effects_skipped id=", composeOwner.id);
     }
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
     id<MTLTexture> composeResult = ctx.full ? ctx.full : composePrimary;
     dumpComposeRtTexture(composeResult, ownerLocalRt ? "compose_after_owner" : "compose_after_children");
 
@@ -3577,27 +4040,36 @@ bool SceneRenderer::renderComposeGroupCtx(
     return true;
 }
 
-void SceneRenderer::primeComposeLayerFromSceneCtx(
+id<MTLRenderCommandEncoder> SceneRenderer::primeComposeLayerFromSceneCtx(
     RenderFrameContext& ctx,
     id<MTLTexture> sceneSource,
     id<MTLTexture> composeRT,
     const glm::vec2& sceneTopLeftPx,
     const glm::vec2& composeSizePx,
     std::optional<glm::vec4> sourceUvRect,
-    bool zeroAlpha)
+    bool zeroAlpha,
+    bool keepEncoderOpen)
 {
-    if (!sceneSource || !composeRT || !ctx.cmd) return;
-    endSceneEncoderCtx(ctx);
+    if (!sceneSource || !composeRT || !ctx.cmd) return nil;
+    // Copy/CopyRGBAlphaZero declare a regular texture2d source.  Every
+    // caller should resolve an MSAA scene attachment first; retain this
+    // fail-closed guard so a missed call site cannot bind texture2d_ms and
+    // trip Metal validation (or silently render undefined data).
+    if (sceneSource.sampleCount > 1) {
+        sLog.error("[ComposeGroupFBO] prime: multisample source was not resolved");
+        return nil;
+    }
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
 
     const double srcW = (double)sceneSource.width;
     const double srcH = (double)sceneSource.height;
     const double dstW = (double)composeRT.width;
     const double dstH = (double)composeRT.height;
-    if (srcW <= 0.0 || srcH <= 0.0 || dstW <= 0.0 || dstH <= 0.0) return;
+    if (srcW <= 0.0 || srcH <= 0.0 || dstW <= 0.0 || dstH <= 0.0) return nil;
 
     const double orthoW = (double)ctx.orthoSafe.x;
     const double orthoH = (double)ctx.orthoSafe.y;
-    if (orthoW <= 0.0 || orthoH <= 0.0) return;
+    if (orthoW <= 0.0 || orthoH <= 0.0) return nil;
 
     // Compose rect in scene source (drawable) pixels, unclamped.
     const double pxScaleX = srcW / orthoW;
@@ -3607,7 +4079,7 @@ void SceneRenderer::primeComposeLayerFromSceneCtx(
     const double cY = (double)viewportTopLeft.y * pxScaleY;
     const double cW = (double)composeSizePx.x * pxScaleX;
     const double cH = (double)composeSizePx.y * pxScaleY;
-    if (cW <= 0.0 || cH <= 0.0) return;
+    if (cW <= 0.0 || cH <= 0.0) return nil;
 
     if (!sourceUvRect.has_value() &&
         !zeroAlpha &&
@@ -3647,7 +4119,7 @@ void SceneRenderer::primeComposeLayerFromSceneCtx(
                       destinationLevel:0
                      destinationOrigin:MTLOriginMake(0, 0, 0)];
                 [blit endEncoding];
-                return;
+                return nil;
             }
         }
     }
@@ -3659,10 +4131,12 @@ void SceneRenderer::primeComposeLayerFromSceneCtx(
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [ctx.cmd renderCommandEncoderWithDescriptor:rp];
-    if (!enc) return;
+    if (!enc) return nil;
     enc.label = @"composeLayerPrime";
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.composePrimeEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Compose);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Compose);
 
     const MTLViewport viewport{0.0, 0.0, dstW, dstH, 0.0, 1.0};
     [enc setViewport:viewport];
@@ -3675,7 +4149,8 @@ void SceneRenderer::primeComposeLayerFromSceneCtx(
     if (!pso) {
         sLog.error("[ComposeGroupFBO] prime: no Copy pipeline");
         [enc endEncoding];
-        return;
+        ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
+        return nil;
     }
     [enc setRenderPipelineState:pso];
     m_rts.noteTextureRead(sceneSource, "compose.prime.draw");
@@ -3715,7 +4190,12 @@ void SceneRenderer::primeComposeLayerFromSceneCtx(
     [enc setFragmentTexture:sceneSource atIndex:0];
     [enc setFragmentSamplerState:m_samplerClamp atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (keepEncoderOpen) {
+        return enc;
+    }
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
+    return nil;
 }
 
 void SceneRenderer::flushComposeLayerToSceneCtx(
@@ -3730,7 +4210,7 @@ void SceneRenderer::flushComposeLayerToSceneCtx(
     float exactSceneHeight)
 {
     if (!composeRT || !ctx.full || !ctx.cmd) return;
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
 
     id<MTLTexture> dst = ctx.full;
     const double dstW = (double)dst.width;
@@ -3846,6 +4326,8 @@ void SceneRenderer::flushComposeLayerToSceneCtx(
     enc.label = @"composeLayerFlush";
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.composeFlushEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Compose);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Compose);
 
     const MTLViewport viewport{0.0, 0.0, dstW, dstH, 0.0, 1.0};
     [enc setViewport:viewport];
@@ -3862,6 +4344,7 @@ void SceneRenderer::flushComposeLayerToSceneCtx(
         const int scH = scBottom - scY;
         if (scW <= 0 || scH <= 0) {
             [enc endEncoding];
+            ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
             return;
         }
         const MTLScissorRect sc{(NSUInteger)scX, (NSUInteger)scY,
@@ -3879,6 +4362,7 @@ void SceneRenderer::flushComposeLayerToSceneCtx(
         if (!pso) {
             sLog.error("[ComposeGroupFBO] flush: no Copy pipeline");
             [enc endEncoding];
+            ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
             return;
         }
         [enc setRenderPipelineState:pso];
@@ -3943,6 +4427,7 @@ void SceneRenderer::flushComposeLayerToSceneCtx(
         if (!pso) {
             sLog.error("[ComposeGroupFBO] flush: no xform-quad Copy pipeline");
             [enc endEncoding];
+            ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
             return;
         }
         [enc setRenderPipelineState:pso];
@@ -3987,6 +4472,7 @@ void SceneRenderer::flushComposeLayerToSceneCtx(
     }
 
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
     ctx.fullKnownEmpty = false;
     invalidateFullPingPongSyncCtx(ctx);
     ctx.writtenRTs.insert((__bridge const void*)dst);
@@ -4004,7 +4490,7 @@ bool SceneRenderer::flushMaskedEffectCompositeToSceneCtx(
         !ctx.full || !ctx.cmd) {
         return false;
     }
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
 
     id<MTLTexture> dst = ctx.full;
     const double dstW = (double)dst.width;
@@ -4057,6 +4543,7 @@ bool SceneRenderer::flushMaskedEffectCompositeToSceneCtx(
     id<MTLRenderCommandEncoder> enc =
         [ctx.cmd renderCommandEncoderWithDescriptor:rp];
     if (!enc) return false;
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Compose);
     enc.label = @"maskedEffectBoundaryReconstructFlush";
     [enc setViewport:MTLViewport{0.0, 0.0, dstW, dstH, 0.0, 1.0}];
 
@@ -4070,6 +4557,7 @@ bool SceneRenderer::flushMaskedEffectCompositeToSceneCtx(
     if (!pso) {
         sLog.error("[MaskBoundaryReconstructPassthrough] no fused flush pipeline");
         [enc endEncoding];
+        ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
         return false;
     }
     [enc setRenderPipelineState:pso];
@@ -4098,6 +4586,7 @@ bool SceneRenderer::flushMaskedEffectCompositeToSceneCtx(
         const int scH = scBottom - scY;
         if (scW <= 0 || scH <= 0) {
             [enc endEncoding];
+            ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
             return false;
         }
         [enc setScissorRect:MTLScissorRect{
@@ -4137,10 +4626,12 @@ bool SceneRenderer::flushMaskedEffectCompositeToSceneCtx(
             vertexStart:0
             vertexCount:vertexCount];
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Compose);
 
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.effectEncoders++;
     ctx.frameStats.composeFlushEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Compose);
     ctx.fullKnownEmpty = false;
     invalidateFullPingPongSyncCtx(ctx);
     ctx.writtenRTs.insert((__bridge const void*)dst);
@@ -4398,7 +4889,7 @@ void SceneRenderer::compositeComposeMotionToTemporalCtx(
                        1);
     if (!pso) return;
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::MotionBoundary);
     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = motionTarget;
     const bool clearTemporalMotionOnThisPass = ctx.temporalMotionTextureNeedsClear;
@@ -4411,6 +4902,8 @@ void SceneRenderer::compositeComposeMotionToTemporalCtx(
     enc.label = @"composeShaderMotionComposite";
     ctx.frameStats.renderEncoders++;
     ctx.frameStats.otherEncoders++;
+    ctx.encoderBoundaryStats.noteLegacyStandalone(StandaloneEncoderSource::Motion);
+    ctx.encoderBoundaryStats.noteStandaloneOpen(StandaloneEncoderSource::Motion);
     bindViewportAndScissor(enc, motionTarget, motionScissor, nullptr);
     [enc setRenderPipelineState:pso];
     [enc setVertexBytes:vertices.data()
@@ -4424,6 +4917,7 @@ void SceneRenderer::compositeComposeMotionToTemporalCtx(
     [enc setFragmentSamplerState:m_samplerClamp atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     [enc endEncoding];
+    ctx.encoderBoundaryStats.noteStandaloneClose(StandaloneEncoderSource::Motion);
     if (clearTemporalMotionOnThisPass) {
         ctx.temporalMotionTextureNeedsClear = false;
     }
@@ -4443,6 +4937,10 @@ void SceneRenderer::compositeComposeMotionToTemporalCtx(
                 renc.label = @"composeShaderMotionReactiveComposite";
                 ctx.frameStats.renderEncoders++;
                 ctx.frameStats.otherEncoders++;
+                ctx.encoderBoundaryStats.noteLegacyStandalone(
+                    StandaloneEncoderSource::Motion);
+                ctx.encoderBoundaryStats.noteStandaloneOpen(
+                    StandaloneEncoderSource::Motion);
                 bindViewportAndScissor(renc, ctx.temporalReactiveMaskTexture, motionScissor, nullptr);
                 [renc setRenderPipelineState:coveragePso];
                 [renc setVertexBytes:vertices.data()
@@ -4456,6 +4954,8 @@ void SceneRenderer::compositeComposeMotionToTemporalCtx(
                 [renc setFragmentSamplerState:m_samplerClamp atIndex:0];
                 [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 [renc endEncoding];
+                ctx.encoderBoundaryStats.noteStandaloneClose(
+                    StandaloneEncoderSource::Motion);
             }
         }
     }
@@ -6878,6 +7378,9 @@ void SceneRenderer::render(SceneRuntime& scene,
     ctx.frameIndex = m_frameCounter++;
     m_rts.beginFrame(ctx.frameIndex);
     ctx.frameStats = frameStats;
+    static const bool encoderBreakStatsEnabled =
+        envFlag("SCENE_ENCODER_BREAK_STATS", false);
+    ctx.encoderBoundaryStats.enabled = encoderBreakStatsEnabled;
     ctx.finalQuadDebug = finalQuadDebug;
     ctx.finalQuadDebugObject = finalQuadDebugObject;
     ctx.fullKnownEmpty = fullKnownEmpty;
@@ -7562,7 +8065,9 @@ void SceneRenderer::render(SceneRuntime& scene,
 	        if (dispatchComposeGroupForObject(obj)) return;
 	        renderImageObjectImpl(ctx, obj);
 	    };
-    auto endSceneEncoder = [&]() { endSceneEncoderCtx(ctx); };
+    auto endSceneEncoder = [&]() {
+        endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
+    };
     auto flushPendingColorBlendBatch = [&]() { flushPendingColorBlendBatchCtx(ctx); };
     auto invalidateFullPingPongSync = [&]() { invalidateFullPingPongSyncCtx(ctx); };
 
@@ -7576,14 +8081,14 @@ void SceneRenderer::render(SceneRuntime& scene,
 	        interleavedParticlesFlushUpTo(ctx, *interleavedPState, maxIdx);
 	    };
 	    auto endParticleEncoder = [&]() {
-	        interleavedParticlesEnd(*interleavedPState);
+	        interleavedParticlesEnd(ctx, *interleavedPState);
 	    };
     auto dumpFrameStage = [&](const std::string& stage) {
         if (!envFlag("SCENE_DUMP_FRAME_STAGES", false)) return;
         if (const auto frame = envInt("SCENE_DUMP_FRAME_STAGES_FRAME")) {
             if (*frame < 0 || ctx.frameIndex != (uint64_t)*frame) return;
         }
-        endSceneEncoderCtx(ctx);
+        endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
         id<MTLTexture> tex = sampleableSceneTextureCtx(ctx, ctx.full, ctx.fullRtName);
         if (!tex) tex = ctx.full;
         scheduleObjectRtDump(cmd, tex, "frame_stage_" + stage);
@@ -7600,7 +8105,7 @@ void SceneRenderer::render(SceneRuntime& scene,
             if (obj.id != *objectId) return;
         }
         flushPendingColorBlendBatchCtx(ctx);
-        endSceneEncoderCtx(ctx);
+        endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
         id<MTLTexture> tex = sampleableSceneTextureCtx(ctx, ctx.full, ctx.fullRtName);
         if (!tex) tex = ctx.full;
         std::ostringstream label;
@@ -7809,7 +8314,7 @@ void SceneRenderer::render(SceneRuntime& scene,
     endParticleEncoder();
     renderScriptDynamicLayersOnce();
 
-    endSceneEncoderCtx(ctx);
+    endSceneEncoderCtx(ctx, EncoderBreakReason::ScopeComplete);
     dumpFrameStage("after_objects");
     }  // SignpostScope frame.encode.objects
 
@@ -7827,7 +8332,10 @@ void SceneRenderer::render(SceneRuntime& scene,
         const std::optional<MTLClearColor> sceneClear = scene.clearEnabled
             ? std::optional<MTLClearColor>(MTLClearColorMake(scene.clearColor.x, scene.clearColor.y, scene.clearColor.z, 1.0))
             : std::nullopt;
-        drawFullscreen(cmd, ctx.full, texSlots, Metal::ShaderKind::ImageSample, 0, Metal::BlendMode::Normal, u, std::nullopt, false, true, sceneClear, "fullFill");
+        drawFullscreen(cmd, ctx.full, texSlots, Metal::ShaderKind::ImageSample, 0,
+                       Metal::BlendMode::Normal, u, std::nullopt, false, true,
+                       sceneClear, "fullFill", &ctx.encoderBoundaryStats,
+                       StandaloneEncoderSource::Fallback);
         ctx.fullKnownEmpty = false;
         invalidateFullPingPongSync();
     }
@@ -7867,7 +8375,10 @@ void SceneRenderer::render(SceneRuntime& scene,
         }
         const FragmentUniforms u{timeSeconds, vector_float2{(float)drawableTexture.width, (float)drawableTexture.height}, sceneMaskFlipYDefaultOn(),
                                  uvScale, uvOffset, posScale, posOffset};
-        drawFullscreen(cmd, drawableTexture, texSlots, Metal::ShaderKind::Copy, 0, Metal::BlendMode::Disabled, u, std::nullopt, false, false, std::nullopt, "presentCopy");
+        drawFullscreen(cmd, drawableTexture, texSlots, Metal::ShaderKind::Copy, 0,
+                       Metal::BlendMode::Disabled, u, std::nullopt, false, false,
+                       std::nullopt, "presentCopy", &ctx.encoderBoundaryStats,
+                       StandaloneEncoderSource::Present);
         if (dumpFinalPresentRt) {
             scheduleObjectRtDump(cmd, drawableTexture, "final_present_drawable");
         }
@@ -7930,17 +8441,24 @@ void SceneRenderer::render(SceneRuntime& scene,
 	                         " deferredCarry=", ctx.frameStats.shaderMotionDeferredFinalCarriesCurrent,
 	                         " zeroSkip=", ctx.frameStats.shaderMotionZeroIntermediateSkips,
 	                         " queuedComposite=", ctx.frameStats.shaderMotionQueuedComposites,
-	                         " motionBatch=", ctx.frameStats.shaderMotionCompositeBatches,
+                         " motionBatch=", ctx.frameStats.shaderMotionCompositeBatches,
                          " temporalQueued=", ctx.frameStats.shaderMotionTemporalQueuedComposites,
                          " temporalBatch=", ctx.frameStats.shaderMotionTemporalCompositeBatches);
             static const bool pingProbe = envFlag("SCENE_PINGPONG_PROBE", false);
             if (pingProbe) {
                 const auto& fs = ctx.frameStats;
+                const long long deferredSidePixels = std::max(
+                    0LL, fs.pingPayPixels - fs.mainPingRequestedPixels);
                 sLog.out("[PERF-PINGPROBE] pingPayObjects=", fs.pingPayObjects,
                          " (single=", fs.pingPaySingleEffect,
                          " multi=", fs.pingPayMultiEffect,
                          " zeroEffect=", fs.pingPayZeroEffect, ")",
-                         " pingPayMP/frame=", (double)fs.pingPayPixels / 1.0e6,
+                         " plannedPairMP/frame=", (double)fs.pingPayPixels / 1.0e6,
+                         " requestedSides=", fs.mainPingSidesRequested,
+                         " (A=", fs.mainPingSideARequests,
+                         " B=", fs.mainPingSideBRequests, ")",
+                         " requestedMP=", (double)fs.mainPingRequestedPixels / 1.0e6,
+                         " cursorDeferredMP=", (double)deferredSidePixels / 1.0e6,
                          " skipMatEff=", fs.pingSkipMatEffObjects,
                          " skippedUnused=", fs.pingSkippedUnused,
                          " skippedUnusedMP=", (double)fs.pingSkippedUnusedPixels / 1.0e6,
@@ -7974,8 +8492,11 @@ void SceneRenderer::render(SceneRuntime& scene,
                              ctx.resolution.internalExtent.height,
                          " epoch=", ctx.resolution.epoch,
                          " objectPairs=", fs.objectInternalRtPairs,
+                         " objectSides=", fs.objectInternalRtSides,
                          " scaledPairs=", fs.objectInternalRtScaledPairs,
+                         " scaledSides=", fs.objectInternalRtScaledSides,
                          " maskedPairs=", fs.objectInternalRtMaskedPairs,
+                         " maskedSides=", fs.objectInternalRtMaskedSides,
                          " logicalMP=", logicalMP,
                          " physicalMP=", physicalMP,
                          " savedPercent=", savedPercent,
@@ -7986,6 +8507,13 @@ void SceneRenderer::render(SceneRuntime& scene,
 		        }
 	    }
 
+    // Encoder-boundary diagnostics are an explicit per-frame closure probe,
+    // independent from the coarse 10-second PERF sampling cadence above.
+    logEncoderBoundaryStats(ctx.encoderBoundaryStats,
+                            ctx.frameStats.renderEncoders,
+                            m_rendererInstanceId,
+                            ctx.frameIndex);
+
     m_shaderMotionUnsupportedTemporalThisFrame =
         m_shaderMotionUnsupportedTemporalThisFrame ||
         ctx.shaderMotionUnsupportedTemporalThisFrame;
@@ -7994,6 +8522,7 @@ void SceneRenderer::render(SceneRuntime& scene,
         ctx.frameStats.effectEncoders,
         ctx.frameStats.blitEncoders,
     };
+    m_rts.endFrame(ctx.frameIndex);
 }
 
 } // namespace SceneRuntime

@@ -39,6 +39,9 @@ namespace SceneRuntime {
 
 struct RenderFrameContext;  // Defined in SceneRendererFrameContext.h
 struct ImageObjectRenderCursor; // Defined in SceneRendererFrameContext.h
+struct EncoderBoundaryStats; // Defined in SceneRendererFrameContext.h
+enum class EncoderBreakReason : uint8_t; // Defined in SceneRendererFrameContext.h
+struct MainPingWritePlan; // Defined in MainPingCursorPolicy.h
 struct PuppetRenderState;   // Defined in SceneRendererFrameContext.h
 struct PuppetClipGraphDrawRequest; // Defined in SceneRendererFrameContext.h
 struct PuppetClipGraphDrawResult;  // Defined in SceneRendererFrameContext.h
@@ -117,6 +120,34 @@ enum class WEQuadSpace : uint8_t {
     Scene,
     Copy,
     Pass,
+};
+
+// Semantic source of a render encoder that is not one of the reusable
+// scene/material/effect cursors. EncoderBoundaryStats keeps historical
+// call-site accounting and successful Metal factory lifecycle accounting in
+// separate arrays keyed by this enum.
+enum class StandaloneEncoderSource : uint8_t {
+    Reflection,
+    Compose,
+    Motion,
+    Puppet,
+    Mask,
+    Text,
+    EffectScissor,
+    Passthrough,
+    ColorBlend,
+    DeferredFinal,
+    Model,
+    Shadow,
+    DynamicLayer,
+    Particle,
+    Bloom,
+    Present,
+    Clear,
+    Debug,
+    Fallback,
+    Other,
+    Count,
 };
 
 // Compact, renderer-owned copy of the per-frame counters needed by the
@@ -238,6 +269,7 @@ class SceneRenderer {
     bool m_wePrewarmed = false;
     float m_lastTimeSeconds = -1.0f;
     float m_smoothedDeltaTime = 1.0f / 60.0f;
+    uint64_t m_rendererInstanceId = 0;
     uint64_t m_frameCounter = 0;
 
     struct AggressiveStaticCacheState {
@@ -754,7 +786,7 @@ class SceneRenderer {
                                          id<MTLBuffer> buffer,
                                          NSUInteger offset);
 
-    void drawFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
+    bool drawFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
           id<MTLTexture> dst,
           const std::array<id<MTLTexture>, 16>& textures,
               Metal::ShaderKind kind,
@@ -764,7 +796,7 @@ class SceneRenderer {
               std::optional<MTLScissorRect> scissor,
               EncoderBindings* bindings = nullptr);
 
-    void drawFullscreen(id<MTLCommandBuffer> cmd,
+    bool drawFullscreen(id<MTLCommandBuffer> cmd,
               id<MTLTexture> dst,
               const std::array<id<MTLTexture>, 16>& textures,
               Metal::ShaderKind kind,
@@ -773,9 +805,11 @@ class SceneRenderer {
               const FragmentUniforms& uniforms,
               std::optional<MTLScissorRect> scissor,
               bool preserveDestination,
-          bool destinationKnownEmpty = false,
-          std::optional<MTLClearColor> clearColor = std::nullopt,
-              const char* debugLabel = nullptr);
+              bool destinationKnownEmpty,
+              std::optional<MTLClearColor> clearColor,
+              const char* debugLabel,
+              EncoderBoundaryStats* boundaryStats,
+              StandaloneEncoderSource source);
 
     bool drawWEFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
                                      WallpaperEngine::Assets::AssetLocator& assets,
@@ -834,6 +868,8 @@ class SceneRenderer {
                 bool preserveDestination,
                 bool destinationKnownEmpty,
                 float timeSeconds,
+                EncoderBoundaryStats* boundaryStats,
+                StandaloneEncoderSource source,
           std::optional<MTLClearColor> clearColor = std::nullopt,
                 std::optional<MTLColorWriteMask> writeMaskOverride = std::nullopt,
                 // MSAA support: when `dst` is a multisample texture
@@ -855,7 +891,7 @@ class SceneRenderer {
 
     // --- Extracted sub-methods of render() (S3/S4 split) -------------------
     // Utility methods that operate on the per-frame context.
-    void endSceneEncoderCtx(RenderFrameContext& ctx);
+    void endSceneEncoderCtx(RenderFrameContext& ctx, EncoderBreakReason reason);
     void invalidateFullPingPongSyncCtx(RenderFrameContext& ctx);
     id<MTLRenderCommandEncoder> ensureSceneEncoderCtx(
         RenderFrameContext& ctx,
@@ -867,7 +903,10 @@ class SceneRenderer {
         bool destinationKnownEmpty,
         std::optional<MTLClearColor> clearColor,
         std::optional<MTLColorWriteMask> writeMaskOverride,
-        const Metal::WEPipeline** outPreflightPipeline = nullptr);
+        const Metal::WEPipeline** outPreflightPipeline = nullptr,
+        // Optional cache-hit shortcut. The caller must supply a pipeline from
+        // the exact same full get() key; only depth is cheaply rechecked here.
+        const Metal::WEPipeline* preflightPipelineHint = nullptr);
     void flushPendingColorBlendBatchCtx(RenderFrameContext& ctx);
     std::array<id<MTLSamplerState>, 16> buildSamplerSlotsCtx(
         const std::array<std::string, 16>& names);
@@ -980,7 +1019,10 @@ class SceneRenderer {
         const ScenePass& pass, id<MTLTexture> dst, const std::string& dstName,
         const std::array<id<MTLTexture>, 16>& texSlots,
         const std::optional<MTLScissorRect>& passScissor, bool distortionEligible,
-        bool useTextEffectLocalPingForPass, bool debugEffectMaskGreen);
+        bool useTextEffectLocalPingForPass,
+        bool framebufferFetchInPlace,
+        const MainPingWritePlan* mainPingWritePlan,
+        bool debugEffectMaskGreen);
     // Effect-pass loop sub-phase: non-WE (Metal-native) fallback effect draw.
     void drawEffectPassFallbackCtx(
         RenderFrameContext& ctx, ImageObjectRenderCursor& cur, bool useCopyScissoredEffectPass,
@@ -1082,6 +1124,11 @@ class SceneRenderer {
         id<MTLTexture> maskTexture = nil;
         vector_float2 maskUvMax = {1.0f, 1.0f};
     };
+    bool tryRenderSinglePassPassthroughFetchCtx(
+        RenderFrameContext& ctx,
+        const SceneObject& obj,
+        std::optional<size_t> skipEffectPassIndex,
+        bool deferTerminalMaskReconstruction);
     std::optional<MaskBoundaryCompositeSource> renderPassthroughSceneEffectsCtx(
         RenderFrameContext& ctx,
         const SceneObject& obj,
@@ -1117,13 +1164,18 @@ class SceneRenderer {
     // start of a compose pass to give children a valid background to blend
     // onto — without this, compose RT alpha stays at the clear value (0)
     // because most WE passes have alphaWriting=Disabled.
-    void primeComposeLayerFromSceneCtx(RenderFrameContext& ctx,
+    // When keepEncoderOpen is true and the render-prime path succeeds, the
+    // caller owns the returned encoder and must end it.  Existing callers use
+    // the default and retain the original one-pass/one-encoder behaviour.
+    id<MTLRenderCommandEncoder> primeComposeLayerFromSceneCtx(
+                                        RenderFrameContext& ctx,
                                         id<MTLTexture> sceneSource,
                                         id<MTLTexture> composeRT,
                                         const glm::vec2& sceneTopLeftPx,
                                         const glm::vec2& composeSizePx,
                                         std::optional<glm::vec4> sourceUvRect = std::nullopt,
-                                        bool zeroAlpha = false);
+                                        bool zeroAlpha = false,
+                                        bool keepEncoderOpen = false);
     // Composite composeRT onto the scene FB.  When `rotRadiansZ` is
     // non-zero or `scaleXY` differs from (1,1), the compose RT is drawn
     // as a transformed quad rotated/scaled around the compose-rect
@@ -1179,7 +1231,8 @@ class SceneRenderer {
     void interleavedParticlesFlushUpTo(RenderFrameContext& ctx,
                                          InterleavedParticleState& state,
                                          int maxSceneIndex);
-    void interleavedParticlesEnd(InterleavedParticleState& state);
+    void interleavedParticlesEnd(RenderFrameContext& ctx,
+                                 InterleavedParticleState& state);
 #endif
 };
 

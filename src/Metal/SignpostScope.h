@@ -3,7 +3,10 @@
 #include <os/log.h>
 #include <os/signpost.h>
 
+#include "Metal/SignpostCpuAccumulator.h"
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -13,7 +16,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace Metal {
@@ -34,19 +36,27 @@ namespace detail {
 // the thread spent *blocked* (waiting on the GPU, a drawable, a lock, …)
 // rather than computing — the signal for diagnosing "low CPU load but long
 // frame time".
-struct ScopeAcc {
-    double wallMs = 0.0;
-    double cpuMs = 0.0;
-    uint64_t count = 0;
-    std::vector<double> wallSamples;
-    std::vector<double> cpuSamples;
-};
-struct SignpostCpuAcc {
-    std::mutex mtx;
-    std::unordered_map<std::string, ScopeAcc> map;  // name -> {wall, cpu, count}
-};
-inline SignpostCpuAcc& signpostCpuAcc() {
-    static SignpostCpuAcc a;
+inline std::size_t signpostCpuSampleCapacity() {
+    static const std::size_t capacity = []() {
+        constexpr std::size_t kDefault = 4096;
+        constexpr unsigned long long kMinimum = 32;
+        constexpr unsigned long long kMaximum = 65536;
+        const char* value = ::getenv("SCENE_SIGNPOST_CPU_SAMPLE_CAP");
+        if (!value || !value[0]) return kDefault;
+
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(value, &end, 10);
+        if (errno != 0 || end == value || !end || *end != '\0' ||
+            parsed < kMinimum || parsed > kMaximum) {
+            return kDefault;
+        }
+        return static_cast<std::size_t>(parsed);
+    }();
+    return capacity;
+}
+inline SignpostCpuAccumulator& signpostCpuAcc() {
+    static SignpostCpuAccumulator a(signpostCpuSampleCapacity());
     return a;
 }
 inline bool signpostCpuEnabled() {
@@ -74,51 +84,75 @@ inline double threadCpuMs() {
     return 0.0;
 #endif
 }
-inline void signpostCpuAddManual(const char* name,
-                                 std::chrono::steady_clock::time_point wallStart,
-                                 double cpuStartMs) {
-    if (!signpostCpuEnabled()) return;
-    const double wallMs = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - wallStart).count();
-    const double cpuMs = threadCpuMs() - cpuStartMs;
-    auto& a = signpostCpuAcc();
-    std::lock_guard<std::mutex> lk(a.mtx);
-    auto& e = a.map[name];
-    e.wallMs += wallMs;
-    e.cpuMs += cpuMs;
-    e.count += 1;
-    e.wallSamples.push_back(wallMs);
-    e.cpuSamples.push_back(cpuMs);
+inline void signpostCpuRegisterAtexit();
+struct SignpostCpuManualToken {
+    SignpostCpuAccumulator::Token epoch;
+    std::chrono::steady_clock::time_point wallStart;
+    double cpuStartMs = 0.0;
+    bool active = false;
+};
+inline SignpostCpuManualToken signpostCpuBeginManual() {
+    SignpostCpuManualToken token;
+    if (!signpostCpuEnabled()) return token;
+    signpostCpuRegisterAtexit();
+    token.epoch = signpostCpuAcc().beginToken();
+    token.wallStart = std::chrono::steady_clock::now();
+    token.cpuStartMs = threadCpuMs();
+    token.active = true;
+    return token;
 }
-inline double percentileMs(std::vector<double> samples, double percentile) {
-    if (samples.empty()) return 0.0;
-    std::sort(samples.begin(), samples.end());
-    const size_t index = std::min(
-        samples.size() - 1,
-        static_cast<size_t>(std::ceil(percentile * static_cast<double>(samples.size()))) - 1);
-    return samples[index];
+inline void signpostCpuAddManual(const char* name,
+                                 const SignpostCpuManualToken& token) {
+    if (!token.active) return;
+    const double wallMs = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - token.wallStart).count();
+    const double cpuMs = threadCpuMs() - token.cpuStartMs;
+    (void)signpostCpuAcc().record(name, token.epoch, wallMs, cpuMs);
 }
 inline void signpostCpuPrint() {
-    auto& a = signpostCpuAcc();
-    std::lock_guard<std::mutex> lk(a.mtx);
+    // Copy one bounded snapshot under the accumulator lock, then sort and
+    // print without blocking active profiling threads.
+    const SignpostCpuSnapshot snapshot = signpostCpuAcc().snapshot();
     std::fprintf(stderr,
                  "[SignpostCPU] per-scope wall / cpu / stall (avg ms, n):\n");
-    for (const auto& [name, v] : a.map) {
+    for (const auto& [name, v] : snapshot.scopes) {
         if (v.count == 0) continue;
         const double n = (double)v.count;
-        const double wall = v.wallMs / n;
-        const double cpu = v.cpuMs / n;
+        const double wall = v.totalWallMs / n;
+        const double cpu = v.totalCpuMs / n;
         const double stall = std::max(0.0, wall - cpu);
         const double stallPct = (wall > 1e-9) ? (100.0 * stall / wall) : 0.0;
-        const double wallP50 = percentileMs(v.wallSamples, 0.50);
-        const double wallP95 = percentileMs(v.wallSamples, 0.95);
-        const double cpuP50 = percentileMs(v.cpuSamples, 0.50);
-        const double cpuP95 = percentileMs(v.cpuSamples, 0.95);
+
+        std::vector<double> wallSamples;
+        std::vector<double> cpuSamples;
+        wallSamples.reserve(v.percentileSamples.size());
+        cpuSamples.reserve(v.percentileSamples.size());
+        for (const SignpostCpuSample& sample : v.percentileSamples) {
+            wallSamples.push_back(sample.wallMs);
+            cpuSamples.push_back(sample.cpuMs);
+        }
+        std::sort(wallSamples.begin(), wallSamples.end());
+        std::sort(cpuSamples.begin(), cpuSamples.end());
+        const double wallP50 =
+            SignpostCpuAccumulator::percentileFromSorted(wallSamples, 0.50);
+        const double wallP95 =
+            SignpostCpuAccumulator::percentileFromSorted(wallSamples, 0.95);
+        const double cpuP50 =
+            SignpostCpuAccumulator::percentileFromSorted(cpuSamples, 0.50);
+        const double cpuP95 =
+            SignpostCpuAccumulator::percentileFromSorted(cpuSamples, 0.95);
         std::fprintf(stderr,
-                     "  %-26s wall %.4f p50 %.4f p95 %.4f  cpu %.4f p50 %.4f p95 %.4f  stall %.4f (%4.1f%%)  (n=%llu)\n",
+                     "  %-26s wall %.4f p50 %.4f p95 %.4f  cpu %.4f p50 %.4f p95 %.4f  stall %.4f (%4.1f%%)  (n=%llu)",
                      name.c_str(), wall, wallP50, wallP95,
                      cpu, cpuP50, cpuP95, stall, stallPct,
                      (unsigned long long)v.count);
+        if (v.percentileSamples.size() < v.count) {
+            std::fprintf(stderr,
+                         " percentileSamples=%zu/%llu",
+                         v.percentileSamples.size(),
+                         (unsigned long long)v.count);
+        }
+        std::fputc('\n', stderr);
     }
 }
 inline void signpostCpuRegisterAtexit() {
@@ -132,9 +166,7 @@ inline void signpostCpuRegisterAtexit() {
 
 inline void resetSignpostCpu() {
     if (!detail::signpostCpuEnabled()) return;
-    auto& a = detail::signpostCpuAcc();
-    std::lock_guard<std::mutex> lk(a.mtx);
-    a.map.clear();
+    detail::signpostCpuAcc().reset();
 }
 
 inline bool signpostProfileEnabled() {
@@ -144,7 +176,9 @@ inline bool signpostProfileEnabled() {
 // RAII interval helper.  Open Instruments → "os_signpost" → subsystem
 // `scene.macos` category `frame` with SCENE_OS_SIGNPOST=1 to see intervals.
 // Set SCENE_SIGNPOST_CPU=1 for a lightweight per-scope wall/cpu/stall
-// breakdown printed at exit (no Instruments).
+// breakdown printed at exit (no Instruments). Percentile samples use a paired
+// per-scope reservoir capped by SCENE_SIGNPOST_CPU_SAMPLE_CAP (default 4096,
+// accepted range 32...65536); count and averages always cover every sample.
 class SignpostScope {
 public:
     explicit SignpostScope(const char* name) : m_name(name) {
@@ -156,10 +190,11 @@ public:
             }
         }
         if (detail::signpostCpuEnabled()) {
+            detail::signpostCpuRegisterAtexit();
+            m_cpuToken = detail::signpostCpuAcc().beginToken();
             m_wallStart = std::chrono::steady_clock::now();
             m_cpuStartMs = detail::threadCpuMs();
             m_cpuTimed = true;
-            detail::signpostCpuRegisterAtexit();
         }
     }
     ~SignpostScope() {
@@ -171,14 +206,8 @@ public:
                                       std::chrono::steady_clock::now() - m_wallStart)
                                       .count();
             const double cpuMs = detail::threadCpuMs() - m_cpuStartMs;
-            auto& a = detail::signpostCpuAcc();
-            std::lock_guard<std::mutex> lk(a.mtx);
-            auto& e = a.map[m_name];
-            e.wallMs += wallMs;
-            e.cpuMs += cpuMs;
-            e.count += 1;
-            e.wallSamples.push_back(wallMs);
-            e.cpuSamples.push_back(cpuMs);
+            (void)detail::signpostCpuAcc().record(
+                m_name, m_cpuToken, wallMs, cpuMs);
         }
     }
     SignpostScope(const SignpostScope&) = delete;
@@ -189,6 +218,7 @@ private:
     os_log_t m_log = nullptr;
     os_signpost_id_t m_id = OS_SIGNPOST_ID_INVALID;
     bool m_cpuTimed = false;
+    SignpostCpuAccumulator::Token m_cpuToken;
     std::chrono::steady_clock::time_point m_wallStart;
     double m_cpuStartMs = 0.0;
 };

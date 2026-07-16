@@ -41,28 +41,29 @@ bool isWithinRoot(const std::filesystem::path& root,
     return true;
 }
 
-std::filesystem::path resolveVideoContent(const JSON& project,
-                                          const std::filesystem::path& root) {
+std::filesystem::path resolveLocalContent(const JSON& project,
+                                          const std::filesystem::path& root,
+                                          const char* kind) {
     const auto it = project.find("file");
     if (it == project.end() || !it->is_string() || it->get_ref<const std::string&>().empty()) {
-        throw std::runtime_error("video 类型 project.json 缺少字符串字段 file");
+        throw std::runtime_error(std::string(kind) + " 类型 project.json 缺少字符串字段 file");
     }
 
     const std::filesystem::path authoredPath(it->get<std::string>());
     if (authoredPath.is_absolute()) {
-        throw std::runtime_error("video 文件必须使用壁纸目录内的相对路径");
+        throw std::runtime_error(std::string(kind) + " 文件必须使用壁纸目录内的相对路径");
     }
 
     std::error_code ec;
     const std::filesystem::path candidate = std::filesystem::weakly_canonical(root / authoredPath, ec);
     if (ec || candidate.empty()) {
-        throw std::runtime_error("无法解析 video 文件路径: " + authoredPath.string());
+        throw std::runtime_error("无法解析 " + std::string(kind) + " 文件路径: " + authoredPath.string());
     }
     if (!isWithinRoot(root, candidate)) {
-        throw std::runtime_error("video 文件路径越过了壁纸目录: " + authoredPath.string());
+        throw std::runtime_error(std::string(kind) + " 文件路径越过了壁纸目录: " + authoredPath.string());
     }
     if (!std::filesystem::is_regular_file(candidate, ec) || ec) {
-        throw std::runtime_error("video 文件不存在或不是普通文件: " + candidate.string());
+        throw std::runtime_error(std::string(kind) + " 文件不存在或不是普通文件: " + candidate.string());
     }
     return candidate;
 }
@@ -105,9 +106,10 @@ ProjectDescriptor loadProjectDescriptor(const std::filesystem::path& inputPath) 
         descriptor.kind = ProjectKind::Scene;
     } else if (type == "video") {
         descriptor.kind = ProjectKind::Video;
-        descriptor.contentPath = resolveVideoContent(project, descriptor.rootDirectory);
+        descriptor.contentPath = resolveLocalContent(project, descriptor.rootDirectory, "video");
     } else if (type == "web") {
         descriptor.kind = ProjectKind::Web;
+        descriptor.contentPath = resolveLocalContent(project, descriptor.rootDirectory, "web");
     } else {
         throw std::runtime_error("不支持的壁纸类型: " + type);
     }

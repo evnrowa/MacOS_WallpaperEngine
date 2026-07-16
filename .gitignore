@@ -5,6 +5,8 @@
 *.dSYM/
 *.xcuserstate
 DerivedData/
+__pycache__/
+*.pyc
 
 # User-owned test material must never enter the release repository.
 /assets/

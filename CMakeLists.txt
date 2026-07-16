@@ -179,6 +179,7 @@ set(SCENE_RUNTIME_LIBRARIES
     "-framework QuartzCore"
     "-framework MetalKit"
     "-framework CoreVideo"
+    "-framework IOSurface"
     "-framework CoreGraphics"
     "-framework CoreAudio"
     "-framework ImageIO"
@@ -232,6 +233,8 @@ if(SCENE_MACOS_BUILD_APP)
         "${SCENE_MACOS_NOTICE_DIR}/SPIRV-Cross-LICENSE.txt")
     set_source_files_properties(${SCENE_MACOS_NOTICE_FILES} PROPERTIES
         MACOSX_PACKAGE_LOCATION "Resources/Licenses")
+    set_source_files_properties(third_party/stb/stb_vorbis.c PROPERTIES
+        COMPILE_OPTIONS "-Wno-tautological-compare")
     add_executable(scene_macos MACOSX_BUNDLE
         ${SCENE_MACOS_NOTICE_FILES}
         src/MacApp/main.mm
@@ -239,12 +242,15 @@ if(SCENE_MACOS_BUILD_APP)
         src/MacApp/Bridge/SceneAppController.mm
         src/MacApp/Wallpaper/WallpaperProjectDescriptor.cpp
         src/MacApp/Wallpaper/VideoWallpaperPlayer.mm
+        src/MacApp/Wallpaper/WebWallpaperPlayer.mm
+        third_party/stb/stb_vorbis.c
         src/MacApp/UI/AppModels.swift
         src/MacApp/UI/PropertyCondition.swift
         src/MacApp/UI/MetalViewRepresentable.swift
         src/MacApp/UI/ContentView.swift
         src/MacApp/UI/HTMLText.swift
         src/MacApp/UI/AppRootViewProvider.swift
+        src/Metal/MetalFXAutoPolicy.cpp
         src/Metal/MetalRenderer.mm
         ${SCENE_RUNTIME_COMMON_SOURCES})
     scene_macos_configure_runtime_target(scene_macos)
@@ -256,7 +262,10 @@ if(SCENE_MACOS_BUILD_APP)
         $<$<COMPILE_LANGUAGE:Swift>:-import-objc-header>
         $<$<COMPILE_LANGUAGE:Swift>:${CMAKE_CURRENT_SOURCE_DIR}/src/MacApp/Bridge/SceneApp-Bridging-Header.h>)
     target_link_options(scene_macos PRIVATE -target "${SCENE_MACOS_SWIFT_TARGET}")
-    target_link_libraries(scene_macos PRIVATE "-framework SwiftUI" "-framework CoreServices")
+    target_link_libraries(scene_macos PRIVATE
+        "-framework SwiftUI"
+        "-framework CoreServices"
+        "-framework WebKit")
     set_target_properties(scene_macos PROPERTIES
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/src/MacApp/Info.plist.in"
         MACOSX_BUNDLE_GUI_IDENTIFIER "io.scene-macos.app"

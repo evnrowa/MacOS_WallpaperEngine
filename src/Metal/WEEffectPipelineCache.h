@@ -256,6 +256,7 @@ struct WEPipeline {
     id<MTLRenderPipelineState> pso = nil;
     id<MTLLibrary> vsLib = nil;
     id<MTLLibrary> fsLib = nil;
+    MTLPixelFormat depthPixelFormat = MTLPixelFormatInvalid;
 #endif
     WEUniformLayout vsUniforms;
     WEUniformLayout fsUniforms;
