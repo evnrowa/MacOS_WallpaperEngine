@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(scene_macos VERSION 0.2.0 LANGUAGES C CXX OBJCXX)
+project(scene_macos VERSION 0.3.0 LANGUAGES C CXX OBJCXX)
 
 if(NOT APPLE)
     message(FATAL_ERROR "scene_macos is a macOS-only project")
