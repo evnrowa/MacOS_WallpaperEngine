@@ -1,4 +1,5 @@
 #include "LayerRenderStrategy.h"
+#include "EffectIdentityBypass.h"
 
 #include <cmath>
 #include <map>
@@ -73,9 +74,22 @@ LayerRenderStrategyResult evaluateLayerRenderStrategy(const SceneObject& obj) {
     LayerRenderStrategyData& strat = result.strategy;
     LayerRenderStrategyObservation& observation = result.observation;
     result.cacheable = renderStrategyCacheable(obj);
+    const bool bypassNeutralOpacity = canBypassNeutralOpacityEffect(obj, 0);
+    strat.neutralOpacityBypassed = bypassNeutralOpacity;
+    observation.neutralOpacityBypassed = bypassNeutralOpacity;
+    if (effectIdentityBypassEnabled() && !obj.effectPasses.empty() &&
+        obj.effectPasses.front().certifiedIdentityClass !=
+            ScenePass::CertifiedIdentityClass::None) {
+        // The scalar can be mutated by property/script bindings before this
+        // frame's evaluation. Re-evaluate the proof every frame.
+        result.cacheable = false;
+    }
 
-    for (const auto& pass : obj.effectPasses) {
-        if (scenePassEffectVisible(pass) && pass.type != PassType::Swap) {
+    for (size_t passIndex = 0; passIndex < obj.effectPasses.size(); ++passIndex) {
+        const auto& pass = obj.effectPasses[passIndex];
+        if (bypassNeutralOpacity && passIndex == 0) continue;
+        if (scenePassEffectVisible(pass) && pass.type != PassType::Swap &&
+            !pass.auxiliary) {
             strat.effectDrawPassCount++;
         }
     }
@@ -84,7 +98,9 @@ LayerRenderStrategyResult evaluateLayerRenderStrategy(const SceneObject& obj) {
         for (std::size_t i = obj.effectPasses.size(); i > 0; --i) {
             const ScenePass& candidate = obj.effectPasses[i - 1];
             if (!scenePassEffectVisible(candidate)) continue;
+            if (bypassNeutralOpacity && i - 1 == 0) continue;
             if (candidate.type == PassType::Swap) continue;
+            if (candidate.auxiliary) continue;
             if (candidate.type == PassType::Material &&
                 !candidate.source.has_value() &&
                 !candidate.target.has_value() &&
@@ -122,6 +138,7 @@ LayerRenderStrategyResult evaluateLayerRenderStrategy(const SceneObject& obj) {
     if (observation.basicSkipShape) {
         for (std::size_t i = 0; i < obj.effectPasses.size(); ++i) {
             if (!scenePassEffectVisible(obj.effectPasses[i])) continue;
+            if (bypassNeutralOpacity && i == 0) continue;
             if (obj.effectPasses[i].type == PassType::Swap) continue;
             if (static_cast<int>(i) == strat.deferredFinalSceneEffectIndex) continue;
             observation.nonDeferredDrawPasses++;

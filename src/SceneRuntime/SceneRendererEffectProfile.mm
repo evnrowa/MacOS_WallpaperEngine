@@ -36,9 +36,17 @@ struct EffectPassProfileStats {
     std::string shaderName;
     std::string objectName;
     std::string dstName;
+    std::string sourceName;
+    std::string targetName;
     int objectId = 0;
+    size_t effectPassIndex = 0;
+    int passType = 0;
+    int blendMode = 0;
+    int alphaWritingMode = 0;
     int maxWidth = 0;
     int maxHeight = 0;
+    uint64_t sampleCount = 0;
+    uint64_t pixelFormat = 0;
     bool explicitTarget = false;
     bool distortionTarget = false;
     bool fileMask = false;
@@ -52,6 +60,8 @@ struct EffectPassProfileStats {
     bool implicitPingPong = false;
     uint32_t dependencyMask = 0;
     uint32_t textureSlotsMask = 0;
+    std::array<std::string, 16> textureNames{};
+    bool variableTextureNames = false;
     int maxConsumers = 0;
     uint64_t draws = 0;
     uint64_t dstPixels = 0;
@@ -144,16 +154,22 @@ static int downstreamConsumerCount(const SceneObject& obj,
                                    size_t effectPassIndex,
                                    const ScenePass& pass,
                                    const std::string& dstName) {
-    int consumers = pass.target.has_value() ? 0 : 1; // final object composite/current chain
+    // An implicit ping result has exactly one consumer: either the next
+    // ordinary pass or, when it is terminal, the object composite.  The old
+    // diagnostic counted both for every non-terminal implicit pass, which made
+    // single-consumer fusion audits conservatively reject all ordinary chains.
+    if (!pass.target.has_value()) return 1;
+
+    int consumers = 0;
     for (size_t i = effectPassIndex + 1; i < obj.effectPasses.size(); ++i) {
         const auto& later = obj.effectPasses[i];
         if (later.type == PassType::Swap) continue;
-        if (!pass.target.has_value()) {
-            // The next ordinary pass consumes the implicit current ping target.
-            consumers++;
-            break;
-        }
-        if (passReadsNamedTexture(later, dstName)) consumers++;
+        const bool reads = passReadsNamedTexture(later, dstName);
+        if (reads) consumers++;
+        // A later write to the same named target starts a new reaching
+        // definition.  Reads after that point consume the newer value and must
+        // not inflate this pass's consumer count.
+        if (later.target.has_value() && *later.target == dstName) break;
     }
     return consumers;
 }
@@ -357,6 +373,7 @@ static void reportEffectPassProfile() {
                  " obj=", r.objectId, "(", r.objectName, ")",
                  " dst=", r.dstName,
                  " max=", r.maxWidth, "x", r.maxHeight,
+                 " samples=", r.sampleCount,
                  " n=", r.draws,
                  " avgDst=", avgDstMP, "MP",
                  " avgEffective=", avgEffMP, "MP",
@@ -401,7 +418,7 @@ static void reportEffectPassProfile() {
     const char* jsonPath = ::getenv("SCENE_EFFECT_PROFILE_JSON");
     if (jsonPath && jsonPath[0]) {
         nlohmann::json report;
-        report["schema"] = "scene_macos.effect-profile.v1";
+        report["schema"] = "scene_macos.effect-profile.v2";
         report["framesEstimate"] = frameEstimate;
         report["passes"] = nlohmann::json::array();
         report["gpuSamples"] = nlohmann::json::array();
@@ -414,13 +431,31 @@ static void reportEffectPassProfile() {
                 ? (double)r.cpuNs / (double)r.draws / 1000000.0 : 0.0;
             const double retainBGRA8MiB =
                 (double)r.maxWidth * (double)r.maxHeight * 4.0 / (1024.0 * 1024.0);
+            nlohmann::json textureBindings = nlohmann::json::array();
+            for (size_t slot = 0; slot < r.textureNames.size(); ++slot) {
+                if ((r.textureSlotsMask & (1u << slot)) == 0) continue;
+                textureBindings.push_back({
+                    {"slot", slot},
+                    {"name", r.textureNames[slot]},
+                });
+            }
             report["passes"].push_back({
                 {"shader", r.shaderName},
                 {"objectId", r.objectId},
                 {"objectName", r.objectName},
+                {"passIndex", r.effectPassIndex},
+                {"passType", r.passType},
+                {"source", r.sourceName},
+                {"target", r.targetName},
                 {"destination", r.dstName},
                 {"width", r.maxWidth},
                 {"height", r.maxHeight},
+                {"sampleCount", r.sampleCount},
+                {"pixelFormat", r.pixelFormat},
+                {"blendMode", r.blendMode},
+                {"normalBlend", r.blendMode ==
+                    (int)WallpaperEngine::Data::Model::BlendingMode_Normal},
+                {"alphaWritingMode", r.alphaWritingMode},
                 {"draws", r.draws},
                 {"avgDestinationMP", avgDstMP},
                 {"avgEffectiveMP", avgEffectiveMP},
@@ -428,6 +463,8 @@ static void reportEffectPassProfile() {
                 {"dependencyMask", r.dependencyMask},
                 {"dependencies", dependencyMaskDescription(r.dependencyMask)},
                 {"textureSlotsMask", r.textureSlotsMask},
+                {"textureBindings", textureBindings},
+                {"variableTextureBindings", r.variableTextureNames},
                 {"boundCurrent", r.readsCurrent},
                 {"selfBound", r.readsDestination},
                 {"consumers", r.maxConsumers},
@@ -441,6 +478,8 @@ static void reportEffectPassProfile() {
                 {"retainBGRA8MiB", retainBGRA8MiB},
                 {"halfRateEligible", conservativeHalfRateEligible(r)},
                 {"profileKey", std::to_string(r.objectId) + "|" + r.shaderName},
+                {"passKey", std::to_string(r.objectId) + "|" +
+                    std::to_string(r.effectPassIndex) + "|" + r.shaderName + "|" + r.dstName},
             });
         }
         for (const auto& r : gpuRows) {
@@ -524,6 +563,7 @@ void recordEffectPassProfile(const SceneObject& obj,
     const bool overwrite = outputOverwrittenLater(obj, effectPassIndex, dstName);
     std::ostringstream key;
     key << pass.shaderName << "|obj=" << obj.id
+        << "|index=" << effectPassIndex
         << "|dst=" << dstName
         << "|size=" << width << "x" << height
         << "|target=" << (explicitTarget ? 1 : 0)
@@ -539,7 +579,15 @@ void recordEffectPassProfile(const SceneObject& obj,
         s.shaderName = pass.shaderName;
         s.objectName = obj.name;
         s.dstName = dstName;
+        s.sourceName = pass.source.value_or("");
+        s.targetName = pass.target.value_or("");
         s.objectId = obj.id;
+        s.effectPassIndex = effectPassIndex;
+        s.passType = (int)pass.type;
+        s.blendMode = (int)pass.blending;
+        s.alphaWritingMode = (int)pass.alphaWriting;
+        s.sampleCount = destinationTexture ? (uint64_t)destinationTexture.sampleCount : 0;
+        s.pixelFormat = destinationTexture ? (uint64_t)destinationTexture.pixelFormat : 0;
         s.explicitTarget = explicitTarget;
         s.distortionTarget = distortionTarget;
         s.fileMask = fileMask;
@@ -556,6 +604,15 @@ void recordEffectPassProfile(const SceneObject& obj,
     s.implicitPingPong = s.implicitPingPong || !pass.target.has_value();
     s.dependencyMask |= dependencyMask;
     s.textureSlotsMask |= textureSlotsMask;
+    for (size_t slot = 0; slot < textureNames.size(); ++slot) {
+        if ((textureSlotsMask & (1u << slot)) == 0) continue;
+        if (s.textureNames[slot].empty()) {
+            s.textureNames[slot] = textureNames[slot];
+        } else if (s.textureNames[slot] != textureNames[slot]) {
+            s.textureNames[slot] = "<varies>";
+            s.variableTextureNames = true;
+        }
+    }
     s.maxConsumers = std::max(s.maxConsumers, consumers);
     s.draws++;
     s.dstPixels += dstPixels;

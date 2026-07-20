@@ -17,6 +17,7 @@
 #include "RenderDiagnosticsDump.h"
 #include "RuntimeEnvOptions.h"
 #include "SceneCameraMatrices.h"
+#include "TemporalJitterProjection.h"
 #include "SceneRuntime/Script/WEScriptRuntime.h"
 #include "TextureBindingResolver.h"
 #include "WallpaperEngine/Data/Model/Material.h"
@@ -211,7 +212,9 @@ void SceneRenderer::renderScriptDynamicLayers(RenderFrameContext& ctx) {
 
     EncoderBindings bindings;
     bindings.reset();
-    const glm::mat4 viewProj = dynamicLayerViewProj(*ctx.scene, ctx.full);
+    const glm::mat4 viewProj = temporalJitteredViewProjection(
+        dynamicLayerViewProj(*ctx.scene, ctx.full),
+        ctx.resolution);
     const auto unitQuad = dynamicLayerUnitQuad();
     const float sizeScale = dynamicLayerEnvFloat("SCENE_DYNAMIC_LAYER_SIZE_SCALE", 1.0f);
     const bool preserveBlend = envFlag("SCENE_DYNAMIC_LAYER_PRESERVE_BLEND", false);

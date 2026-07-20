@@ -3,7 +3,7 @@
 #include <memory>
 #include <string>
 #include <atomic>
-#include <limits>
+#include <cstdint>
 #include <optional>
 #include <unordered_map>
 
@@ -13,7 +13,16 @@
 #endif
 
 #include "SceneRuntime/SceneRuntime.h"
+#include "Metal/FrameInterpolationSchedule.h"
 #include "Metal/MetalFXAutoPolicy.h"
+#include "Metal/MetalFXUpscaleRoute.h"
+#include "Metal/MetalRendererOptions.h"
+#include "Metal/TemporalMotionPlan.h"
+#include "Metal/TemporalJitter.h"
+#include "Metal/TemporalObjectMotion.h"
+#include "Metal/TemporalPuppetMotion.h"
+#include "Metal/TemporalStaticShortcut.h"
+#include "Metal/TemporalTransientSplit.h"
 #include "Metal/TransientTextureRetentionPolicy.h"
 
 namespace WallpaperEngine::Assets { class AssetLocator; }
@@ -22,170 +31,12 @@ namespace Assets { class TextureLoader; }
 
 namespace Metal {
 
-enum class OutputScalingMode : uint8_t {
-    Stretch = 0,
-    Contain = 1,
-    Cover = 2,
-};
-
-enum class DynamicDistortionQuality : uint8_t {
-    Off = 0,
-    Balanced = 1,
-    Aggressive = 2,
-    Auto = 3,
-};
-
-// Explicit opt-in for the lossy precise-mask optimization. The expensive
-// effect interior is rendered at a reduced resolution, while the authored
-// opacity mask is reapplied at full resolution so silhouette edges stay
-// sharp. Unsupported graphs fail closed to the original full-resolution path.
-enum class MaskBoundaryReconstructionQuality : uint8_t {
-    Off = 0,
-    Balanced = 1,    // 0.75x interior
-    Performance = 2, // 0.50x interior
-};
-
 struct EffectQualityAutoState;
 struct ContentAwareQuietState;
-
-// User-selected routing policy.  Automatic is not an upscaling algorithm: it
-// measures complete Native and Spatial 0.75 command buffers, then keeps one
-// stable route.  Temporal remains a manual-only choice.
-enum class MetalFXRoutingPolicy : uint8_t {
-    Automatic = 0,
-    Native = 1,
-    Spatial = 2,
-    Temporal = 3,
-};
 
 class RenderTargetPool;
 class MetalPipelineCache;
 class GpuTimingAccumulator;
-
-struct MetalRendererOptions {
-    // 0 = uncapped (driven by display link refresh)
-    double maxFps = 0.0;
-
-    // Independent adaptive FPS cap. It is active iff maxFps >= 60; after the
-    // renderer has no user interaction for the grace period, the effective cap
-    // becomes exactly maxFps / 2. The configured maxFps itself is never changed.
-    bool enableAdaptiveFrameRate = false;
-
-    // Fresh installs default to the conservative automatic route. It starts
-    // Native and selects Spatial 0.75 only after a stable full-frame A-B-A win.
-    MetalFXRoutingPolicy metalfxPolicy = MetalFXRoutingPolicy::Automatic;
-    // Manual render-resolution scale (0 < scale <= 1). Automatic always uses
-    // a fixed 0.75 candidate and never mutates this saved manual value.
-    float metalfxScale = 0.75f;
-
-    // How the authored scene is mapped into the actual output aspect ratio.
-    OutputScalingMode outputScalingMode = OutputScalingMode::Cover;
-
-    // Aggressive optimization: cache and reuse static pre-particle
-    // layers by hashing transform/visibility/texture identity and
-    // reusing the prior frame's render when nothing changed.
-    //
-    // Default ON as of Phase 3.4b (2026-04-20).  An earlier default-on
-    // attempt failed with 26% pixel divergence on long_island; root
-    // cause was that objectIsDynamic didn't flag framebuffer-dependent
-    // composites (Translucent / Additive material blend, or
-    // colorBlendMode > 0) as dynamic — the cached static render did
-    // not see the in-sequence dynamic content below those objects.
-    // Phase 3.4b extends the dynamic predicate to catch those; AO ON
-    // now yields pixel-identical output to AO OFF on long_island /
-    // chill_ocean at frame 60.  Stacks orthogonally with the 效果画质
-    // tier: AO skips entire static-object render chains (big win on
-    // static-heavy scenes), 效果画质 shrinks RTs within the remaining
-    // dynamic chains (continues to win even when AO is on).
-    bool enableAggressiveOptimization = true;
-
-    // UI "效果画质" tier — scales down ping-pong composite RT families
-    // plus low-frequency explicit scratch RTs such as shine rays to
-    // reduce texture-fetch bandwidth (the dominant cost per the Phase
-    // 3.3 profile: 96% Texture-Read-Limiter on hottest effect encoders).
-    // UI tier mapping:
-    //   High   → 1.0 / 1.0 (no downscale)
-    //   Medium → 0.75 / 0.75
-    //   Low    → 0.5 / 0.5
-    // Name kept as "DynamicDistortionQuality" for ABI/bridging-header
-    // stability; the actual semantic is now broader (applies to every
-    // effect chain, not just waterwaves/foliagesway).  Env var
-    // SCENE_EFFECT_RT_SCALE=<0.25..1.0> overrides the main-ping-pong
-    // scale; SCENE_SHINE_RT_SCALE=<0.25..1.0> overrides the shine
-    // scratch scale when set (debug / power-user precise control).
-    DynamicDistortionQuality dynamicDistortionQuality = DynamicDistortionQuality::Off;
-
-    // Lossy and therefore never enabled implicitly by the general effect
-    // quality tier or auto calibration. Users must opt in separately.
-    MaskBoundaryReconstructionQuality maskBoundaryReconstructionQuality =
-        MaskBoundaryReconstructionQuality::Off;
-
-    // Experimental final-effect ROI: for deferred final effects that write
-    // only a small non-empty region, probe the local RT and restrict later
-    // frames to that bounding box.  Opt-in because sudden mouse/audio-driven
-    // expansion can outrun the previous-frame bounds until the next probe.
-    bool enableDeferredFinalRoi = false;
-
-    // Lossless RT lifetime optimization: allocate per-image ping-pong
-    // intermediate RTs only after the object actually needs material/effect
-    // passes.  Direct-to-scene and skip-material/effects objects never touch
-    // those RTs, so eager allocation wastes memory on complex scenes.
-    bool enableLazyImagePingRts = true;
-
-    // MSAA sample count applied to the final scene framebuffer + puppet
-    // albedo RTs.  1 = off (single-sample).  Must be a power-of-two
-    // supported by the GPU (typically 1/2/4/8).  Higher values smooth
-    // silhouette edges and suppress DXT5 decompression halos on puppet
-    // textures (trunks / leaves on authored silhouettes), matching the
-    // behaviour of the original Wallpaper Engine whose hardware pipeline
-    // runs with MSAA enabled.  Cost: sampleCount× memory for MSAA
-    // render targets and a per-frame resolve pass.
-    int msaaSampleCount = 1;
-
-    // MetalFX Frame Interpolation (experimental, macOS 26+).
-    //
-    // When ON, every second display-link tick is a synthesized
-    // intermediate frame produced by MTLFXFrameInterpolator rather than
-    // a real scene render, halving the GPU cost of rendering at a
-    // given visual fps.  History consists of two display-resolution
-    // color textures plus synthetic depth/motion (the MVP assumes no
-    // per-pixel motion; static scenes look correct, animated scenes
-    // may ghost — documented limitation).
-    //
-    // The UI toggle is hidden entirely when the runtime is < macOS 26
-    // or the current Metal device doesn't advertise support.
-    bool enableFrameInterpolation = false;
-
-    // Experimental shader-domain motion-vector injection for the Temporal
-    // MetalFX path. Kept as an explicit user setting because it is scene-
-    // dependent and can cost extra motion/coverage passes.
-    bool enableShaderMotionInjection = false;
-
-    // Text-layer local supersampling. When enabled, text backing textures and
-    // their local effect RTs are scaled by 1 / effective render scale, then
-    // composited back into the scene at the original layer size.
-    bool enableTextSupersampling = false;
-
-    // Dynamic resolution: when ON, the renderer steers the internal
-    // render scale frame-to-frame to keep GPU time under the target
-    // budget (derived from the effective FPS cap, or 60fps when uncapped), then uses
-    // the MetalFX Spatial scaler to upscale back to native.  Scale is
-    // bounded to [0.6, 1.0] and adjusted in 0.1 steps with hysteresis +
-    // rate limiting so the scaler/RT rebuild stays rare.  Owns the scale
-    // (overrides the manual metalfxScale slider) while active; mutually
-    // exclusive with Frame Interpolation (skipped while FI is active).
-    bool enableDynamicResolution = false;
-
-    // Lossless render-pass optimization: for passes that fully overwrite a
-    // color target without blending or discard, use DontCare instead of Clear
-    // so the driver can skip unnecessary tile initialization work.
-    bool enableLoadActionDontCare = true;
-
-    // Experimental godrays optimization: pair adjacent ray-march samples in
-    // selected light-ray shaders.  This can reduce texture reads, but has a
-    // small measured image delta on long_island, so keep it opt-in.
-    bool enableGodraysSamplePairing = false;
-};
 
 // 最小 MetalRenderer：持有 device/queue/pipeline，并驱动 SceneRenderer。
 class MetalRenderer {
@@ -250,12 +101,16 @@ class MetalRenderer {
   private:
     // Encodes one MTLFXFrameInterpolator pass using the current
     // prev/cur/depth/motion/output textures.  Assumes FI resources
-    // exist (caller must verify fiActive && historyValid).  Consumes
-    // and clears m_fiHistoryResetPending.  Does NOT blit the output
-    // anywhere — the caller decides whether this encode is a visible
-    // interp frame (blit m_fiOutput → drawable) or a warm-up encode
-    // on a real-render tick (discard output).
+    // exist (caller must verify fiActive and a continuous prev/current pair).
+    // Consumes and clears m_fiHistoryResetPending. The first valid pair after
+    // reset is primed with three passes; steady state encodes once per pair.
+    // This method never presents—the chronological scheduler selects either
+    // the generated midpoint or the retained current real color.
     void encodeFrameInterpolation(id<MTLCommandBuffer> cmd);
+    void invalidateTemporalMotionHistory(
+        TemporalHistoryInvalidationReason reason);
+    void traceTemporalMotionPlan(bool temporalActive,
+                                 bool frameInterpolationActive);
 
     bool metalfxAutoRequested() const;
     bool metalfxAutoCalibrationActive() const;
@@ -263,11 +118,18 @@ class MetalRenderer {
     float effectiveMetalFXScale() const;
     std::optional<MetalFXAutoSampleTicket> prepareMetalFXAutoForNextFrame();
     bool metalfxSpatialRouteReady() const;
+    bool metalfxFallbackOutputCompatible(
+        MTLTextureUsage requiredUsage) const;
+    bool ensureMetalFXFallbackOutput(MTLTextureUsage requiredUsage,
+                                     const char* reason);
 
     bool metalfxTemporalRequested() const;
     bool metalfxTemporalHistoryEnabled() const;
     bool shaderMotionInjectionEnabled() const;
     bool shaderMotionAllowTemporalEnabled() const;
+    bool temporalPuppetMotionEnabled() const;
+    bool temporalParticleReactiveEnabled() const;
+    bool temporalParticleMotionEnabled() const;
     float textSupersampleScale() const;
 
     // "效果画质/自动" performs a short, live A/B during the first rendered
@@ -349,49 +211,74 @@ class MetalRenderer {
     id<MTLTexture> m_mfxTemporalMotion = nil;
     id<MTLTexture> m_mfxTemporalReactiveMask = nil;
     id<MTLRenderPipelineState> m_mfxTemporalMvPipeline = nil;
+    id<MTLRenderPipelineState> m_objectMotionPipeline = nil;
+    id<MTLRenderPipelineState> m_objectMotionDepthPipeline = nil;
+    id<MTLRenderPipelineState> m_objectDepthPipeline = nil;
+    id<MTLRenderPipelineState> m_objectDepthReactiveFarPipeline = nil;
     bool m_mfxTemporalReactiveMaskEnabled = false;
     bool m_mfxTemporalHistoryResetPending = false;
-    float m_mfxTemporalLastParallaxX = std::numeric_limits<float>::max();
-    float m_mfxTemporalLastParallaxY = std::numeric_limits<float>::max();
+    std::uint64_t m_mfxDirectOutputUseCount = 0;
+    std::uint64_t m_mfxFallbackOutputUseCount = 0;
+    std::uint64_t m_mfxFallbackOutputAllocationCount = 0;
+    std::uint64_t m_mfxFallbackOutputAllocationFailureCount = 0;
+    double m_mfxFallbackOutputAllocationTotalMs = 0.0;
+    double m_mfxFallbackOutputAllocationMaxMs = 0.0;
+    bool m_mfxFallbackOutputAllocationSuppressed = false;
+
+    // One resolution-independent interval is advanced after every real scene
+    // render. Temporal consumes it in internal pixels and FI consumes the same
+    // interval in display pixels; interpolated display ticks never advance it.
+    TemporalMotionHistory m_temporalMotionHistory;
+    TemporalMotionPlan m_temporalMotionPlan;
+    TemporalJitterSequence m_temporalJitterSequence;
+    TemporalStaticShortcutState m_temporalStaticShortcut;
+    std::atomic_uint64_t m_temporalStaticShortcutExternalRevision{1};
+    std::atomic_bool m_temporalStaticShortcutNeedsFrame{false};
+    std::atomic_uint32_t m_temporalStaticSceneBlockers{0};
+    std::atomic_bool m_temporalStaticSceneClassificationStable{false};
+    std::uint64_t m_temporalStaticShortcutReplayCount = 0;
+    std::uint64_t m_temporalStaticShortcutEntryCount = 0;
+    std::uint64_t m_temporalStaticShortcutExitCount = 0;
+    std::uint32_t m_temporalStaticShortcutLastTraceMask =
+        ~std::uint32_t{0};
+    TemporalObjectMotionHistory m_temporalObjectMotionHistory;
+    TemporalPuppetMotionFrameObservation
+        m_lastPuppetMotionObservation;
+    std::optional<TemporalMotionTraceKey> m_lastTemporalMotionTraceKey;
+    bool m_sceneHasPuppetMotion = false;
+    std::uint32_t m_sceneParticleSystemCount = 0;
+    TemporalTransientSplitPlan m_transientSplitPlan;
+    std::vector<int> m_temporalParticleReactiveIds;
+    std::uint64_t m_lateParticleOverlayDrawCount = 0;
+    std::uint64_t m_lateParticleOverlayFailureCount = 0;
 
     // MetalFX Frame Interpolator resources (optional, macOS 26+).
     //
     // Two-texture ping-pong of display-resolution color.  On a real
-    // frame, the current scene is rendered into m_fiCurColor (either
-    // directly or by blitting m_mfxOutput → m_fiCurColor when Spatial
-    // or Temporal is chained in front).  On an interpolated frame, the
-    // interpolator consumes both prev and current to synthesize the
-    // middle frame into m_fiOutput.  Depth + motion are flat/synthetic
-    // for the zero-motion MVP.
+    // frame, the current scene is rendered into m_fiCurColor. Spatial or
+    // Temporal writes there directly when texture usages are compatible and
+    // retains the intermediate+blit path as a fail-closed fallback. On an
+    // pair-producing real frame, the interpolator consumes both prev and
+    // current to synthesize the middle frame into m_fiOutput. Exact ordinary
+    // quads write painter-rank depth and motion together; unsupported routes
+    // clear depth to far and retain the conservative legacy/zero motion field.
     //
-    // m_fiParity: 0 = next frame is a real render, 1 = next is interp.
-    // Flipped at end of each drawFrame().
-    // m_fiHistoryValid: false until two consecutive real frames have
-    // filled prev and cur — prevents feeding the interpolator with
-    // undefined prev on the very first frame or after a rebuild.
+    // The schedule presents colors chronologically as
+    // A, midpoint(A,B), B, midpoint(B,C), C. A render+FI tick is followed by
+    // one retained-current presentation tick; FI-only ticks never advance the
+    // scene, object-motion or physics state.
     id  m_mfxFrameInterpolator = nil; // id<MTLFXFrameInterpolator>
     id<MTLTexture> m_fiPrevColor = nil;
     id<MTLTexture> m_fiCurColor  = nil;
-    id<MTLTexture> m_fiDepth     = nil;  // flat synthetic depth
-    id<MTLTexture> m_fiMotion    = nil;  // all-zero motion
+    id<MTLTexture> m_fiDepth     = nil;  // normalized non-reversed depth
+    id<MTLTexture> m_fiMotion    = nil;  // shared/renderer-authored motion
     id<MTLTexture> m_fiOutput    = nil;
-    uint8_t m_fiParity = 0;
-    bool    m_fiHistoryValid = false;
-
-    // Two most recent real-frame wall-clock times.  The FI deltaTime is
-    // defined as "time between current and previous frame" (per Apple
-    // docs), i.e. the gap between the two real frames that prev/cur
-    // were rendered at — NOT the gap between "last real frame and
-    // current tick."  Using the latter feeds FI a deltaTime that
-    // shrinks as interp frames approach the next real tick, which
-    // distorts any time-based heuristics inside the interpolator.
-    double  m_fiPrevRealFrameTime = -1.0;
-    double  m_fiCurRealFrameTime  = -1.0;
+    FrameInterpolationSchedule m_fiSchedule;
 
     // Set true whenever the scene context changes in a way that should
     // invalidate the interpolator's internal history (wallpaper switch,
-    // resize, toggle-on, puppet reload, etc.).  Consumed on the next
-    // interp encode, which sets shouldResetHistory = YES, then cleared.
+    // resize, toggle-on, puppet reload, etc.). Consumed by the first priming
+    // encode for the next continuous color pair.
     bool    m_fiHistoryResetPending = false;
 
     // Frame-class counters for the SCENE_FI_HUD=1 diagnostic.  The
@@ -400,26 +287,25 @@ class MetalRenderer {
     // 1:1 ratio (and, by extension, that GPU render load is ~halved).
     uint32_t m_fiRealFrameCount   = 0;
     uint32_t m_fiInterpFrameCount = 0;
+    std::uint64_t m_fiMotionBridgeBlitCount = 0;
+    std::uint64_t m_fiMotionBridgeScaleCount = 0;
+    std::uint64_t m_fiTemporalGuideReuseCount = 0;
+    std::uint64_t m_fiMotionBridgeFailureCount = 0;
+    // A runtime bridge failure is fail-closed for the current display-resource
+    // epoch.  Resize/toggle/resource rebuild creates fresh textures and clears
+    // suppression, allowing a clean retry without a per-frame failure loop.
+    bool m_fiMotionBridgeSuppressed = false;
+    // Particle motion proof is intentionally hysteretic: a scene must first
+    // satisfy the stricter admission bound, while a small transient rise in
+    // birth/trail fallback does not immediately tear down an active FI pair.
+    // Hard proof/resource failures still clear the latch in the same frame.
+    FrameInterpolationParticleMotionAdmission
+        m_fiParticleMotionAdmission;
+    // macOS 26 MetalFX can specialize FI for a Temporal scaler. In that mode
+    // FI consumes the scaler's internal-resolution depth/motion guides
+    // directly instead of rebuilding a display-resolution motion texture.
+    bool m_fiUsesTemporalScaler = false;
     double   m_fiHudLastLogTime   = -1.0;
-
-    // Phase 2.2 scaffolding: last frame's scene parallax displacement
-    // (in ortho units), used to compute a global screen-space motion
-    // vector per real-tick.  The delta
-    //   (currentParallax - lastParallax) → scaled to display pixels
-    // is written to m_fiMotion so FI has something non-zero to
-    // interpolate against.  It's a crude approximation — every pixel
-    // gets the same motion, regardless of object depth or local
-    // animation — but it's the minimum signal needed to unblock
-    // continuous-stream FI and verify the wiring end-to-end.  Phase
-    // 2.3+ replaces this with per-object motion from a dedicated
-    // motion-render pass.
-    //
-    // Sentinel: the x == FLT_MAX special value means "uninitialised —
-    // seed to current on next use so first-tick delta is zero."
-    // Reset to sentinel on any FI resource rebuild (resize / toggle /
-    // scene switch).
-    float m_fiLastParallaxX = std::numeric_limits<float>::max();
-    float m_fiLastParallaxY = std::numeric_limits<float>::max();
 
     // Per-object motion-vector pass pipeline.  Built at FI init.
     // Vertex shader: fullscreen triangle (covers viewport).
@@ -455,6 +341,13 @@ class MetalRenderer {
     // MetalRenderer's lifetime.
     std::shared_ptr<GpuTimingAccumulator> m_gpuTimingAccumulator;
     double m_gpuTimingLastLogTime = -1.0;
+
+    // Default-off present-chain capture used by the bounded headless GUI
+    // harness. It indexes committed drawables per renderer so a requested
+    // real/interpolated sequence can be exported without changing cadence or
+    // retaining a steady-state readback texture.
+    std::uint64_t m_presentFrameIndex = 0;
+    std::uint32_t m_presentDumpCaptured = 0;
 
     // Phase 3.3 — programmatic MTLCapture.  SCENE_PROFILE_CAPTURE=<path>
     // starts capture on the first drawFrame after construction, runs

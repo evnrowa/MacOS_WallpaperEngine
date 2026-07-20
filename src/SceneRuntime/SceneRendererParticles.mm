@@ -15,6 +15,8 @@
 #include "ParticleMotionPlan.h"
 #include "ParticleRopeTrail.h"
 #include "ParticleSimulation.h"
+#include "LayerEvaluator.h"
+#include "SceneCameraMatrices.h"
 #include "SceneScriptPreparedBindings.h"
 
 #include "WallpaperEngine/Logging/Log.h"
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <limits>
 #include <optional>
 #include <vector>
 #include <unordered_map>
@@ -57,6 +60,65 @@ struct ParticleVertex {
     float texCoordC2[2];     // rotation.xy
 };
 static_assert(sizeof(ParticleVertex) == sizeof(float) * 17, "ParticleVertex must be tightly packed");
+
+static std::uint64_t particleTemporalMotionKey(std::uint64_t domain,
+                                               std::uint64_t owner,
+                                               std::uint64_t spawnSeed) {
+    std::uint64_t hash = 1469598103934665603ull;
+    const std::uint64_t values[3] = {domain, owner, spawnSeed};
+    for (const std::uint64_t value : values) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static bool particleProjectionDiffersOnlyByXYTranslation(
+    const glm::mat4& previous,
+    const glm::mat4& current) {
+    constexpr float kEpsilon = 1.0e-5f;
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < 4; ++row) {
+            // Translation in clip X/Y is the only matrix-domain change for
+            // which a center vector is exact over the complete sprite quad.
+            if (column == 3 && (row == 0 || row == 1)) continue;
+            if (std::abs(previous[column][row] - current[column][row]) >
+                kEpsilon) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static std::optional<vector_float2> particleCenterMotionPixels(
+    const glm::mat4& previousMvp,
+    const glm::mat4& currentMvp,
+    const glm::vec3& previousPosition,
+    const glm::vec3& currentPosition,
+    const glm::vec2& resolution) {
+    const glm::vec4 previousClip =
+        previousMvp * glm::vec4(previousPosition, 1.0f);
+    const glm::vec4 currentClip =
+        currentMvp * glm::vec4(currentPosition, 1.0f);
+    if (!std::isfinite(previousClip.x) || !std::isfinite(previousClip.y) ||
+        !std::isfinite(previousClip.w) || !std::isfinite(currentClip.x) ||
+        !std::isfinite(currentClip.y) || !std::isfinite(currentClip.w) ||
+        std::abs(previousClip.w) <= 1.0e-6f ||
+        std::abs(currentClip.w) <= 1.0e-6f) {
+        return std::nullopt;
+    }
+    const glm::vec2 previousNdc =
+        glm::vec2(previousClip) / previousClip.w;
+    const glm::vec2 currentNdc =
+        glm::vec2(currentClip) / currentClip.w;
+    const glm::vec2 motion =
+        (previousNdc - currentNdc) * (0.5f * resolution);
+    if (!std::isfinite(motion.x) || !std::isfinite(motion.y)) {
+        return std::nullopt;
+    }
+    return vector_float2{motion.x, motion.y};
+}
 
 static const std::string kGenericParticleShader = "genericparticle";
 static const std::string kGenericRopeParticleShader = "genericropeparticle";
@@ -575,7 +637,116 @@ struct ParticleRenderState {
     bool dbgParticles = false;
     bool forceBurst = false;
     bool doParticleLogThisFrame = false;
+    bool particleEncoderReactiveMrt = false;
 };
+
+static id<MTLTexture> makeTemporalParticleReactiveMask(
+    id<MTLDevice> device,
+    NSUInteger width,
+    NSUInteger height,
+    NSString* label) {
+    if (!device || width == 0 || height == 0) return nil;
+    MTLTextureDescriptor* descriptor =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+                                  MTLPixelFormatR8Unorm
+                                                      width:width
+                                                     height:height
+                                                  mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
+    texture.label = label;
+    return texture;
+}
+
+static id<MTLRenderPipelineState> makeTemporalParticleReactiveUnionPipeline(
+    id<MTLDevice> device) {
+    if (!device) return nil;
+    static NSString* const source = @R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct ParticleReactiveUnionVertexOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex ParticleReactiveUnionVertexOut particle_reactive_union_vs(
+    uint vertexId [[vertex_id]]) {
+    const float2 positions[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0),
+    };
+    ParticleReactiveUnionVertexOut out;
+    const float2 p = positions[vertexId];
+    out.position = float4(p, 0.0, 1.0);
+    out.uv = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+
+fragment float4 particle_reactive_union_fs(
+    ParticleReactiveUnionVertexOut in [[stage_in]],
+    texture2d<float, access::sample> currentMask [[texture(0)]],
+    texture2d<float, access::sample> previousMask [[texture(1)]],
+    constant uint2& validity [[buffer(0)]]) {
+    constexpr sampler nearestSampler(coord::normalized,
+                                     address::clamp_to_edge,
+                                     filter::nearest);
+    const float current = validity.x != 0
+        ? currentMask.sample(nearestSampler, in.uv).r
+        : 0.0;
+    const float previous = validity.y != 0
+        ? previousMask.sample(nearestSampler, in.uv).r
+        : 0.0;
+    return float4(max(current, previous), 0.0, 0.0, 1.0);
+}
+)MSL";
+
+    NSError* libraryError = nil;
+    id<MTLLibrary> library =
+        [device newLibraryWithSource:source options:nil error:&libraryError];
+    if (!library) {
+        sLog.exception("[TemporalParticleReactive] library compile failed: ",
+                       libraryError
+                           ? [[libraryError localizedDescription] UTF8String]
+                           : "unknown");
+        return nil;
+    }
+
+    MTLRenderPipelineDescriptor* descriptor =
+        [[MTLRenderPipelineDescriptor alloc] init];
+    descriptor.label = @"temporal_particle_reactive_union";
+    descriptor.vertexFunction =
+        [library newFunctionWithName:@"particle_reactive_union_vs"];
+    descriptor.fragmentFunction =
+        [library newFunctionWithName:@"particle_reactive_union_fs"];
+    MTLRenderPipelineColorAttachmentDescriptor* color =
+        descriptor.colorAttachments[0];
+    color.pixelFormat = MTLPixelFormatR8Unorm;
+    color.writeMask = MTLColorWriteMaskRed;
+    // Preserve any shader-domain reactive guidance already present in the
+    // central target while adding current/previous particle footprints.
+    color.blendingEnabled = YES;
+    color.rgbBlendOperation = MTLBlendOperationMax;
+    color.alphaBlendOperation = MTLBlendOperationMax;
+    color.sourceRGBBlendFactor = MTLBlendFactorOne;
+    color.destinationRGBBlendFactor = MTLBlendFactorOne;
+    color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+
+    NSError* pipelineError = nil;
+    id<MTLRenderPipelineState> pipeline =
+        [device newRenderPipelineStateWithDescriptor:descriptor
+                                               error:&pipelineError];
+    if (!pipeline) {
+        sLog.exception("[TemporalParticleReactive] pipeline compile failed: ",
+                       pipelineError
+                           ? [[pipelineError localizedDescription] UTF8String]
+                           : "unknown");
+    }
+    return pipeline;
+}
 
 // Opaque state for SceneRenderer::interleavedParticles{Begin,FlushUpTo,End}.
 // Holds the persistent ParticleRenderState + a sorted lookup of particles
@@ -599,6 +770,398 @@ void SceneRenderer::InterleavedParticleStateDeleter::operator()(InterleavedParti
     delete p;
 }
 
+void SceneRenderer::beginTemporalParticleReactiveFrame(
+    RenderFrameContext& ctx) {
+    auto& observation = m_lastFrameTemporalParticleReactiveObservation;
+    auto& motionObservation =
+        m_lastFrameTemporalParticleMotionObservation;
+    observation = {};
+    motionObservation = {};
+    m_particleReactiveLastCurrentIndex = -1;
+    m_particleReactiveLastPreviousIndex = -1;
+    if (ctx.temporalParticleReactiveIds.empty()) {
+        // A disabled or temporarily inadmissible provider must not leave a
+        // footprint that can be mistaken for the immediately previous real
+        // frame when the feature becomes admissible again.
+        m_particleReactivePreviousIndex = -1;
+        m_particleReactivePreviousHasCoverage = false;
+        return;
+    }
+
+    observation.requested = true;
+    observation.candidateSystems = static_cast<std::uint32_t>(std::min<size_t>(
+        ctx.temporalParticleReactiveIds.size(),
+        std::numeric_limits<std::uint32_t>::max()));
+    ctx.temporalParticleMotionRequested =
+        envFlag("SCENE_FI_PARTICLE_MOTION", false);
+    motionObservation.requested =
+        ctx.temporalParticleMotionRequested;
+    motionObservation.candidateSystems = observation.candidateSystems;
+
+    id<MTLTexture> centralMask = ctx.temporalReactiveMaskTexture;
+    id<MTLTexture> motion = ctx.temporalMotionTexture;
+    id<MTLTexture> color = ctx.full;
+    const bool compatible =
+        centralMask && motion && color && m_we &&
+        centralMask.pixelFormat == MTLPixelFormatR8Unorm &&
+        motion.pixelFormat == MTLPixelFormatRG16Float &&
+        centralMask.sampleCount == 1 && motion.sampleCount == 1 &&
+        color.sampleCount == 1 &&
+        centralMask.width == color.width &&
+        centralMask.height == color.height &&
+        motion.width == color.width && motion.height == color.height &&
+        (centralMask.usage & MTLTextureUsageRenderTarget) != 0 &&
+        (motion.usage & MTLTextureUsageRenderTarget) != 0;
+    if (!compatible) {
+        m_particleReactivePreviousIndex = -1;
+        m_particleReactivePreviousHasCoverage = false;
+        return;
+    }
+
+    const auto textureMatches = [&](id<MTLTexture> texture) {
+        return texture && texture.width == centralMask.width &&
+               texture.height == centralMask.height &&
+               texture.pixelFormat == MTLPixelFormatR8Unorm &&
+               texture.sampleCount == 1;
+    };
+    if (!textureMatches(m_particleReactiveMasks[0]) ||
+        !textureMatches(m_particleReactiveMasks[1])) {
+        m_particleReactiveMasks[0] = makeTemporalParticleReactiveMask(
+            m_device,
+            centralMask.width,
+            centralMask.height,
+            @"temporal_particle_reactive_0");
+        m_particleReactiveMasks[1] = makeTemporalParticleReactiveMask(
+            m_device,
+            centralMask.width,
+            centralMask.height,
+            @"temporal_particle_reactive_1");
+        m_particleReactivePreviousIndex = -1;
+        m_particleReactivePreviousHasCoverage = false;
+    }
+    if (!m_particleReactiveMasks[0] || !m_particleReactiveMasks[1]) {
+        m_particleReactiveMasks = {nil, nil};
+        m_particleReactivePreviousIndex = -1;
+        m_particleReactivePreviousHasCoverage = false;
+        return;
+    }
+    if (!m_particleReactiveUnionPipeline) {
+        m_particleReactiveUnionPipeline =
+            makeTemporalParticleReactiveUnionPipeline(m_device);
+    }
+    if (!m_particleReactiveUnionPipeline) {
+        m_particleReactivePreviousIndex = -1;
+        m_particleReactivePreviousHasCoverage = false;
+        return;
+    }
+
+    const int currentIndex =
+        m_particleReactivePreviousIndex == 0 ? 1 : 0;
+    id<MTLTexture> currentMask = m_particleReactiveMasks[currentIndex];
+    ctx.temporalParticleReactiveCurrentMask = currentMask;
+    ctx.temporalParticleReactiveResourcesReady = true;
+    observation.resourcesReady = true;
+    ctx.temporalParticleMotionResourcesReady =
+        ctx.temporalParticleMotionRequested && m_we != nullptr;
+    motionObservation.resourcesReady =
+        ctx.temporalParticleMotionResourcesReady;
+
+    // Only visible systems must reach the draw dispatcher this frame. An
+    // invisible transition is represented by an empty current mask plus the
+    // retained previous mask, which is precisely the one-frame death footprint
+    // required by Temporal history rejection.
+    if (ctx.scene && ctx.transformResolver) {
+        for (const auto& particle : ctx.scene->particles) {
+            if (!std::binary_search(ctx.temporalParticleReactiveIds.begin(),
+                                    ctx.temporalParticleReactiveIds.end(),
+                                    particle.id)) {
+                continue;
+            }
+            if (ctx.transformResolver->resolveParticleVisible(particle)) {
+                ctx.temporalParticleReactiveVisibleIds.insert(particle.id);
+            }
+        }
+    }
+
+    if (ctx.temporalParticleMotionRequested) {
+        // A system that disappeared since the immediately previous real
+        // render contributes death residuals. Drop its sparse state now so a
+        // later visibility transition cannot reuse stale identities.
+        for (const int id : ctx.temporalParticleReactiveIds) {
+            if (ctx.temporalParticleReactiveVisibleIds.count(id) != 0) {
+                continue;
+            }
+            auto state = m_particleSystems.find(id);
+            if (state == m_particleSystems.end()) continue;
+            auto& sys = state->second;
+            if (sys.temporalMotionSnapshotFrame != UINT64_MAX &&
+                sys.temporalMotionSnapshotFrame + 1u == ctx.frameIndex) {
+                ctx.temporalParticleMotionDeathQuads +=
+                    sys.previousTemporalMotionSnapshots.size();
+            }
+            sys.previousTemporalMotionSnapshots.clear();
+            sys.currentTemporalMotionSnapshots.clear();
+            sys.temporalMotionPreviousMvpValid = false;
+            sys.temporalMotionSnapshotFrame = UINT64_MAX;
+        }
+    }
+}
+
+void SceneRenderer::finalizeTemporalParticleReactiveFrame(
+    RenderFrameContext& ctx) {
+    auto& observation = m_lastFrameTemporalParticleReactiveObservation;
+    if (!observation.requested) return;
+
+    observation.resourcesReady =
+        ctx.temporalParticleReactiveResourcesReady;
+    observation.visibleSystems = static_cast<std::uint32_t>(std::min<size_t>(
+        ctx.temporalParticleReactiveVisibleIds.size(),
+        std::numeric_limits<std::uint32_t>::max()));
+    std::uint32_t visitedVisible = 0;
+    for (const int id : ctx.temporalParticleReactiveVisibleIds) {
+        if (ctx.temporalParticleReactiveVisitedIds.count(id) != 0) {
+            ++visitedVisible;
+        }
+    }
+    observation.visitedVisibleSystems = visitedVisible;
+    observation.encodedSystems = static_cast<std::uint32_t>(std::min<size_t>(
+        ctx.temporalParticleReactiveEncodedIds.size(),
+        std::numeric_limits<std::uint32_t>::max()));
+    observation.noDrawSystems = static_cast<std::uint32_t>(std::min<size_t>(
+        ctx.temporalParticleReactiveNoDrawIds.size(),
+        std::numeric_limits<std::uint32_t>::max()));
+    observation.shaderUnsupported =
+        ctx.temporalParticleReactiveShaderUnsupported;
+
+    const bool routingComplete =
+        visitedVisible == observation.visibleSystems;
+
+    if (ctx.temporalParticleMotionRequested) {
+        // Visible systems can legitimately return before allocating/drawing
+        // (paused-before-first-play, zero effective count, delayed source).
+        // If they owned sparse quads in the immediately previous real frame,
+        // account for those deaths and invalidate the state here.
+        for (const int id : ctx.temporalParticleReactiveNoDrawIds) {
+            auto state = m_particleSystems.find(id);
+            if (state == m_particleSystems.end()) continue;
+            auto& sys = state->second;
+            if (sys.temporalMotionSnapshotFrame != UINT64_MAX &&
+                sys.temporalMotionSnapshotFrame + 1u == ctx.frameIndex) {
+                ctx.temporalParticleMotionDeathQuads +=
+                    sys.previousTemporalMotionSnapshots.size();
+                sys.previousTemporalMotionSnapshots.clear();
+                sys.currentTemporalMotionSnapshots.clear();
+                sys.temporalMotionPreviousMvpValid = false;
+                sys.temporalMotionSnapshotFrame = UINT64_MAX;
+            }
+        }
+    }
+
+    auto& motionObservation =
+        m_lastFrameTemporalParticleMotionObservation;
+    motionObservation.requested =
+        ctx.temporalParticleMotionRequested;
+    motionObservation.resourcesReady =
+        ctx.temporalParticleMotionResourcesReady;
+    motionObservation.candidateSystems = observation.candidateSystems;
+    motionObservation.visibleSystems = observation.visibleSystems;
+    motionObservation.visitedVisibleSystems =
+        observation.visitedVisibleSystems;
+    motionObservation.encodedSystems =
+        static_cast<std::uint32_t>(std::min<size_t>(
+            ctx.temporalParticleMotionEncodedIds.size(),
+            std::numeric_limits<std::uint32_t>::max()));
+    motionObservation.noDrawSystems = observation.noDrawSystems;
+    motionObservation.currentQuads =
+        ctx.temporalParticleMotionCurrentQuads;
+    motionObservation.exactQuads =
+        ctx.temporalParticleMotionExactQuads;
+    motionObservation.fallbackQuads =
+        ctx.temporalParticleMotionFallbackQuads;
+    motionObservation.deathQuads =
+        ctx.temporalParticleMotionDeathQuads;
+    motionObservation.uploadedVertexBytes =
+        ctx.temporalParticleMotionUploadedVertexBytes;
+    if (ctx.temporalParticleMotionRequested) {
+        for (const int id : ctx.temporalParticleReactiveIds) {
+            const auto state = m_particleSystems.find(id);
+            if (state == m_particleSystems.end()) continue;
+            const auto& sys = state->second;
+            if (sys.temporalMotionBuffer) {
+                motionObservation.residentVertexBufferBytes +=
+                    static_cast<std::uint64_t>(
+                        sys.temporalMotionBuffer.length);
+            }
+            motionObservation.retainedSnapshotEntries +=
+                static_cast<std::uint64_t>(
+                    sys.previousTemporalMotionSnapshots.size());
+        }
+    }
+    motionObservation.shaderUnsupported =
+        ctx.temporalParticleMotionShaderUnsupported;
+
+    bool motionRoutingComplete = true;
+    if (ctx.temporalParticleMotionRequested) {
+        for (const int id : ctx.temporalParticleReactiveVisitedIds) {
+            const bool encoded =
+                ctx.temporalParticleMotionEncodedIds.count(id) != 0;
+            const bool noDraw =
+                ctx.temporalParticleReactiveNoDrawIds.count(id) != 0;
+            if (!encoded && !noDraw) {
+                motionRoutingComplete = false;
+                break;
+            }
+        }
+    }
+    motionObservation.complete =
+        motionObservation.requested &&
+        motionObservation.resourcesReady && routingComplete &&
+        motionRoutingComplete && !motionObservation.shaderUnsupported;
+
+    observation.complete = observation.resourcesReady && routingComplete &&
+                           !observation.shaderUnsupported;
+    if (!observation.complete) {
+        // Do not carry an incomplete footprint into a later otherwise-valid
+        // frame. MetalRenderer will perform the conservative full reset for
+        // this interval and the next successful frame starts a fresh seed.
+        m_particleReactivePreviousIndex = -1;
+        m_particleReactivePreviousHasCoverage = false;
+    } else {
+        int currentIndex = -1;
+        if (ctx.temporalParticleReactiveCurrentMask ==
+            m_particleReactiveMasks[0]) {
+            currentIndex = 0;
+        } else if (ctx.temporalParticleReactiveCurrentMask ==
+                   m_particleReactiveMasks[1]) {
+            currentIndex = 1;
+        }
+        id<MTLTexture> centralMask = ctx.temporalReactiveMaskTexture;
+        if (currentIndex < 0 || !centralMask ||
+            !m_particleReactiveUnionPipeline) {
+            observation.complete = false;
+            m_particleReactivePreviousIndex = -1;
+            m_particleReactivePreviousHasCoverage = false;
+        } else {
+            const bool currentHasCoverage =
+                !ctx.temporalParticleReactiveEncodedIds.empty();
+            const bool previousHasCoverage =
+                m_particleReactivePreviousIndex >= 0 &&
+                m_particleReactivePreviousHasCoverage;
+            m_particleReactiveLastCurrentIndex =
+                currentHasCoverage ? currentIndex : -1;
+            m_particleReactiveLastPreviousIndex =
+                previousHasCoverage
+                    ? m_particleReactivePreviousIndex
+                    : -1;
+
+            // A quiescent interval has no local footprint to contribute. The
+            // host already cleared the central reactive target, so avoid both
+            // a standalone clear and a fullscreen union pass.
+            if (!currentHasCoverage && !previousHasCoverage) {
+                m_particleReactivePreviousIndex = currentIndex;
+                m_particleReactivePreviousHasCoverage = false;
+            } else {
+                endSceneEncoderCtx(ctx,
+                                   EncoderBreakReason::SubsystemBoundary);
+                id<MTLTexture> previousMask = previousHasCoverage
+                    ? m_particleReactiveMasks[
+                          m_particleReactivePreviousIndex]
+                    : ctx.temporalParticleReactiveCurrentMask;
+                id<MTLTexture> currentMask = currentHasCoverage
+                    ? ctx.temporalParticleReactiveCurrentMask
+                    : previousMask;
+                MTLRenderPassDescriptor* unionPass =
+                    [MTLRenderPassDescriptor renderPassDescriptor];
+                unionPass.colorAttachments[0].texture = centralMask;
+                unionPass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                unionPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> unionEncoder =
+                    [ctx.cmd renderCommandEncoderWithDescriptor:unionPass];
+                if (!unionEncoder) {
+                    observation.complete = false;
+                    m_particleReactivePreviousIndex = -1;
+                    m_particleReactivePreviousHasCoverage = false;
+                    m_particleReactiveLastCurrentIndex = -1;
+                    m_particleReactiveLastPreviousIndex = -1;
+                } else {
+                    unionEncoder.label = @"temporal_particle_reactive_union";
+                    ctx.frameStats.renderEncoders++;
+                    ctx.frameStats.otherEncoders++;
+                    ctx.encoderBoundaryStats.noteStandaloneOpen(
+                        StandaloneEncoderSource::Particle);
+                    ctx.encoderBoundaryStats.noteLegacyStandalone(
+                        StandaloneEncoderSource::Particle);
+                    [unionEncoder setRenderPipelineState:
+                                      m_particleReactiveUnionPipeline];
+                    [unionEncoder setFragmentTexture:currentMask atIndex:0];
+                    [unionEncoder setFragmentTexture:previousMask atIndex:1];
+                    const std::uint32_t validity[2] = {
+                        currentHasCoverage ? 1u : 0u,
+                        previousHasCoverage ? 1u : 0u,
+                    };
+                    [unionEncoder setFragmentBytes:validity
+                                            length:sizeof(validity)
+                                           atIndex:0];
+                    [unionEncoder drawPrimitives:MTLPrimitiveTypeTriangle
+                                      vertexStart:0
+                                      vertexCount:3];
+                    [unionEncoder endEncoding];
+                    ctx.encoderBoundaryStats.noteStandaloneClose(
+                        StandaloneEncoderSource::Particle);
+                    m_particleReactivePreviousIndex = currentIndex;
+                    m_particleReactivePreviousHasCoverage =
+                        currentHasCoverage;
+                }
+            }
+        }
+    }
+
+    if (envFlag("SCENE_TEMPORAL_PARTICLE_REACTIVE_TRACE", false)) {
+        sLog.out("[TemporalParticleReactive] frame=", ctx.frameIndex,
+                 " requested=", observation.requested ? 1 : 0,
+                 " resources=", observation.resourcesReady ? 1 : 0,
+                 " complete=", observation.complete ? 1 : 0,
+                 " candidates=", observation.candidateSystems,
+                 " visible=", observation.visibleSystems,
+                 " visitedVisible=", observation.visitedVisibleSystems,
+                 " encoded=", observation.encodedSystems,
+                 " noDraw=", observation.noDrawSystems,
+                 " shaderUnsupported=",
+                 observation.shaderUnsupported ? 1 : 0,
+                 " previousIndex=", m_particleReactivePreviousIndex,
+                 " previousCoverage=",
+                 m_particleReactivePreviousHasCoverage ? 1 : 0);
+    }
+    if (envFlag("SCENE_FI_PARTICLE_MOTION_TRACE", false)) {
+        sLog.out("[TemporalParticleMotion] frame=", ctx.frameIndex,
+                 " requested=", motionObservation.requested ? 1 : 0,
+                 " resources=", motionObservation.resourcesReady ? 1 : 0,
+                 " complete=", motionObservation.complete ? 1 : 0,
+                 " candidates=", motionObservation.candidateSystems,
+                 " visible=", motionObservation.visibleSystems,
+                 " visitedVisible=",
+                 motionObservation.visitedVisibleSystems,
+                 " encoded=", motionObservation.encodedSystems,
+                 " noDraw=", motionObservation.noDrawSystems,
+                 " currentQuads=", motionObservation.currentQuads,
+                 " exactQuads=", motionObservation.exactQuads,
+                 " fallbackQuads=", motionObservation.fallbackQuads,
+                 " deathQuads=", motionObservation.deathQuads,
+                 " uploadedVertexBytes=",
+                 motionObservation.uploadedVertexBytes,
+                 " residentVertexBufferBytes=",
+                 motionObservation.residentVertexBufferBytes,
+                 " retainedSnapshotEntries=",
+                 motionObservation.retainedSnapshotEntries,
+                 " fallbackFraction=",
+                 motionObservation.fallbackFraction(),
+                 " representable=",
+                 motionObservation.representable() ? 1 : 0,
+                 " shaderUnsupported=",
+                 motionObservation.shaderUnsupported ? 1 : 0);
+    }
+}
+
 SceneRenderer::InterleavedParticleStatePtr
 SceneRenderer::interleavedParticlesBegin(RenderFrameContext& ctx) {
     InterleavedParticleStatePtr state(new InterleavedParticleState(), InterleavedParticleStateDeleter{});
@@ -615,6 +1178,11 @@ SceneRenderer::interleavedParticlesBegin(RenderFrameContext& ctx) {
     }();
     state->prs.doParticleLogThisFrame = kForceDbg && state->prs.dbgParticles;
     for (const auto& pobj : ctx.scene->particles) {
+        const bool routedToLateOverlay = std::binary_search(
+            ctx.lateParticleOverlayIds.begin(),
+            ctx.lateParticleOverlayIds.end(),
+            pobj.id);
+        if (routedToLateOverlay != ctx.lateParticleOverlayPass) continue;
         const bool visible = ctx.transformResolver
                                  ? ctx.transformResolver->resolveParticleVisible(pobj)
                                  : boolFromSetting(pobj.visible).value_or(true);
@@ -653,6 +1221,7 @@ void SceneRenderer::interleavedParticlesEnd(RenderFrameContext& ctx,
         state.prs.particleEnc = nil;
         state.prs.particleEncOwnsTrackedSceneEncoder = false;
         state.prs.particleEncOwnsStandaloneEncoder = false;
+        state.prs.particleEncoderReactiveMrt = false;
         state.prs.particleBindings.reset();
     }
 }
@@ -680,6 +1249,25 @@ void SceneRenderer::renderSingleParticleObject(
     auto& sceneEncDst = ctx.sceneEncDst;
     auto& sceneBindings = ctx.sceneBindings;
     const float dtSeconds = ctx.dtSeconds;
+    const int particleSystemId = pobj.id;
+    const bool particleReactiveRequestedForObject =
+        ctx.temporalParticleReactiveResourcesReady &&
+        std::binary_search(ctx.temporalParticleReactiveIds.begin(),
+                           ctx.temporalParticleReactiveIds.end(),
+                           particleSystemId);
+    const bool particleMotionRequestedForObject =
+        particleReactiveRequestedForObject &&
+        ctx.temporalParticleMotionRequested &&
+        ctx.temporalParticleMotionResourcesReady;
+    if (particleReactiveRequestedForObject) {
+        ctx.temporalParticleReactiveVisitedIds.insert(particleSystemId);
+        // Remains in this set for all legitimate empty/no-fragment paths and
+        // is removed only after a reactive-capable draw is encoded.
+        ctx.temporalParticleReactiveNoDrawIds.insert(particleSystemId);
+        if (!m_we) {
+            ctx.temporalParticleReactiveShaderUnsupported = true;
+        }
+    }
 
     // DEBUG: SCENE_ONLY_PARTICLE_NAME — render only particle objects whose
     // name contains substr.  SCENE_SKIP_PARTICLE_NAME — skip those.
@@ -752,6 +1340,8 @@ void SceneRenderer::renderSingleParticleObject(
     auto& lastParticleVertexBufferIndex = prs.lastParticleVertexBufferIndex;
     auto& lastParticleUniformValid = prs.lastParticleUniformValid;
     auto& lastParticleUniform = prs.lastParticleUniform;
+    auto& particleEncoderReactiveMrt =
+        prs.particleEncoderReactiveMrt;
     const auto& resolution = prs.resolution;
     const bool dbgParticles = prs.dbgParticles;
     const bool forceBurst = prs.forceBurst;
@@ -1038,6 +1628,8 @@ void SceneRenderer::renderSingleParticleObject(
         : 0.0f;
 
     const bool useWEParticles = (m_we != nullptr);
+    const bool particleReactiveMrt =
+        particleReactiveRequestedForObject && useWEParticles;
     // Keep non-WE particle fallback aligned with the WE particle path:
     // particles are simulated in scene XY and projected by the same direct
     // orthographic transform used by centeredToUV().
@@ -1051,7 +1643,9 @@ void SceneRenderer::renderSingleParticleObject(
     // uniform-frame cache. Keep this legacy copy only for the non-WE fallback
     // and the vertex-dump diagnostic that reads it before encoding.
     const bool needsParticleCpuMatrices =
-        !kLazyParticleCpuMatrices || !useWEParticles || ::getenv("SCENE_PARTICLE_VERTEX_DUMP");
+        !kLazyParticleCpuMatrices || !useWEParticles ||
+        particleMotionRequestedForObject ||
+        ::getenv("SCENE_PARTICLE_VERTEX_DUMP");
     std::optional<ParticleProjectionFrame> particleProjectionFrame;
     if (needsParticleCpuMatrices) {
         particleProjectionFrame.emplace(makeParticleProjectionFrame());
@@ -2694,12 +3288,22 @@ void SceneRenderer::renderSingleParticleObject(
         NSUInteger vertexCount = 0;
         bool useTrail = false;
     };
+    struct SparseMotionCandidate {
+        size_t vertexStart = 0;
+        std::uint64_t key = 0;
+        ParticleSystemState::TemporalMotionSnapshot snapshot;
+    };
     static thread_local std::vector<ParticleInstanceGPU> instances;
     static thread_local std::vector<ParticleVertex> vertices;
+    static thread_local std::vector<vector_float2> particleMotions;
+    static thread_local std::vector<SparseMotionCandidate>
+        sparseMotionCandidates;
     static thread_local std::vector<SpriteDrawBatch> spriteBatches;
     static thread_local std::vector<ParticleRopeVertex> ropeVertices;
     instances.clear();
     vertices.clear();
+    particleMotions.clear();
+    sparseMotionCandidates.clear();
     spriteBatches.clear();
     ropeVertices.clear();
     if (useWEParticles && !useRopeShader) {
@@ -2968,7 +3572,8 @@ void SceneRenderer::renderSingleParticleObject(
                                 const vector_float4& col,
                                 float quadSizeHalf,
                                 const vector_float3& particleVel,
-                                float quadFrameNorm) {
+                                float quadFrameNorm,
+                                std::uint64_t temporalMotionKey) {
         const size_t base = vertices.size();
         vertices.resize(base + 6u);
         auto write = [&](size_t index, uint8_t corner) {
@@ -3000,11 +3605,21 @@ void SceneRenderer::renderSingleParticleObject(
         };
         static constexpr uint8_t kTriangleCorners[6] = {0, 1, 2, 0, 2, 3};
         for (size_t i = 0; i < 6; ++i) write(i, kTriangleCorners[i]);
+        if (particleMotionRequestedForObject) {
+            sparseMotionCandidates.push_back({
+                base,
+                temporalMotionKey,
+                ParticleSystemState::TemporalMotionSnapshot{
+                    localPos, rot, quadSizeHalf},
+            });
+        }
     };
     spParticleBuildDetail.reset();
     spParticleBuildDetail.emplace(signpostProfile, "particle.build.parent");
     uint32_t aliveThisFrame = 0;
-    for (const auto& p : sys.particles) {
+    for (size_t particleIndex = 0;
+         particleIndex < sys.particles.size(); ++particleIndex) {
+        const auto& p = sys.particles[particleIndex];
         if (p.age >= p.lifetime) continue;
         aliveThisFrame++;
         // Rope particles are emitted as ONE chained ribbon in the pobj-level
@@ -3319,7 +3934,9 @@ void SceneRenderer::renderSingleParticleObject(
                                  c,
                                  sizeSceneHalf,
                                  p.velScene,
-                                 frameNorm);
+                                 frameNorm,
+                                 particleTemporalMotionKey(
+                                     0u, particleIndex, p.spawnSeed));
             } else {
                 // Apply object transform for the non-WE instanced path (screen-space UVs).
                 const glm::vec2 posLocalScaled = glm::vec2(posScene.x * objScale.x, posScene.y * objScale.y);
@@ -3427,7 +4044,9 @@ void SceneRenderer::renderSingleParticleObject(
                 }
             }
 
-            for (const auto& p : sys.particles) {
+            for (size_t parentIndex = 0;
+                 parentIndex < sys.particles.size(); ++parentIndex) {
+                const auto& p = sys.particles[parentIndex];
                 if (p.age >= p.lifetime) continue;
                 if (childIndex >= p.childParticles.size()) continue;
                 const auto& childState = p.childParticles[childIndex];
@@ -3486,7 +4105,14 @@ void SceneRenderer::renderSingleParticleObject(
                                      childColor,
                                      0.5f * childRenderSize,
                                      inst.velScene,
-                                     childFrameNorm);
+                                     childFrameNorm,
+                                     particleTemporalMotionKey(
+                                         1u,
+                                         (static_cast<std::uint64_t>(
+                                              parentIndex) << 32u) |
+                                             static_cast<std::uint64_t>(
+                                                 childIndex),
+                                         inst.spawnSeed));
                     childAliveCounts[childIndex]++;
                 }
             }
@@ -3504,6 +4130,107 @@ void SceneRenderer::renderSingleParticleObject(
     const NSUInteger vertexCount = useRopeShader
                                      ? (NSUInteger)ropeVertices.size()
                                      : (useWEParticles ? (NSUInteger)vertices.size() : instanceCount);
+    if (particleMotionRequestedForObject) {
+        const std::uint64_t currentQuads =
+            static_cast<std::uint64_t>((vertexCount + 5u) / 6u);
+        ctx.temporalParticleMotionCurrentQuads += currentQuads;
+
+        sys.currentTemporalMotionSnapshots.clear();
+        if (useWEParticles && !useRopeShader) {
+            particleMotions.assign(
+                vertices.size(), vector_float2{0.0f, 0.0f});
+        }
+
+        const bool immediatelyPrevious =
+            sys.temporalMotionSnapshotFrame != UINT64_MAX &&
+            sys.temporalMotionSnapshotFrame + 1u == ctx.frameIndex;
+        const bool projectionReady =
+            immediatelyPrevious &&
+            sys.temporalMotionPreviousMvpValid &&
+            particleProjectionFrame.has_value() &&
+            particleProjectionDiffersOnlyByXYTranslation(
+                sys.temporalMotionPreviousMvp,
+                particleProjectionFrame->mvp);
+        std::uint64_t exactQuads = 0;
+        for (const SparseMotionCandidate& candidate :
+             sparseMotionCandidates) {
+            const auto [currentIt, inserted] =
+                sys.currentTemporalMotionSnapshots.emplace(
+                    candidate.key, candidate.snapshot);
+            if (!inserted) continue;
+
+            const auto previous =
+                sys.previousTemporalMotionSnapshots.find(candidate.key);
+            if (!projectionReady ||
+                previous == sys.previousTemporalMotionSnapshots.end()) {
+                continue;
+            }
+            const auto& previousSnapshot = previous->second;
+            constexpr float kGeometryEpsilon = 1.0e-4f;
+            const bool geometryStable =
+                glm::length(previousSnapshot.rotation -
+                            candidate.snapshot.rotation) <=
+                    kGeometryEpsilon &&
+                std::abs(previousSnapshot.halfSize -
+                         candidate.snapshot.halfSize) <=
+                    kGeometryEpsilon &&
+                std::abs(previousSnapshot.position.z -
+                         candidate.snapshot.position.z) <=
+                    kGeometryEpsilon;
+            if (!geometryStable) continue;
+
+            const auto motion = particleCenterMotionPixels(
+                sys.temporalMotionPreviousMvp,
+                particleProjectionFrame->mvp,
+                previousSnapshot.position,
+                candidate.snapshot.position,
+                resolution);
+            if (!motion.has_value() ||
+                candidate.vertexStart + 6u > particleMotions.size()) {
+                continue;
+            }
+            for (size_t vertex = candidate.vertexStart;
+                 vertex < candidate.vertexStart + 6u; ++vertex) {
+                particleMotions[vertex] = *motion;
+            }
+            ++exactQuads;
+        }
+
+        std::uint64_t deathQuads = 0;
+        if (immediatelyPrevious) {
+            for (const auto& [key, snapshot] :
+                 sys.previousTemporalMotionSnapshots) {
+                (void)snapshot;
+                if (sys.currentTemporalMotionSnapshots.count(key) == 0) {
+                    ++deathQuads;
+                }
+            }
+        }
+        ctx.temporalParticleMotionExactQuads += exactQuads;
+        ctx.temporalParticleMotionFallbackQuads +=
+            currentQuads >= exactQuads ? currentQuads - exactQuads : 0u;
+        ctx.temporalParticleMotionDeathQuads += deathQuads;
+
+        sys.previousTemporalMotionSnapshots.swap(
+            sys.currentTemporalMotionSnapshots);
+        sys.currentTemporalMotionSnapshots.clear();
+        sys.temporalMotionSnapshotFrame = ctx.frameIndex;
+        if (particleProjectionFrame.has_value()) {
+            sys.temporalMotionPreviousMvp = particleProjectionFrame->mvp;
+            sys.temporalMotionPreviousMvpValid = true;
+        } else {
+            sys.temporalMotionPreviousMvpValid = false;
+        }
+    } else if (!ctx.temporalParticleMotionRequested) {
+        // Default-off path retains no sparse identity tables or secondary
+        // vertex buffers and therefore adds no steady-state particle work.
+        sys.previousTemporalMotionSnapshots.clear();
+        sys.currentTemporalMotionSnapshots.clear();
+        sys.temporalMotionPreviousMvpValid = false;
+        sys.temporalMotionSnapshotFrame = UINT64_MAX;
+        sys.temporalMotionBuffer = nil;
+        sys.temporalMotionCapacity = 0;
+    }
     if (const char* dumpPath = ::getenv("SCENE_PARTICLE_VERTEX_DUMP")) {
         bool dumpThisFrame = dumpPath[0] != '\0';
         if (const auto dumpFrame = envInt("SCENE_PARTICLE_VERTEX_DUMP_FRAME")) {
@@ -3797,6 +4524,38 @@ void SceneRenderer::renderSingleParticleObject(
     } else {
         ::memcpy(sys.instanceBuffer.contents, instances.data(), instances.size() * sizeof(ParticleInstanceGPU));
     }
+    if (particleMotionRequestedForObject && useWEParticles &&
+        !useRopeShader) {
+        if (particleMotions.size() != vertices.size()) {
+            ctx.temporalParticleMotionShaderUnsupported = true;
+        } else {
+            const size_t motionCount = particleMotions.size();
+            const size_t motionBytes =
+                motionCount * sizeof(vector_float2);
+            const size_t haveMotionBytes = sys.temporalMotionBuffer
+                ? static_cast<size_t>(sys.temporalMotionBuffer.length)
+                : 0u;
+            if (!sys.temporalMotionBuffer ||
+                haveMotionBytes < motionBytes) {
+                size_t capacity = std::max<size_t>(256u, motionCount);
+                capacity = (capacity + 255u) & ~size_t(255u);
+                sys.temporalMotionBuffer =
+                    [m_device newBufferWithLength:
+                                  capacity * sizeof(vector_float2)
+                                           options:
+                                  MTLResourceStorageModeShared];
+                sys.temporalMotionCapacity = capacity;
+            }
+            if (!sys.temporalMotionBuffer) {
+                ctx.temporalParticleMotionShaderUnsupported = true;
+            } else if (motionBytes != 0u) {
+                ::memcpy(sys.temporalMotionBuffer.contents,
+                         particleMotions.data(), motionBytes);
+                ctx.temporalParticleMotionUploadedVertexBytes +=
+                    static_cast<std::uint64_t>(motionBytes);
+            }
+        }
+    }
     spParticleUpload.reset();
     std::optional<Metal::OptionalSignpostScope> spParticleEncode;
     spParticleEncode.emplace(signpostProfile, "particle.encode");
@@ -3835,6 +4594,7 @@ void SceneRenderer::renderSingleParticleObject(
         particleEnc = nil;
         particleEncOwnsTrackedSceneEncoder = false;
         particleEncOwnsStandaloneEncoder = false;
+        particleEncoderReactiveMrt = false;
         resetParticleEncoderCache();
     };
 
@@ -3921,15 +4681,25 @@ void SceneRenderer::renderSingleParticleObject(
         (void)ensureParticleRefractSnapshot();
     }
 
+    // A Metal render encoder's attachment set is immutable. If a diagnostic
+    // mix of reactive and ordinary particle systems is requested, close the
+    // prior encoder before switching between color-only and MRT variants.
+    if (particleEnc &&
+        particleEncoderReactiveMrt != particleReactiveMrt) {
+        endParticleEncoderForSync();
+    }
+
     // Reuse a single encoder for all particle draws in this frame.
     if (!particleEnc) {
         // Particle PSOs are compiled without a depth attachment format.  A
         // scene encoder left open by a model depth pass therefore cannot be
         // handed off even when the color attachment matches.
-        if (sceneEnc && sceneEncDst == full && ctx.sceneEncDepth == nil) {
+        if (!particleReactiveMrt && sceneEnc && sceneEncDst == full &&
+            ctx.sceneEncDepth == nil) {
             particleEnc = sceneEnc;
             particleEncOwnsTrackedSceneEncoder = true;
             particleEncOwnsStandaloneEncoder = false;
+            particleEncoderReactiveMrt = false;
             sceneEnc = nil;
             sceneEncDst = nil;
             ctx.sceneEncDepth = nil;
@@ -3972,10 +4742,31 @@ void SceneRenderer::renderSingleParticleObject(
             } else {
                 rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             }
+            if (particleReactiveMrt) {
+                // Attachment 1 receives explicit zero motion; attachment 2 is
+                // the current real-frame particle footprint. Motion loads so
+                // interleaved systems do not disturb earlier providers. The
+                // first particle MRT encoder clears the private footprint as
+                // part of its tile load; later interleaved MRT encoders load
+                // it, avoiding a standalone fullscreen clear pass.
+                rp.colorAttachments[1].texture = ctx.temporalMotionTexture;
+                rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[2].texture =
+                    ctx.temporalParticleReactiveCurrentMask;
+                rp.colorAttachments[2].loadAction =
+                    ctx.temporalParticleReactiveCurrentMaskInitialized
+                        ? MTLLoadActionLoad
+                        : MTLLoadActionClear;
+                rp.colorAttachments[2].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[2].clearColor =
+                    MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+            }
             particleEnc = [cmd renderCommandEncoderWithDescriptor:rp];
             if (particleEnc) {
                 particleEncOwnsTrackedSceneEncoder = false;
                 particleEncOwnsStandaloneEncoder = true;
+                particleEncoderReactiveMrt = particleReactiveMrt;
                 ctx.encoderBoundaryStats.noteStandaloneOpen(
                     StandaloneEncoderSource::Particle);
                 particleEnc.label = @"particleEnc";
@@ -3984,6 +4775,9 @@ void SceneRenderer::renderSingleParticleObject(
                 frameStats.otherEncoders++;
                 ctx.encoderBoundaryStats.noteLegacyStandalone(
                     StandaloneEncoderSource::Particle);
+                if (particleReactiveMrt) {
+                    ctx.temporalParticleReactiveCurrentMaskInitialized = true;
+                }
             }
         }
         if (particleBindings.cullMode != (int)MTLCullModeNone) {
@@ -4116,6 +4910,7 @@ void SceneRenderer::renderSingleParticleObject(
         featureMask |= pobj.normalmapEnabled ? (1u << 8) : 0u;
         featureMask |= pobj.composeTintEnabled ? (1u << 9) : 0u;
         featureMask |= pobj.composeMaskEnabled ? (1u << 10) : 0u;
+        featureMask |= particleReactiveMrt ? (1u << 11) : 0u;
         featureMask |= ((uint32_t)pobj.rendererType & 0xffu) << 16;
 
         auto planMatches = [&](const ParticleSystemState::PreparedDrawPlan& plan) {
@@ -4224,7 +5019,8 @@ void SceneRenderer::renderSingleParticleObject(
                 ? kGenericRopeParticleShader : kGenericParticleShader;
             plan.pipeline = m_we->get(
                 shaderBase, combos, assets, full.pixelFormat, plan.weBlendMode,
-                std::nullopt, -1, targetSampleCount, false, false, &combos);
+                std::nullopt, -1, targetSampleCount,
+                particleReactiveMrt, particleReactiveMrt, &combos);
         };
 
         static const bool kPreparedParticleDrawPlan =
@@ -4267,6 +5063,25 @@ void SceneRenderer::renderSingleParticleObject(
         spParticleEncodeDetail.reset();
         if (!prog || !prog->ok || !prog->pso) return;
 
+        const bool particleReactiveShaderReady =
+            !particleReactiveMrt ||
+            (prog->writesMotionOutput &&
+             prog->writesMotionCoverageOutput &&
+             prog->motionOutputPrefersReactiveMask);
+        if (!particleReactiveShaderReady) {
+            // The MRT PSO still renders color (unsupported motion attachments
+            // use writeMask=None), but the host must reset full Temporal
+            // history rather than trusting an absent local footprint.
+            ctx.temporalParticleReactiveShaderUnsupported = true;
+        }
+        const bool particleSparseMotionStreamReady =
+            !particleMotionRequestedForObject || useRopeShader ||
+            (prog->particleMotionVertexBufferIndex != UINT32_MAX &&
+             sys.temporalMotionBuffer != nil);
+        if (!particleSparseMotionStreamReady) {
+            ctx.temporalParticleMotionShaderUnsupported = true;
+        }
+
         if (signpostProfile) spParticleEncodeDetail.emplace(true, "particle.encode.we.state");
         if (prog->pso != lastParticlePso) {
             [particleEnc setRenderPipelineState:prog->pso];
@@ -4277,6 +5092,14 @@ void SceneRenderer::renderSingleParticleObject(
             [particleEnc setVertexBuffer:sys.instanceBuffer offset:0 atIndex:prog->vertexBufferIndex];
             lastParticleInstanceBuffer = sys.instanceBuffer;
             lastParticleVertexBufferIndex = prog->vertexBufferIndex;
+        }
+        if (particleMotionRequestedForObject && !useRopeShader &&
+            prog->particleMotionVertexBufferIndex != UINT32_MAX &&
+            sys.temporalMotionBuffer) {
+            [particleEnc setVertexBuffer:sys.temporalMotionBuffer
+                                  offset:0
+                                 atIndex:
+                    prog->particleMotionVertexBufferIndex];
         }
         spParticleEncodeDetail.reset();
 
@@ -4780,6 +5603,15 @@ void SceneRenderer::renderSingleParticleObject(
         [particleEnc drawPrimitives:MTLPrimitiveTypeTriangle
                          vertexStart:drawBatch.vertexStart
                          vertexCount:drawBatch.vertexCount];
+        if (particleReactiveMrt && particleReactiveShaderReady) {
+            ctx.temporalParticleReactiveEncodedIds.insert(particleSystemId);
+            ctx.temporalParticleReactiveNoDrawIds.erase(particleSystemId);
+        }
+        if (particleMotionRequestedForObject &&
+            particleReactiveShaderReady &&
+            particleSparseMotionStreamReady) {
+            ctx.temporalParticleMotionEncodedIds.insert(particleSystemId);
+        }
         spParticleEncodeDetail.reset();
         }
     } else {
@@ -4981,6 +5813,11 @@ void SceneRenderer::renderParticlesImpl(RenderFrameContext& ctx) {
     prs.doParticleLogThisFrame = doParticleLogThisFrame;
 
     for (const auto& pobj : scene.particles) {
+        const bool routedToLateOverlay = std::binary_search(
+            ctx.lateParticleOverlayIds.begin(),
+            ctx.lateParticleOverlayIds.end(),
+            pobj.id);
+        if (routedToLateOverlay != ctx.lateParticleOverlayPass) continue;
         renderSingleParticleObject(ctx, pobj, prs);
     }
 
@@ -4998,6 +5835,7 @@ void SceneRenderer::renderParticlesImpl(RenderFrameContext& ctx) {
         }
         prs.particleEncOwnsTrackedSceneEncoder = false;
         prs.particleEncOwnsStandaloneEncoder = false;
+        prs.particleEncoderReactiveMrt = false;
     }
 
     if (!overlayAfterParticles.empty()) {
@@ -5007,6 +5845,102 @@ void SceneRenderer::renderParticlesImpl(RenderFrameContext& ctx) {
         flushPendingColorBlendBatchCtx(ctx);
     }
     endSceneEncoderCtx(ctx, EncoderBreakReason::ScopeComplete);
+}
+
+bool SceneRenderer::renderLateParticleOverlay(
+    SceneRuntime& scene,
+    WallpaperEngine::Assets::AssetLocator& assets,
+    id<MTLCommandBuffer> cmd,
+    id<MTLTexture> displayTexture,
+    float timeSeconds,
+    float dtSeconds,
+    Metal::OutputScalingMode outputScalingMode,
+    std::span<const int> lateParticleOverlayIds,
+    RenderResolutionContext resolutionContext) {
+    Metal::OptionalSignpostScope lateOverlayScope(
+        Metal::signpostProfileEnabled(), "frame.late_particle_overlay");
+    if (!cmd || !displayTexture || displayTexture.width == 0 ||
+        displayTexture.height == 0) {
+        return false;
+    }
+    if (lateParticleOverlayIds.empty()) return true;
+
+    RenderFrameContext ctx;
+    ctx.scene = &scene;
+    ctx.assets = &assets;
+    ctx.cmd = cmd;
+    ctx.drawableTexture = displayTexture;
+    ctx.timeSeconds = timeSeconds;
+    ctx.outputScalingMode = outputScalingMode;
+    ctx.dtSeconds = std::max(0.0f, dtSeconds);
+    ctx.frameIndex = m_lateParticleFrameCounter++;
+    ctx.lateParticleOverlayIds = lateParticleOverlayIds;
+    ctx.lateParticleOverlayPass = true;
+
+    ctx.orthoSize = scene.orthoSize;
+    const glm::vec2 authoredOrthoSafe(
+        std::max(ctx.orthoSize.x, 1.0f),
+        std::max(ctx.orthoSize.y, 1.0f));
+    ctx.outputSize = glm::vec2(
+        static_cast<float>(displayTexture.width),
+        static_cast<float>(displayTexture.height));
+    const ViewportScaleMode viewportScaleMode =
+        viewportScaleModeForOutput(outputScalingMode);
+    static const bool viewportOrthoProjection =
+        envFlag("SCENE_VIEWPORT_ORTHO_PROJECTION", true);
+    const bool useViewportOrthoProjection =
+        viewportOrthoProjection && viewportScaleMode == ViewportScaleMode::Cover;
+    ctx.orthoSafe = useViewportOrthoProjection
+        ? visibleOrthoSizeForOutput(
+              authoredOrthoSafe, ctx.outputSize, viewportScaleMode)
+        : authoredOrthoSafe;
+    ctx.compSize = useViewportOrthoProjection
+        ? safeViewportSize(ctx.outputSize)
+        : outputScaledSourceSize(
+              authoredOrthoSafe, ctx.outputSize, viewportScaleMode);
+    ctx.nearZ = 0.0f;
+    ctx.farZ = std::max(scene.cameraFar, 1000.0f);
+
+    // This pass is already in display space; do not let the base render's
+    // internal MetalFX extent rescale particle geometry or allocate another
+    // full-frame target. Preserve only the epoch for diagnostics.
+    ctx.resolution = {
+        .displayExtent = {
+            static_cast<int>(displayTexture.width),
+            static_cast<int>(displayTexture.height),
+        },
+        .internalExtent = {
+            static_cast<int>(displayTexture.width),
+            static_cast<int>(displayTexture.height),
+        },
+        .upscalePath = UpscalePath::Native,
+        .epoch = resolutionContext.epoch,
+    };
+    ctx.fullPrimary = nil;
+    ctx.fullSecondary = nil;
+    ctx.full = displayTexture;
+    ctx.fullRtName.clear();
+    ctx.fullKnownEmpty = false;
+    ctx.finalSceneClear.reset();
+    ctx.finalSceneWriteMask.reset();
+    ctx.viewProj = orthographicSceneViewProjection(
+        scene, ctx.orthoSafe, ctx.nearZ, ctx.farZ);
+
+    const SceneGraph& graph = sceneGraphForFrame(scene);
+    EvaluatedScene evaluatedScene = evaluateScene(scene, graph);
+    TransformResolver transformResolver(scene, evaluatedScene);
+    ctx.sceneGraph = &graph;
+    ctx.evaluatedScene = &evaluatedScene;
+    ctx.transformResolver = &transformResolver;
+
+    static const bool encoderBreakStatsEnabled =
+        envFlag("SCENE_ENCODER_BREAK_STATS", false);
+    ctx.encoderBoundaryStats.enabled = encoderBreakStatsEnabled;
+    auto state = interleavedParticlesBegin(ctx);
+    interleavedParticlesFlushUpTo(
+        ctx, *state, std::numeric_limits<int>::max());
+    interleavedParticlesEnd(ctx, *state);
+    return true;
 }
 
 } // namespace SceneRuntime

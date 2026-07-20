@@ -1,5 +1,5 @@
 #import "SceneAppController.h"
-#import "MetalView.h"
+#import "ScenePreviewSession.h"
 #import "MacApp/Wallpaper/VideoWallpaperPlayer.h"
 #import "MacApp/Wallpaper/WebWallpaperPlayer.h"
 
@@ -25,19 +25,23 @@
 #include "Metal/MetalRenderer.h"
 #include "Metal/PlaybackTransition.h"
 #include "Metal/SignpostScope.h"
-#include "MacApp/Wallpaper/WallpaperProjectDescriptor.h"
+#include "MacApp/Wallpaper/SceneWallpaperLoader.h"
 #include "DisplayLinkPolicy.h"
 #include "DrawableCountPolicy.h"
-#include "SceneRuntime/SceneLoader.h"
+#include "SceneRenderOptionsTranslation.h"
 #include "SceneRuntime/ViewportPlacement.h"
 
 #include "WallpaperEngine/Assets/AssetLocator.h"
-#include "WallpaperEngine/FileSystem/Container.h"
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Model/Types.h"
 #include "WallpaperEngine/Data/Model/Property.h"
+
+using MacApp::Wallpaper::WallpaperLoadKind;
+using MacApp::Wallpaper::WallpaperLoadResult;
+using MacApp::Wallpaper::buildWallpaperForURL;
+using MacApp::Wallpaper::resolveAssetsDirectory;
 
 static NSString* const kSceneAppErrorDomain = @"SceneAppController";
 NSNotificationName const SceneAppControllerPreviewDidCloseNotification = @"SceneAppControllerPreviewDidCloseNotification";
@@ -157,7 +161,7 @@ static bool cacheDebugEnabled() {
 }
 @end
 
-@interface SceneAppController () <NSWindowDelegate> {
+@interface SceneAppController () {
     std::unique_ptr<WallpaperEngine::Assets::AssetLocator> _assets;
     SceneRuntime::SceneRuntime _scene;
     std::unique_ptr<Metal::MetalRenderer> _renderer;
@@ -205,7 +209,7 @@ static bool cacheDebugEnabled() {
     CAMetalLayer* _previewLayer;
     __weak NSView* _hostView;
     __weak NSView* _previewHostView;
-    NSWindow* _previewWindow;
+    ScenePreviewSession* _previewSession;
     BOOL _isLoading;
     std::atomic_bool _paused;
     std::atomic_bool _previewPaused;
@@ -234,7 +238,7 @@ static bool cacheDebugEnabled() {
     // continuing to render frames no one can see.
     std::atomic_bool _mainWindowOccluded;
     std::atomic_bool _previewWindowOccluded;
-    id _occlusionObserver;  // NSObjectProtocol
+    id _mainOcclusionObserver;  // NSObjectProtocol
 }
 - (void)applyPropertyOverridesToScene:(SceneRuntime::SceneRuntime&)scene;
 - (void)markRenderersDirtyOnQueue;
@@ -251,6 +255,10 @@ static bool cacheDebugEnabled() {
 - (SceneMacOS::DisplayLinkPolicyState)displayLinkPolicyState;
 - (BOOL)isWallpaperSurfaceSuspended;
 - (BOOL)isPreviewSurfaceSuspended;
+- (void)handlePreviewOcclusionChanged:(BOOL)occluded;
+- (void)setPreviewLiveResizeActive:(BOOL)active;
+- (void)bindPreviewLayer:(CAMetalLayer*)layer inHostView:(NSView*)hostView;
+- (void)drawableSizeChangedPreviewWithWidth:(NSInteger)width height:(NSInteger)height;
 - (void)clearMainVideoPlayer;
 - (void)clearPreviewVideoPlayer;
 - (void)clearMainWebPlayer;
@@ -301,33 +309,14 @@ static bool cacheDebugEnabled() {
     auto cleanupPreviewWindow = ^{
         [self clearPreviewVideoPlayer];
         [self clearPreviewWebPlayer];
-        NSWindow* window = _previewWindow;
-        CAMetalLayer* layer = _previewLayer;
-        NSView* contentView = window ? window.contentView : nil;
-        if ([contentView isKindOfClass:[MetalView class]]) {
-            MetalView* metalView = (MetalView*)contentView;
-            metalView.drawableSizeChangedHandler = nil;
-            metalView.mouseNormalizedHandler = nil;
-        }
-        if (layer) {
-            layer.drawableSize = CGSizeZero;
-            layer.device = nil;
-        }
-        if ([contentView isKindOfClass:[MetalView class]]) {
-            ((MetalView*)contentView).wantsLayer = NO;
-        }
-        if (window) {
-            window.delegate = nil;
-            [window orderOut:nil];
-            [window setContentView:nil];
-        }
+        const BOOL hadWindow = [_previewSession closeSurface];
         _previewLayer = nil;
         _previewHostView = nil;
-        _previewWindow = nil;
-        if (window) {
-            [[NSNotificationCenter defaultCenter] postNotificationName:SceneAppControllerPreviewDidCloseNotification object:self];
+        if (hadWindow) {
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:SceneAppControllerPreviewDidCloseNotification
+                              object:self];
         }
-        malloc_zone_pressure_relief(nullptr, 0);
     };
     if ([NSThread isMainThread]) {
         cleanupPreviewWindow();
@@ -351,208 +340,14 @@ static std::string projectKeyFromURL(NSURL* url) {
     }
 }
 
-enum class WallpaperLoadKind {
-    Scene,
-    Video,
-    Web,
-};
-
-struct WallpaperLoadResult {
-    WallpaperLoadKind kind = WallpaperLoadKind::Scene;
-    std::unique_ptr<WallpaperEngine::Assets::AssetLocator> assets;
-    SceneRuntime::SceneRuntime scene;
-    std::filesystem::path projectJsonPath;
-    std::filesystem::path videoPath;
-    std::filesystem::path webPath;
-};
-
-static bool isDirectoryPath(const std::filesystem::path& path) {
-    std::error_code ec;
-    return std::filesystem::exists(path, ec) && std::filesystem::is_directory(path, ec);
-}
-
-static std::optional<std::filesystem::path> findAssetsDir(const std::filesystem::path& start) {
-    std::filesystem::path p = start;
-    for (int i = 0; i < 8; i++) {
-        const auto cand = p / "assets";
-        if (isDirectoryPath(cand)) return cand;
-        if (!p.has_parent_path()) break;
-        p = p.parent_path();
-    }
-    return std::nullopt;
-}
-
-static std::optional<std::filesystem::path> resolveAssetsDir(const std::filesystem::path& launchCwd,
-                                                             const std::optional<std::filesystem::path>& configuredAssetsDir,
-                                                             NSError** error) {
-    if (configuredAssetsDir.has_value()) {
-        if (isDirectoryPath(*configuredAssetsDir)) {
-            return *configuredAssetsDir;
-        }
-        if (error) {
-            NSString* msg = [NSString stringWithFormat:@"配置的全局 assets 目录不存在: %s", configuredAssetsDir->string().c_str()];
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain code:4 userInfo:@{NSLocalizedDescriptionKey: msg}];
-        }
-        return std::nullopt;
-    }
-
-    const auto fixedAssetsDir = launchCwd / "assets";
-    if (isDirectoryPath(fixedAssetsDir)) {
-        return fixedAssetsDir;
-    }
-
-    auto assetsDir = findAssetsDir(launchCwd);
-    if (assetsDir.has_value()) {
-        sLog.out("[WARN] ./assets not found at launchCwd; using fallback assets dir: ", assetsDir->string());
-    }
-    return assetsDir;
-}
-
-static bool buildWallpaperForURL(NSURL* url,
-                                 const std::filesystem::path& launchCwd,
-                                 const std::optional<std::filesystem::path>& configuredAssetsDir,
-                                 WallpaperLoadResult& out,
-                                 NSError** error) {
-    if (!url) {
-        if (error) {
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey: @"无效的壁纸路径"}];
-        }
-        return false;
-    }
-
-    const char* fsRep = url.fileSystemRepresentation;
-    if (!fsRep || !fsRep[0]) {
-        if (error) {
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain code:2 userInfo:@{NSLocalizedDescriptionKey: @"无法解析壁纸路径"}];
-        }
-        return false;
-    }
-
-    std::filesystem::path projectJsonPath = std::filesystem::absolute(fsRep);
-    if (!std::filesystem::exists(projectJsonPath)) {
-        if (error) {
-            NSString* msg = [NSString stringWithFormat:@"project.json 不存在: %s", projectJsonPath.string().c_str()];
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain code:3 userInfo:@{NSLocalizedDescriptionKey: msg}];
-        }
-        return false;
-    }
-
-    MacApp::Wallpaper::ProjectDescriptor descriptor;
-    try {
-        descriptor = MacApp::Wallpaper::loadProjectDescriptor(projectJsonPath);
-    } catch (const std::exception& e) {
-        if (error) {
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain
-                                         code:5
-                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:e.what()]}];
-        }
-        return false;
-    }
-
-    projectJsonPath = descriptor.projectJsonPath;
-    if (descriptor.kind == MacApp::Wallpaper::ProjectKind::Video) {
-        out.kind = WallpaperLoadKind::Video;
-        out.projectJsonPath = std::move(projectJsonPath);
-        out.videoPath = std::move(descriptor.contentPath);
-        return true;
-    }
-    if (descriptor.kind == MacApp::Wallpaper::ProjectKind::Web) {
-        out.kind = WallpaperLoadKind::Web;
-        out.projectJsonPath = std::move(projectJsonPath);
-        out.webPath = std::move(descriptor.contentPath);
-        return true;
-    }
-    if (descriptor.kind != MacApp::Wallpaper::ProjectKind::Scene) {
-        if (error) {
-            NSString* message = [NSString stringWithFormat:@"macOS 前端暂不支持 %s 类型壁纸",
-                                                           MacApp::Wallpaper::projectKindName(descriptor.kind)];
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain
-                                         code:8
-                                     userInfo:@{NSLocalizedDescriptionKey: message}];
-        }
-        return false;
-    }
-
-    const std::filesystem::path rootDir = descriptor.rootDirectory;
-    const std::filesystem::path extractedOutputDir = rootDir / "output";
-
-    auto container = std::make_unique<WallpaperEngine::FileSystem::Container>();
-
-    if (std::filesystem::exists(extractedOutputDir) && std::filesystem::is_directory(extractedOutputDir)) {
-        try {
-            container->mount(extractedOutputDir, "/");
-        } catch (...) {
-            sLog.error("[ERROR] failed to mount extracted output at / : ", extractedOutputDir.string());
-        }
-    }
-
-    try {
-        container->mount(rootDir, "/");
-    } catch (...) {
-        sLog.error("[ERROR] failed to mount scene rootDir at / : ", rootDir.string());
-    }
-
-    const auto scenePkg = rootDir / "scene.pkg";
-    if (std::filesystem::exists(scenePkg)) {
-        try {
-            container->mount(scenePkg, "/");
-        } catch (...) {
-            sLog.error("[ERROR] failed to mount scene.pkg at / : ", scenePkg.string());
-        }
-    }
-
-    const auto gifScenePkg = rootDir / "gifscene.pkg";
-    if (std::filesystem::exists(gifScenePkg)) {
-        try {
-            container->mount(gifScenePkg, "/");
-        } catch (...) {
-            sLog.error("[ERROR] failed to mount gifscene.pkg at / : ", gifScenePkg.string());
-        }
-    }
-
-    const std::optional<std::filesystem::path> assetsDir = resolveAssetsDir(launchCwd, configuredAssetsDir, error);
-
-    if (assetsDir.has_value()) {
-        try {
-            container->mount(*assetsDir, "/");
-        } catch (...) {
-            sLog.error("[ERROR] failed to mount global assets at / : ", assetsDir->string());
-        }
-    } else {
-        if (error) {
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain
-                                         code:4
-                                     userInfo:@{NSLocalizedDescriptionKey: @"未找到全局 assets 目录"}];
-        }
-        return false;
-    }
-
-    auto assets = std::make_unique<WallpaperEngine::Assets::AssetLocator>(std::move(container));
-
-    SceneRuntime::SceneRuntime scene;
-    try {
-        scene = SceneRuntime::loadScene(projectJsonPath.filename().string(), *assets);
-    } catch (const std::exception& e) {
-        if (error) {
-            *error = [NSError errorWithDomain:kSceneAppErrorDomain
-                                         code:5
-                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:e.what()]}];
-        }
-        return false;
-    }
-
-    out.assets = std::move(assets);
-    out.scene = std::move(scene);
-    out.projectJsonPath = std::move(projectJsonPath);
-    out.kind = WallpaperLoadKind::Scene;
-    return true;
-}
-
-static void applyDrawableCountPolicy(CAMetalLayer* layer, double configuredFps) {
+static void applyDrawableCountPolicy(CAMetalLayer* layer,
+                                     double configuredFps,
+                                     bool frameInterpolationEnabled) {
     if (!layer || ![layer respondsToSelector:@selector(setMaximumDrawableCount:)]) {
         return;
     }
-    const NSInteger desired = SceneMacOS::requestedDrawableCount(configuredFps);
+    const NSInteger desired = SceneMacOS::requestedDrawableCount(
+        configuredFps, frameInterpolationEnabled);
     if (layer.maximumDrawableCount == desired) {
         return;
     }
@@ -563,6 +358,7 @@ static void applyDrawableCountPolicy(CAMetalLayer* layer, double configuredFps) 
     }();
     sLog.out("[Pacing] CAMetalLayer maximumDrawableCount=", (int)desired,
              " configuredFps=", configuredFps,
+             " frameInterpolation=", frameInterpolationEnabled ? 1 : 0,
              " source=", explicitOverride ? "environment" : "target_fps_policy");
 }
 
@@ -680,6 +476,36 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         _mainWindowOccluded = false;
         _previewWindowOccluded = true;
 
+        __unsafe_unretained SceneAppController* previewController = self;
+        _previewSession = [[ScenePreviewSession alloc]
+            initWithSurfaceReadyHandler:^(CAMetalLayer* layer, NSView* hostView) {
+                [previewController bindPreviewLayer:layer inHostView:hostView];
+            }
+            drawableSizeChangedHandler:^(CGSize size) {
+                [previewController drawableSizeChangedPreviewWithWidth:(NSInteger)size.width
+                                                                height:(NSInteger)size.height];
+            }
+            mouseMovedHandler:^(CGPoint point) {
+                [previewController setPreviewMouseNormalizedX:point.x y:point.y];
+            }
+            mouseClickHandler:^(CGPoint point) {
+                [previewController setPreviewClickNormalizedX:point.x y:point.y];
+            }
+            mouseButtonHandler:^(CGPoint point, BOOL pressed) {
+                [previewController setPreviewPointerDown:pressed
+                                             normalizedX:point.x
+                                                       y:point.y];
+            }
+            closeRequestedHandler:^{
+                [previewController closePreviewSessionRetainingWindow];
+            }
+            liveResizeHandler:^(BOOL active) {
+                [previewController setPreviewLiveResizeActive:active];
+            }
+            occlusionChangedHandler:^(BOOL occluded) {
+                [previewController handlePreviewOcclusionChanged:occluded];
+            }];
+
         // Memory-pressure callbacks run on the same serial queue as rendering,
         // so cache teardown cannot race command encoding. NORMAL restores the
         // regular transient-RT budget, WARN tightens it, and CRITICAL purges
@@ -703,8 +529,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             dispatch_resume(_memoryPressureSource);
         }
 
-        // Subscribe to NSWindow occlusion changes so we can skip the
-        // whole drawFrame pipeline when no one can see the output.
+        // Subscribe to wallpaper-window occlusion changes so we can skip the
+        // whole drawFrame pipeline when no one can see the output. The preview
+        // session observes only its own window and forwards a narrow callback.
         // The notification fires once per window state transition so
         // the handler cost is negligible; drawFrame checks the atomic
         // flag on the hot path.
@@ -717,7 +544,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         // removeObserver: in dealloc — see the dealloc impl below —
         // which guarantees the block cannot fire after self is gone.
         __unsafe_unretained SceneAppController* weakSelf = self;
-        _occlusionObserver = [[NSNotificationCenter defaultCenter]
+        _mainOcclusionObserver = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSWindowDidChangeOcclusionStateNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
@@ -728,30 +555,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             if (!w) return;
             const BOOL visible = (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
             const BOOL occluded = !visible;
-            // Route by window identity.  Only the desktop wallpaper window
-            // gates the wallpaper renderer (_renderer); only the preview
-            // window gates _previewRenderer.  The SwiftUI app/settings
-            // window does NOT host a renderer — previously it fell into the
-            // catch-all else and wrote _mainWindowOccluded, so *closing the
-            // app window* reported it occluded and froze the wallpaper.
-            // Anything that is neither preview nor wallpaper is ignored.
-            if (w == strongSelf->_previewWindow || [w.identifier isEqualToString:@"PreviewWindow"]) {
-                strongSelf->_previewWindowOccluded = occluded;
-                [strongSelf syncVideoPlaybackState];
-                if (occluded) {
-                    [strongSelf requestDisplayLinkPolicyUpdate];
-                }
-                dispatch_async(strongSelf->_renderQueue, ^{
-                    if (!occluded && strongSelf->_previewRenderer) {
-                        strongSelf->_previewRenderer->reanchorAfterSuspension();
-                    }
-                    [strongSelf syncEmbeddedVideoPlaybackStateOnQueue];
-                    if (!occluded) {
-                        [strongSelf markPreviewInteractionOnQueue];
-                    }
-                    [strongSelf requestDisplayLinkPolicyUpdate];
-                });
-            } else if ([w.identifier isEqualToString:@"WallpaperWindow"]) {
+            // The SwiftUI app/settings window does not host a renderer, so
+            // anything other than the wallpaper window is intentionally
+            // ignored here.
+            if ([w.identifier isEqualToString:@"WallpaperWindow"]) {
                 if (!occluded) {
                     strongSelf->_videoPlaybackClockResetPending.store(
                         true, std::memory_order_release);
@@ -836,6 +643,35 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
 - (BOOL)isPreviewSurfaceSuspended {
     return _previewPaused.load() || _previewWindowOccluded.load();
+}
+
+- (void)handlePreviewOcclusionChanged:(BOOL)occluded {
+    NSParameterAssert([NSThread isMainThread]);
+    _previewWindowOccluded = occluded;
+    [self syncVideoPlaybackState];
+    if (occluded) {
+        [self requestDisplayLinkPolicyUpdate];
+    }
+    dispatch_async(_renderQueue, ^{
+        if (!occluded && _previewRenderer) {
+            _previewRenderer->reanchorAfterSuspension();
+        }
+        [self syncEmbeddedVideoPlaybackStateOnQueue];
+        if (!occluded) {
+            [self markPreviewInteractionOnQueue];
+        }
+        [self requestDisplayLinkPolicyUpdate];
+    });
+}
+
+- (void)setPreviewLiveResizeActive:(BOOL)active {
+    NSParameterAssert([NSThread isMainThread]);
+    _previewPaused = active;
+    [self syncVideoPlaybackState];
+    [self requestDisplayLinkPolicyUpdate];
+    dispatch_async(_renderQueue, ^{
+        [self syncEmbeddedVideoPlaybackStateOnQueue];
+    });
 }
 
 - (void)syncVideoPlaybackState {
@@ -942,7 +778,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
     _previewVideoPlayer = candidate;
     _previewVideoPlayer.scalingMode = videoScalingModeForOutput(_options.outputScalingMode);
-    if (_previewLayer) [_previewVideoPlayer attachToHostLayer:_previewLayer];
+    if (_previewLayer) {
+        [_previewVideoPlayer attachToHostLayer:_previewLayer];
+    }
     [self syncVideoPlaybackState];
     [self requestDisplayLinkPolicyUpdate];
     return YES;
@@ -1020,7 +858,9 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     _previewWebPlayer = candidate;
     _previewWebPlayer.preferredFramesPerSecond = _options.maxFps;
     _previewWebPlayer.renderScale = _webRenderScale;
-    if (_previewHostView) [_previewWebPlayer attachToHostView:_previewHostView];
+    if (_previewHostView) {
+        [_previewWebPlayer attachToHostView:_previewHostView];
+    }
     [self syncVideoPlaybackState];
     [self requestDisplayLinkPolicyUpdate];
     return YES;
@@ -1045,11 +885,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 }
 
 - (void)dealloc {
-    if (_occlusionObserver) {
-        [[NSNotificationCenter defaultCenter] removeObserver:_occlusionObserver];
-        _occlusionObserver = nil;
+    if (_mainOcclusionObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_mainOcclusionObserver];
+        _mainOcclusionObserver = nil;
     }
+    [_previewSession disconnectOwnerCallbacks];
     [self shutdownRendering];
+    [_previewSession invalidate];
 }
 
 - (void)shutdownRendering {
@@ -1206,7 +1048,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         if (!boundLayer || _layer != boundLayer) {
             return;
         }
-        applyDrawableCountPolicy(boundLayer, _options.maxFps);
+        applyDrawableCountPolicy(
+            boundLayer,
+            _options.maxFps,
+            _options.enableFrameInterpolation);
         if (_renderer) {
             const CGSize sz = boundLayer.drawableSize;
             _renderer->drawableSizeChanged((int)sz.width, (int)sz.height);
@@ -1233,7 +1078,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         if (!boundLayer || _previewLayer != boundLayer) {
             return;
         }
-        applyDrawableCountPolicy(boundLayer, _options.maxFps);
+        applyDrawableCountPolicy(
+            boundLayer,
+            _options.maxFps,
+            _options.enableFrameInterpolation);
         if (_previewRenderer) {
             const CGSize sz = boundLayer.drawableSize;
             _previewRenderer->drawableSizeChanged((int)sz.width, (int)sz.height);
@@ -1326,7 +1174,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     });
     dispatch_async(_renderQueue, ^{
         const glm::vec2 input((float)cx, (float)cy);
-        applyMouseInputToRuntime(_previewScene, input, _previewLayer, _options.outputScalingMode);
+        applyMouseInputToRuntime(_previewScene,
+                                 input,
+                                 _previewLayer,
+                                 _options.outputScalingMode);
         _previewScene.pointerButtonDown = down;
         const glm::vec2 pos = _previewScene.mousePos01.value_or(input);
         if (down) _previewScene.pendingCursorDown01 = pos;
@@ -1357,7 +1208,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     });
     dispatch_async(_renderQueue, ^{
         const glm::vec2 input((float)cx, (float)cy);
-        applyMouseInputToRuntime(_previewScene, input, _previewLayer, _options.outputScalingMode);
+        applyMouseInputToRuntime(_previewScene,
+                                 input,
+                                 _previewLayer,
+                                 _options.outputScalingMode);
         _previewScene.pendingClick01 = _previewScene.mousePos01.value_or(input);
         [self markPreviewInteractionOnQueue];
     });
@@ -1385,7 +1239,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         }
         if (updatePreview) {
             _previewMouseInput01 = input;
-            applyMouseInputToRuntime(_previewScene, _previewMouseInput01, _previewLayer, _options.outputScalingMode);
+            applyMouseInputToRuntime(_previewScene,
+                                     _previewMouseInput01,
+                                     _previewLayer,
+                                     _options.outputScalingMode);
             if (_previewRenderer) _previewRenderer->markInteraction();
         }
         [self markRenderersDirtyOnQueue];
@@ -1615,7 +1472,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
         sLog.error("[GUI-Profile] SCENE_GUI_PROJECT does not exist: ", p.string());
     }
 
-    const std::optional<std::filesystem::path> assetsDir = resolveAssetsDir(_launchCwd, _assetsDirectoryOverride, nullptr);
+    const std::optional<std::filesystem::path> assetsDir = resolveAssetsDirectory(_launchCwd, _assetsDirectoryOverride, nullptr);
 
     if (!assetsDir.has_value()) return nil;
     const auto demo = *assetsDir / "demo_scene" / "project.json";
@@ -1822,7 +1679,10 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                     _previewScene = std::move(previewResult->scene);
                     _previewScene.paused = false;
                     [self applyPropertyOverridesToScene:_previewScene];
-                    applyMouseInputToRuntime(_previewScene, _previewMouseInput01, _previewLayer, _options.outputScalingMode);
+                    applyMouseInputToRuntime(_previewScene,
+                                             _previewMouseInput01,
+                                             _previewLayer,
+                                             _options.outputScalingMode);
 
                     [self rebuildPreviewRenderer];
                 }
@@ -1893,34 +1753,7 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
             sLog.out("[CacheDebug] Preview present begin hasPreviewRenderer=", (_previewRenderer ? 1 : 0),
                      " hasPreviewAssets=", (_previewAssets ? 1 : 0));
         }
-        if (!_previewWindow) {
-            NSRect frame = NSMakeRect(0, 0, 960, 540);
-            NSWindowStyleMask style = (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable);
-            _previewWindow = [[NSWindow alloc] initWithContentRect:frame
-                                                         styleMask:style
-                                                           backing:NSBackingStoreBuffered
-                                                             defer:NO];
-            _previewWindow.identifier = @"PreviewWindow";
-            _previewWindow.delegate = self;
-
-            MetalView* view = [[MetalView alloc] initWithFrame:((NSView*)_previewWindow.contentView).bounds];
-            view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            __unsafe_unretained SceneAppController* weakSelf = self;
-            view.drawableSizeChangedHandler = ^(CGSize size) {
-                [weakSelf drawableSizeChangedPreviewWithWidth:(NSInteger)size.width height:(NSInteger)size.height];
-            };
-            view.mouseNormalizedHandler = ^(CGPoint pt) {
-                [weakSelf setPreviewMouseNormalizedX:pt.x y:pt.y];
-            };
-            view.mouseClickHandler = ^(CGPoint pt) {
-                [weakSelf setPreviewClickNormalizedX:pt.x y:pt.y];
-            };
-            view.mouseButtonHandler = ^(CGPoint pt, BOOL pressed) {
-                [weakSelf setPreviewPointerDown:pressed normalizedX:pt.x y:pt.y];
-            };
-            [_previewWindow setContentView:view];
-            [self bindPreviewLayer:view.metalLayer inHostView:view];
-        }
+        [_previewSession ensureSurface];
 
         _previewPaused = false;
         _previewWindowOccluded = false;
@@ -1932,56 +1765,8 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
                 [self rebuildPreviewRenderer];
             }
         });
-        if (title.length > 0) {
-            _previewWindow.title = [NSString stringWithFormat:@"Preview - %@", title];
-        } else {
-            _previewWindow.title = @"Preview";
-        }
-        [_previewWindow makeKeyAndOrderFront:nil];
+        [_previewSession showWithTitle:title];
     });
-}
-
-- (void)windowWillClose:(NSNotification*)notification {
-    if (notification.object == _previewWindow) {
-        [self closePreviewSessionRetainingWindow];
-    }
-}
-
-- (void)windowDidClose:(NSNotification*)notification {
-    NSWindow* closedWindow = (NSWindow*)notification.object;
-    if ([closedWindow.identifier isEqualToString:@"PreviewWindow"]) {
-        closedWindow.delegate = nil;
-    }
-}
-
-- (BOOL)windowShouldClose:(NSWindow*)sender {
-    if (sender == _previewWindow) {
-        [self closePreviewSessionRetainingWindow];
-        return NO;
-    }
-    return YES;
-}
-
-- (void)windowWillStartLiveResize:(NSNotification*)notification {
-    if (notification.object == _previewWindow) {
-        _previewPaused = true;
-        [self syncVideoPlaybackState];
-        [self requestDisplayLinkPolicyUpdate];
-        dispatch_async(_renderQueue, ^{
-            [self syncEmbeddedVideoPlaybackStateOnQueue];
-        });
-    }
-}
-
-- (void)windowDidEndLiveResize:(NSNotification*)notification {
-    if (notification.object == _previewWindow) {
-        _previewPaused = false;
-        [self syncVideoPlaybackState];
-        [self requestDisplayLinkPolicyUpdate];
-        dispatch_async(_renderQueue, ^{
-            [self syncEmbeddedVideoPlaybackStateOnQueue];
-        });
-    }
 }
 
 - (NSArray<SceneComponent*>*)currentComponents {
@@ -2423,120 +2208,60 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     return _previewAssets != nullptr || _previewVideoActive.load() || _previewWebActive.load();
 }
 
-- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale metalfxPolicy:(NSInteger)metalfxPolicy outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts textSupersampling:(BOOL)textSupersampling {
-    // Normalize sample count to a supported power-of-two.
-    int normalizedSampleCount = 1;
-    switch (antiAliasingSampleCount) {
-        case 2:  normalizedSampleCount = 2;  break;
-        case 4:  normalizedSampleCount = 4;  break;
-        case 8:  normalizedSampleCount = 8;  break;
-        default: normalizedSampleCount = 1;  break;
-    }
-    Metal::MetalFXRoutingPolicy normalizedMetalFXPolicy =
-        Metal::MetalFXRoutingPolicy::Automatic;
-    switch (metalfxPolicy) {
-        case 1:
-            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Native;
-            break;
-        case 2:
-            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Spatial;
-            break;
-        case 3:
-            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Temporal;
-            break;
-        default:
-            normalizedMetalFXPolicy = Metal::MetalFXRoutingPolicy::Automatic;
-            break;
-    }
-    // Runtime gate: if FI is asked for but not actually available on
-    // this machine (or the current scene contains a video, which
-    // produces obvious ghost artifacts), silently clear the request
-    // so downstream code never sees a "want FI but can't do FI" state.
-    // Swift side re-reads isFrameInterpolationEnabled after this call
-    // to surface the silently-cleared state back into the UI toggle.
-    const BOOL effectiveFI = frameInterpolation
-                          && normalizedMetalFXPolicy != Metal::MetalFXRoutingPolicy::Automatic
-                          && [self isFrameInterpolationAvailable]
-                          && ![self currentSceneHasVideo];
-    const bool metalfxChanged = (_options.metalfxPolicy != normalizedMetalFXPolicy) ||
-                                (std::fabs(_options.metalfxScale - scale) > 0.0001f);
-    const bool msaaChanged = (_options.msaaSampleCount != normalizedSampleCount);
-    const bool fiChanged = (_options.enableFrameInterpolation != (bool)effectiveFI);
-    if (msaaChanged && normalizedSampleCount > 1) {
+- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale metalfxPolicy:(NSInteger)metalfxPolicy outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts puppetEffectCompaction:(BOOL)puppetEffectCompaction puppetSparseTemporalEffects:(BOOL)puppetSparseTemporalEffects textSupersampling:(BOOL)textSupersampling {
+    const bool rawPolicyEnablesFrameInterpolation =
+        metalfxPolicy == 1 || metalfxPolicy == 2 || metalfxPolicy == 3;
+    const bool frameInterpolationAvailable =
+        frameInterpolation &&
+        rawPolicyEnablesFrameInterpolation &&
+        [self isFrameInterpolationAvailable];
+    const bool sceneHasVideo =
+        frameInterpolationAvailable && [self currentSceneHasVideo];
+
+    const SceneMacOS::RenderOptionsRequest request{
+        .maxFps = maxFps,
+        .adaptiveFrameRate = (bool)adaptiveFrameRate,
+        .metalfxScale = scale,
+        .metalfxPolicy = (std::int64_t)metalfxPolicy,
+        .outputScalingMode = (std::int64_t)outputScalingMode,
+        .aggressiveOptimization = (bool)aggressiveOptimization,
+        .dynamicDistortionQuality = (std::int64_t)dynamicDistortionQuality,
+        .maskBoundaryReconstructionQuality = (std::int64_t)maskBoundaryReconstructionQuality,
+        .antiAliasingSampleCount = (std::int64_t)antiAliasingSampleCount,
+        .frameInterpolation = (bool)frameInterpolation,
+        .shaderMotionInjection = (bool)shaderMotionInjection,
+        .dynamicResolution = (bool)dynamicResolution,
+        .loadActionDontCare = (bool)loadActionDontCare,
+        .godraysSamplePairing = (bool)godraysSamplePairing,
+        .deferredFinalRoi = (bool)deferredFinalRoi,
+        .lazyImagePingRts = (bool)lazyImagePingRts,
+        .puppetEffectCompaction = (bool)puppetEffectCompaction,
+        .puppetSparseTemporalEffects = (bool)puppetSparseTemporalEffects,
+        .textSupersampling = (bool)textSupersampling,
+    };
+    const SceneMacOS::RenderOptionsEnvironment environment{
+        .frameInterpolationAvailable = frameInterpolationAvailable,
+        .sceneHasVideo = sceneHasVideo,
+    };
+    const SceneMacOS::RenderOptionsTranslation translation =
+        SceneMacOS::translateRenderOptions(_options, request, environment);
+
+    if (translation.shouldLogMsaaWarning) {
         NSLog(@"[SceneAppController] MSAA requested: %dx — renderer rebuild scheduled. "
               @"Note: actual MSAA rendering is not yet wired into the render pipeline; "
               @"the setting is stored in MetalRendererOptions.msaaSampleCount but the "
               @"RenderTargetPool / pipeline cache still produce single-sample targets.",
-              (int)normalizedSampleCount);
+              (int)translation.options.msaaSampleCount);
     }
-    _options.maxFps = std::max(0.0, maxFps);
-    _options.enableAdaptiveFrameRate = (bool)adaptiveFrameRate;
-    _options.metalfxScale = scale;
-    _options.metalfxPolicy = normalizedMetalFXPolicy;
-    _options.enableAggressiveOptimization = aggressiveOptimization;
-    _options.msaaSampleCount = normalizedSampleCount;
-    // FI can now be chained after MetalFX upscaling: render/Temporal/Spatial
-    // produces display-resolution color, then FI consumes that stream.
-    const bool manualUpscale =
-        normalizedMetalFXPolicy == Metal::MetalFXRoutingPolicy::Spatial ||
-        normalizedMetalFXPolicy == Metal::MetalFXRoutingPolicy::Temporal;
-    if (effectiveFI && manualUpscale) {
+
+    _options = translation.options;
+    if (translation.shouldLogFrameInterpolationAfterUpscale) {
         NSLog(@"[SceneAppController] Frame Interpolation enabled after MetalFX Upscale.");
     }
-    _options.enableFrameInterpolation = (bool)effectiveFI;
-    _options.enableShaderMotionInjection =
-        normalizedMetalFXPolicy == Metal::MetalFXRoutingPolicy::Temporal &&
-        (bool)shaderMotionInjection;
-    // Dynamic resolution: independent toggle.  It owns the internal render
-    // scale while active (overriding the manual metalfxScale slider) and is
-    // skipped while FI is active.  Routed through updateOptions(), which
-    // rebuilds the spatial scaler via drawableSizeChanged() on change.
-    _options.enableDynamicResolution =
-        manualUpscale && (bool)dynamicResolution;
-    _options.enableLoadActionDontCare = (bool)loadActionDontCare;
-    _options.enableGodraysSamplePairing = (bool)godraysSamplePairing;
-    _options.enableDeferredFinalRoi = (bool)deferredFinalRoi;
-    _options.enableLazyImagePingRts = (bool)lazyImagePingRts;
-    _options.enableTextSupersampling = (bool)textSupersampling;
-    switch (dynamicDistortionQuality) {
-        case 1:
-            _options.dynamicDistortionQuality = Metal::DynamicDistortionQuality::Balanced;
-            break;
-        case 2:
-            _options.dynamicDistortionQuality = Metal::DynamicDistortionQuality::Aggressive;
-            break;
-        case 3:
-            _options.dynamicDistortionQuality = Metal::DynamicDistortionQuality::Auto;
-            break;
-        default:
-            _options.dynamicDistortionQuality = Metal::DynamicDistortionQuality::Off;
-            break;
-    }
-    switch (maskBoundaryReconstructionQuality) {
-        case 1:
-            _options.maskBoundaryReconstructionQuality =
-                Metal::MaskBoundaryReconstructionQuality::Balanced;
-            break;
-        case 2:
-            _options.maskBoundaryReconstructionQuality =
-                Metal::MaskBoundaryReconstructionQuality::Performance;
-            break;
-        default:
-            _options.maskBoundaryReconstructionQuality =
-                Metal::MaskBoundaryReconstructionQuality::Off;
-            break;
-    }
-    switch (outputScalingMode) {
-        case 0:
-            _options.outputScalingMode = Metal::OutputScalingMode::Stretch;
-            break;
-        case 1:
-            _options.outputScalingMode = Metal::OutputScalingMode::Contain;
-            break;
-        default:
-            _options.outputScalingMode = Metal::OutputScalingMode::Cover;
-            break;
-    }
+
+    const bool metalfxChanged = translation.metalfxChanged;
+    const bool msaaChanged = translation.msaaChanged;
+    const bool fiChanged = translation.frameInterpolationChanged;
 
     const VideoWallpaperScalingMode videoScalingMode =
         videoScalingModeForOutput(_options.outputScalingMode);
@@ -2550,10 +2275,19 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
     else dispatch_async(dispatch_get_main_queue(), applyPresentationOptions);
 
     dispatch_async(_renderQueue, ^{
-        applyDrawableCountPolicy(_layer, _options.maxFps);
-        applyDrawableCountPolicy(_previewLayer, _options.maxFps);
+        applyDrawableCountPolicy(
+            _layer,
+            _options.maxFps,
+            _options.enableFrameInterpolation);
+        applyDrawableCountPolicy(
+            _previewLayer,
+            _options.maxFps,
+            _options.enableFrameInterpolation);
         applyMouseInputToRuntime(_scene, _wallpaperMouseInput01, _layer, _options.outputScalingMode);
-        applyMouseInputToRuntime(_previewScene, _previewMouseInput01, _previewLayer, _options.outputScalingMode);
+        applyMouseInputToRuntime(_previewScene,
+                                 _previewMouseInput01,
+                                 _previewLayer,
+                                 _options.outputScalingMode);
         // MSAA and MetalFX both need the renderer rebuilt because they
         // change the render target textures and pipeline descriptors.
         // FI reconfigures in updateOptions() via drawableSizeChanged(),
@@ -2588,29 +2322,11 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 }
 
 - (NSInteger)currentMetalFXPolicy {
-    switch (_options.metalfxPolicy) {
-        case Metal::MetalFXRoutingPolicy::Native:
-            return 1;
-        case Metal::MetalFXRoutingPolicy::Spatial:
-            return 2;
-        case Metal::MetalFXRoutingPolicy::Temporal:
-            return 3;
-        case Metal::MetalFXRoutingPolicy::Automatic:
-        default:
-            return 0;
-    }
+    return (NSInteger)SceneMacOS::rawMetalFXPolicy(_options.metalfxPolicy);
 }
 
 - (NSInteger)currentOutputScalingMode {
-    switch (_options.outputScalingMode) {
-        case Metal::OutputScalingMode::Stretch:
-            return 0;
-        case Metal::OutputScalingMode::Contain:
-            return 1;
-        case Metal::OutputScalingMode::Cover:
-        default:
-            return 2;
-    }
+    return (NSInteger)SceneMacOS::rawOutputScalingMode(_options.outputScalingMode);
 }
 
 - (BOOL)isAggressiveOptimizationEnabled {
@@ -2618,29 +2334,13 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 }
 
 - (NSInteger)currentDynamicDistortionQuality {
-    switch (_options.dynamicDistortionQuality) {
-        case Metal::DynamicDistortionQuality::Auto:
-            return 3;
-        case Metal::DynamicDistortionQuality::Balanced:
-            return 1;
-        case Metal::DynamicDistortionQuality::Aggressive:
-            return 2;
-        case Metal::DynamicDistortionQuality::Off:
-        default:
-            return 0;
-    }
+    return (NSInteger)SceneMacOS::rawDynamicDistortionQuality(
+        _options.dynamicDistortionQuality);
 }
 
 - (NSInteger)currentMaskBoundaryReconstructionQuality {
-    switch (_options.maskBoundaryReconstructionQuality) {
-        case Metal::MaskBoundaryReconstructionQuality::Balanced:
-            return 1;
-        case Metal::MaskBoundaryReconstructionQuality::Performance:
-            return 2;
-        case Metal::MaskBoundaryReconstructionQuality::Off:
-        default:
-            return 0;
-    }
+    return (NSInteger)SceneMacOS::rawMaskBoundaryReconstructionQuality(
+        _options.maskBoundaryReconstructionQuality);
 }
 
 - (NSInteger)currentAntiAliasingSampleCount {
@@ -2673,6 +2373,14 @@ static CVReturn DisplayLinkCallback(CVDisplayLinkRef,
 
 - (BOOL)isLazyImagePingRtsEnabled {
     return _options.enableLazyImagePingRts;
+}
+
+- (BOOL)isPuppetEffectCompactionEnabled {
+    return _options.enablePuppetEffectCompaction;
+}
+
+- (BOOL)isPuppetSparseTemporalEffectsEnabled {
+    return _options.enablePuppetSparseTemporalEffects;
 }
 
 - (BOOL)isTextSupersamplingEnabled {

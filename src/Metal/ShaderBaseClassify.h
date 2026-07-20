@@ -57,6 +57,15 @@ inline bool isProceduralReactiveZeroMotionShaderBase(const std::string& shaderBa
            endsWith(shaderBase, "/effects/333");
 }
 
+inline bool isParticleReactiveZeroMotionShaderBase(
+    const std::string& shaderBase) {
+    // Particle identities are not stable across births/deaths.  The Temporal
+    // particle provider therefore writes zero motion plus a conservative
+    // reactive footprint instead of claiming an analytical velocity field.
+    return shaderBase == "genericparticle" ||
+           shaderBase == "genericropeparticle";
+}
+
 inline int comboValueOr(const std::map<std::string, int>& combos,
                         const std::string& key,
                         int fallback) {

@@ -50,12 +50,56 @@
 #include "SceneRuntime/TextureBindingResolver.h"
 #include "SceneRuntime/WEQuadGeometry.h"
 #include "SceneRuntime/UniformWrite.h"
+#include "SceneRuntime/ViewportPlacement.h"
+#include "Metal/MetalRendererOptions.h"
 #include "Metal/WEEffectPipelineCache.h"
 #include "Metal/RenderTargetPool.h"
 #include "Assets/TextureLoader.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 namespace SceneRuntime {
+
+inline ViewportScaleMode viewportScaleModeForOutput(Metal::OutputScalingMode mode) {
+    switch (mode) {
+        case Metal::OutputScalingMode::Stretch:
+            return ViewportScaleMode::Stretch;
+        case Metal::OutputScalingMode::Contain:
+            return ViewportScaleMode::Contain;
+        case Metal::OutputScalingMode::Cover:
+            return ViewportScaleMode::Cover;
+    }
+    return ViewportScaleMode::Cover;
+}
+
+// MetalFX Spatial renders the scene framebuffer at the user-selected internal
+// scale.  Keep every object-local effect surface in that same resolution
+// domain: an authored WxH effect RT becomes W*scaleX by H*scaleY physically,
+// while shaders continue to observe the authored dimensions.  This is a
+// deliberately forceful policy (including masks, text, puppets, shapes,
+// compose children, and explicit RT users); set SCENE_METALFX_OBJECT_RT_SCALE=0
+// only for rollback/A-B diagnosis.
+inline bool forceMetalFXEffectRtScale(const RenderResolutionContext& resolution) {
+    static const bool kEnabled = envFlag("SCENE_METALFX_OBJECT_RT_SCALE", true);
+    return kEnabled &&
+           resolution.upscalingActive() &&
+           resolution.upscalePath == UpscalePath::MetalFXSpatial;
+}
+
+inline PixelExtent forceScaledEffectExtent(const RenderResolutionContext& resolution,
+                                           int logicalWidth,
+                                           int logicalHeight) {
+    const int safeWidth = std::max(1, logicalWidth);
+    const int safeHeight = std::max(1, logicalHeight);
+    if (!forceMetalFXEffectRtScale(resolution)) {
+        return PixelExtent{safeWidth, safeHeight};
+    }
+    return PixelExtent{
+        std::max(1, (int)std::lround((double)safeWidth *
+                                    (double)resolution.internalScaleX())),
+        std::max(1, (int)std::lround((double)safeHeight *
+                                    (double)resolution.internalScaleY())),
+    };
+}
 
 // Environment-flag parsing (cachedGetenv / envFlag / envInt / cacheDebugEnabled) and
 // the TransparentString* cache helpers now live in RuntimeEnvOptions.h, included above.

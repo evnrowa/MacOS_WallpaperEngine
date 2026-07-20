@@ -118,6 +118,9 @@ set(SCENE_RUNTIME_COMMON_SOURCES
     src/Metal/PremulAlphaMode.mm
     src/Metal/UniformRing.mm
     src/Metal/WEEffectPipelineCache.mm
+    src/Metal/EffectDomainTransform.cpp
+    src/Metal/PuppetEffectCompactAtlas.mm
+    src/Metal/PuppetSparseEffectCache.mm
     src/Metal/WEEffectAlphaDomainRewrites.cpp
     src/Metal/WEEffectPremulRewrites.cpp
     src/Metal/ShaderMotionInjection.cpp
@@ -128,6 +131,7 @@ set(SCENE_RUNTIME_COMMON_SOURCES
     src/SceneRuntime/LayerEvaluatorProfile.cpp
     src/SceneRuntime/LayerRenderStrategy.cpp
     src/SceneRuntime/SceneAnimation.cpp
+    src/SceneRuntime/SceneTransformAnimation.cpp
     src/SceneRuntime/SceneConstantAnimation.cpp
     src/SceneRuntime/SceneScriptAnimation.cpp
     src/SceneRuntime/SceneScriptAnimationReadback.cpp
@@ -145,14 +149,62 @@ set(SCENE_RUNTIME_COMMON_SOURCES
     src/SceneRuntime/SceneLoader.cpp
     src/SceneRuntime/SceneGraph.cpp
     src/SceneRuntime/TransformResolver.cpp
+    src/SceneRuntime/SceneMediaScriptIntegration.mm
+    src/SceneRuntime/SceneScriptRuntimeBridge.cpp
     src/SceneRuntime/SceneRenderer.mm
+    src/SceneRuntime/SceneRendererSceneEncoders.mm
+    src/SceneRuntime/SceneRendererComposeDispatch.mm
+    src/SceneRuntime/SceneRendererComposeGroup.mm
+    src/SceneRuntime/SceneRendererComposePasses.mm
+    src/SceneRuntime/SceneRendererCursorEvents.mm
+    src/SceneRuntime/SceneRendererDeferredComposites.mm
+    src/SceneRuntime/SceneRendererDeferredFinalROI.mm
+    src/SceneRuntime/SceneRendererFrameFinalize.mm
+    src/SceneRuntime/SceneRendererFrameObjects.mm
+    src/SceneRuntime/SceneRendererFramePlan.mm
+    src/SceneRuntime/SceneRendererFrameSetup.mm
+    src/SceneRuntime/SceneRendererFrameUpdate.mm
+    src/SceneRuntime/SceneRendererLifecycle.mm
+    src/SceneRuntime/SceneRendererTextureBindings.mm
     src/SceneRuntime/SceneRendererDraw.mm
+    src/SceneRuntime/SceneRendererNativeDraw.mm
+    src/SceneRuntime/SceneRendererWEBuiltinUniforms.mm
+    src/SceneRuntime/SceneRendererWEPlainUniforms.mm
+    src/SceneRuntime/SceneRendererWETextureBindings.mm
+    src/SceneRuntime/SceneRendererWEVertexGeometry.mm
     src/SceneRuntime/SceneRendererBloomPost.mm
     src/SceneRuntime/SceneDirectionalShadow.mm
     src/SceneRuntime/SceneRendererModels.mm
     src/SceneRuntime/SceneRendererDynamicLayers.mm
     src/SceneRuntime/EffectInputJndProbe.mm
+    src/SceneRuntime/EffectOptimization/EffectOptimizationTypes.cpp
+    src/SceneRuntime/EffectOptimization/EffectSourceIdentity.cpp
+    src/SceneRuntime/EffectOptimization/EffectCandidateRegistry.cpp
+    src/SceneRuntime/EffectOptimization/DerivedEffectVariantCache.cpp
+    src/SceneRuntime/EffectOptimization/FrameUniformLiftLowering.cpp
+    src/SceneRuntime/EffectOptimization/EffectOptimizer.cpp
+    src/SceneRuntime/EffectOptimization/EffectOptimizationSceneBoundary.cpp
+    src/SceneRuntime/EffectOptimization/EffectOptimizationMetalPreflight.mm
+    src/SceneRuntime/EffectOptimization/EffectOptimizedSceneLoader.mm
+    src/SceneRuntime/SceneRendererEffectGeometry.mm
+    src/SceneRuntime/SceneRendererEffectMotion.mm
+    src/SceneRuntime/SceneRendererEffectPassStages.mm
+    src/SceneRuntime/SceneRendererEffectPingTargets.mm
+    src/SceneRuntime/SceneRendererEffectSubrectRemap.mm
+    src/SceneRuntime/SceneRendererImageAlphaPolicy.mm
+    src/SceneRuntime/SceneRendererImageDirectScene.mm
     src/SceneRuntime/SceneRendererImageObject.mm
+    src/SceneRuntime/SceneRendererPuppetEffectCompact.mm
+    src/SceneRuntime/SceneRendererPuppetSparseEffect.mm
+    src/SceneRuntime/SceneRendererMaterialPrepassCache.mm
+    src/SceneRuntime/SceneRendererPassthroughDeferredFinal.mm
+    src/SceneRuntime/SceneRendererPassthroughObjectSpace.mm
+    src/SceneRuntime/SceneRendererPassthroughOwnerEffects.mm
+    src/SceneRuntime/SceneRendererPassthroughSceneEffects.mm
+    src/SceneRuntime/SceneRendererPassthroughSceneFetch.mm
+    src/SceneRuntime/SceneRendererPuppetAlbedo.mm
+    src/SceneRuntime/SceneRendererPuppetClipGraph.mm
+    src/SceneRuntime/SceneRendererPuppetSkinning.mm
     src/SceneRuntime/TextLayerRenderer.mm
     src/SceneRuntime/SceneRendererParticles.mm
     src/SceneRuntime/SceneRendererEffectProfile.mm
@@ -161,6 +213,17 @@ set(SCENE_RUNTIME_COMMON_SOURCES
     src/SceneRuntime/Script/WEScriptPrelude.mm
     src/SceneRuntime/Script/WEScriptRuntime.mm
     src/SceneRuntime/PuppetAnimationController.mm
+    src/SceneRuntime/PuppetEffectDomainPlan.cpp
+    src/SceneRuntime/EffectSampleReach.cpp
+    src/SceneRuntime/StaticMaskSupport.cpp
+    src/SceneRuntime/PuppetEffectDependencyPlan.cpp
+    src/SceneRuntime/PuppetEffectRuntimePlan.cpp
+    src/SceneRuntime/PuppetSparseEffectPlan.cpp
+    src/SceneRuntime/PuppetEffectGenerationState.cpp
+    src/SceneRuntime/PuppetEffectDirtyTracker.cpp
+    src/SceneRuntime/PuppetSparseEffectScheduler.cpp
+    src/SceneRuntime/PuppetEffectCheckpointPolicy.cpp
+    src/SceneRuntime/PuppetEffectDomainAudit.cpp
 
     ${SCENE_PROJECT_DATA_SOURCES})
 
@@ -240,14 +303,26 @@ if(SCENE_MACOS_BUILD_APP)
         src/MacApp/main.mm
         src/MacApp/Bridge/MetalView.mm
         src/MacApp/Bridge/SceneAppController.mm
+        src/MacApp/Bridge/SceneRenderOptionsTranslation.cpp
+        src/MacApp/Bridge/ScenePreviewSession.mm
+        src/MacApp/Wallpaper/SceneWallpaperLoader.mm
         src/MacApp/Wallpaper/WallpaperProjectDescriptor.cpp
         src/MacApp/Wallpaper/VideoWallpaperPlayer.mm
         src/MacApp/Wallpaper/WebWallpaperPlayer.mm
         third_party/stb/stb_vorbis.c
+        src/MacApp/UI/AppModelTypes.swift
         src/MacApp/UI/AppModels.swift
+        src/MacApp/UI/AppSettingsComponents.swift
+        src/MacApp/UI/AppSettingsStore.swift
         src/MacApp/UI/PropertyCondition.swift
+        src/MacApp/UI/PrivacyPermissionManager.swift
+        src/MacApp/UI/ProjectPropertyOverrideStore.swift
+        src/MacApp/UI/ProjectPropertyParser.swift
+        src/MacApp/UI/RenderSettingsModel.swift
         src/MacApp/UI/MetalViewRepresentable.swift
         src/MacApp/UI/ContentView.swift
+        src/MacApp/UI/WallpaperSettingsView.swift
+        src/MacApp/UI/WallpaperLibrary.swift
         src/MacApp/UI/HTMLText.swift
         src/MacApp/UI/AppRootViewProvider.swift
         src/Metal/MetalFXAutoPolicy.cpp

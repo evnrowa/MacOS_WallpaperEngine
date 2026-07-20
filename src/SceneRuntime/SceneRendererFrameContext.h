@@ -290,6 +290,32 @@ struct FrameEncoderStats {
     int shaderMotionComposeColorCoverageUses = 0;
     int shaderMotionDeferredFinalCarriesCurrent = 0;
     int shaderMotionZeroIntermediateSkips = 0;
+    int effectIdentitySkips = 0;
+    int puppetEffectCompactAttempts = 0;
+    int puppetEffectCompactCommits = 0;
+    int puppetEffectCompactFallbacks = 0;
+    int puppetEffectCompactSourceCopies = 0;
+    int puppetEffectCompactDirectSourceEmissions = 0;
+    int puppetEffectCompactDirectSourceDraws = 0;
+    int puppetEffectCompactGroupDraws = 0;
+    uint64_t puppetEffectCompactFullPixelPasses = 0;
+    uint64_t puppetEffectCompactPixelPasses = 0;
+    int puppetSparseEffectAttempts = 0;
+    int puppetSparseEffectCommits = 0;
+    int puppetSparseEffectFallbacks = 0;
+    int puppetSparseEffectWholeHits = 0;
+    int puppetSparseEffectWholeMisses = 0;
+    int puppetSparseEffectDirtyGroups = 0;
+    int puppetSparseEffectWaves = 0;
+    int puppetSparseEffectGroupDraws = 0;
+    int puppetSparseEffectScissorDraws = 0;
+    int puppetSparseEffectSeedCopies = 0;
+    int puppetSparseEffectPatchCopies = 0;
+    int puppetSparseEffectPrefixDrawsSkipped = 0;
+    uint64_t puppetSparseEffectFullPixelPasses = 0;
+    uint64_t puppetSparseEffectPixelPasses = 0;
+    uint64_t puppetSparseEffectPersistentBytes = 0;
+    int effectIdentityBypassObjects = 0;
     int shaderMotionQueuedComposites = 0;
     int shaderMotionCompositeBatches = 0;
     int shaderMotionTemporalQueuedComposites = 0;
@@ -369,6 +395,16 @@ struct PendingShaderMotionComposite {
     std::array<WEQuadVertex, 6> vertices = {};
     std::optional<MTLScissorRect> scissor;
     std::array<float, 4> params = {};
+    // Current-frame depth can reuse this exact central-composite quad and
+    // coverage when an object (notably Puppet or a compose owner) is outside
+    // the rigid P3 history provider. Scene index retains global painter order.
+    std::optional<int> depthOwnershipObjectId;
+    int depthOwnershipSceneIndex = -1;
+    // A Puppet is counted as represented only after this deferred item has
+    // actually reached the central Temporal target.  Keeping the id on the
+    // queued draw prevents an allocation/PSO/encoder failure from turning a
+    // merely scheduled item into a false-positive FI capability proof.
+    std::optional<int> puppetObjectId;
 };
 
 // ---------------------------------------------------------------------------
@@ -557,12 +593,39 @@ struct RenderFrameContext {
     Metal::DynamicDistortionQuality dynamicDistortionQuality{};
     bool deferredFinalRoiEnabled = false;
     bool lazyImagePingRtsEnabled = true;
+    bool puppetEffectCompactionEnabled = false;
+    bool puppetSparseTemporalEffectsEnabled = false;
     bool maskBoundaryReconstructionEnabled = false;
     float maskBoundaryReconstructionScale = 0.5f;
     RenderResolutionContext resolution;
     id<MTLTexture> temporalMotionTexture = nil;
     id<MTLTexture> temporalReactiveMaskTexture = nil;
     bool shaderMotionOutputEnabled = false;
+    // P4 object-level proof ledger. These sets are populated only when the
+    // dedicated/global renderer-motion path asks SceneRenderer to prove that
+    // every visible Puppet reached the central motion texture with matching
+    // current/previous skinning data.
+    bool puppetMotionProviderActive = false;
+    bool puppetMotionObservationComplete = false;
+    std::unordered_set<int> puppetMotionCandidateObjectIds;
+    std::unordered_set<int> puppetMotionPoseReadyObjectIds;
+    std::unordered_set<int> puppetMotionEncodedObjectIds;
+    bool objectMotionGeometryOutputEnabled = false;
+    bool objectDepthGeometryOutputEnabled = false;
+    std::vector<SceneObjectMotionGeometry>* objectMotionGeometries = nullptr;
+    std::vector<SceneObjectMotionCoverageSource>*
+        objectMotionCoverageSources = nullptr;
+    bool objectMotionObservationComplete = false;
+    const char* objectMotionObservationIncompleteReason = nullptr;
+    int objectMotionObservationIncompleteObjectId = -1;
+    void invalidateObjectMotionObservation(const char* reason,
+                                           int objectId = -1) {
+        objectMotionObservationComplete = false;
+        if (objectMotionObservationIncompleteReason == nullptr) {
+            objectMotionObservationIncompleteReason = reason;
+            objectMotionObservationIncompleteObjectId = objectId;
+        }
+    }
     bool shaderMotionUnsupportedTemporalThisFrame = false;
     bool temporalMotionTextureNeedsClear = false;
     float textSupersampleScale = 1.0f;
@@ -637,6 +700,32 @@ struct RenderFrameContext {
     bool hasVisibleParticles = false;
     std::vector<const SceneObject*> overlayAfterParticles;
     std::unordered_set<int> overlayAfterParticleIds;
+    // Sorted particle ids routed out of the base pass. P5c may own only a
+    // painter-order suffix; remaining interleaved particles stay in history.
+    std::span<const int> lateParticleOverlayIds;
+    bool lateParticleOverlayPass = false;
+    // P5e local discard plus the opt-in P5f sparse FI motion stream. IDs are
+    // base/history particle systems (late-overlay systems are excluded). Live
+    // geometry writes motion plus a current R8 footprint through MRT; the
+    // renderer unions that footprint with the immediately previous real frame.
+    std::span<const int> temporalParticleReactiveIds;
+    id<MTLTexture> temporalParticleReactiveCurrentMask = nil;
+    bool temporalParticleReactiveCurrentMaskInitialized = false;
+    std::unordered_set<int> temporalParticleReactiveVisibleIds;
+    std::unordered_set<int> temporalParticleReactiveVisitedIds;
+    std::unordered_set<int> temporalParticleReactiveEncodedIds;
+    std::unordered_set<int> temporalParticleReactiveNoDrawIds;
+    bool temporalParticleReactiveResourcesReady = false;
+    bool temporalParticleReactiveShaderUnsupported = false;
+    bool temporalParticleMotionRequested = false;
+    bool temporalParticleMotionResourcesReady = false;
+    std::unordered_set<int> temporalParticleMotionEncodedIds;
+    std::uint64_t temporalParticleMotionCurrentQuads = 0;
+    std::uint64_t temporalParticleMotionExactQuads = 0;
+    std::uint64_t temporalParticleMotionFallbackQuads = 0;
+    std::uint64_t temporalParticleMotionDeathQuads = 0;
+    std::uint64_t temporalParticleMotionUploadedVertexBytes = 0;
+    bool temporalParticleMotionShaderUnsupported = false;
 
     // --- Compose layer FBO (experimental, SCENE_COMPOSELAYER_FBO=1) -------
     // Populated by renderComposeGroupCtx() while the compose pass is active;

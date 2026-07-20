@@ -24,6 +24,8 @@
 #include "WallpaperEngine/Logging/Log.h"
 
 #include "PuppetAnimationController.h"
+#include "PuppetEffectRuntimePlan.h"
+#include "PuppetSparseEffectPlan.h"
 #include "RenderTargetNames.h"
 #include "RuntimeEnvOptions.h"
 #include "SceneAnimation.h"
@@ -166,7 +168,97 @@ struct MaterialPassDecl {
     std::vector<ShaderConstantAnimation> constantAnimations;
     std::vector<std::string> timeStageConstantNames;
     std::vector<ScriptSharedColorBinding> scriptSharedColorBindings;
+    ScenePass::CertifiedIdentityClass certifiedIdentityClass =
+        ScenePass::CertifiedIdentityClass::None;
 };
+
+std::string normalizedIdentityShaderSource(const std::string& source) {
+    std::string withoutComments;
+    withoutComments.reserve(source.size());
+    for (size_t i = 0; i < source.size();) {
+        if (i + 1 < source.size() && source[i] == '/' && source[i + 1] == '/') {
+            while (i < source.size() && source[i] != '\n') ++i;
+            continue;
+        }
+        if (i + 1 < source.size() && source[i] == '/' && source[i + 1] == '*') {
+            i += 2;
+            bool closed = false;
+            while (i + 1 < source.size() &&
+                   !(source[i] == '*' && source[i + 1] == '/')) {
+                ++i;
+            }
+            if (i + 1 < source.size()) {
+                i += 2;
+                closed = true;
+            }
+            if (!closed) return {};
+            continue;
+        }
+        withoutComments.push_back(source[i++]);
+    }
+
+    std::string normalized;
+    normalized.reserve(withoutComments.size());
+    for (const char byte : withoutComments) {
+        const unsigned char c = static_cast<unsigned char>(byte);
+        if (!std::isspace(c)) normalized.push_back(static_cast<char>(c));
+    }
+    return normalized;
+}
+
+ScenePass::CertifiedIdentityClass certifyIdentityShader(
+    const std::string& shader,
+    WallpaperEngine::Assets::AssetLocator& assets) {
+    if (shader != "effects/opacity") return ScenePass::CertifiedIdentityClass::None;
+    try {
+        const std::string fragment = assets.fragmentShader(shader);
+        const std::string vertex = assets.vertexShader(shader);
+        if (fragment.find("#define") != std::string::npos ||
+            fragment.find("#include") != std::string::npos ||
+            vertex.find("#define") != std::string::npos ||
+            vertex.find("#include") != std::string::npos) {
+            return ScenePass::CertifiedIdentityClass::None;
+        }
+        // Compare the complete normalized sources, not only main().  A file
+        // with the canonical entry body but an extra helper/overload or altered
+        // global declaration is not the built-in semantic template.
+        static const std::string kFragment = normalizedIdentityShaderSource(R"GLSL(
+varying vec4 v_TexCoord;
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+uniform float g_UserAlpha;
+void main() {
+    vec4 albedo = texSample2D(g_Texture0, v_TexCoord.xy);
+#if MASK
+    float mask = texSample2D(g_Texture1, v_TexCoord.zw).r;
+#else
+    float mask = 1.0;
+#endif
+    albedo.a *= mask * g_UserAlpha;
+    gl_FragColor = albedo;
+}
+)GLSL");
+        static const std::string kVertex = normalizedIdentityShaderSource(R"GLSL(
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture1Resolution;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord.xy = a_TexCoord;
+    v_TexCoord.zw = vec2(v_TexCoord.x * g_Texture1Resolution.z / g_Texture1Resolution.x,
+                         v_TexCoord.y * g_Texture1Resolution.w / g_Texture1Resolution.y);
+}
+)GLSL");
+        if (normalizedIdentityShaderSource(fragment) == kFragment &&
+            normalizedIdentityShaderSource(vertex) == kVertex) {
+            return ScenePass::CertifiedIdentityClass::NeutralOpacity;
+        }
+    } catch (...) {
+    }
+    return ScenePass::CertifiedIdentityClass::None;
+}
 
 std::vector<MaterialPassDecl> loadMaterialPasses(const std::string& filename, WallpaperEngine::Assets::AssetLocator& assets, const Properties& properties) {
     const auto materialJson = JSON::parse(assets.readString(filename));
@@ -211,6 +303,7 @@ std::vector<MaterialPassDecl> loadMaterialPasses(const std::string& filename, Wa
         if (usertextures.has_value()) applyUserTextureBindings(p.textures, *usertextures, properties);
         p.combos = combos.has_value() ? parseCombosObjectIntOnly(*combos) : std::map<std::string, int>{};
         p.comboDefaults = loadShaderComboDefaults(p.shader, assets);
+        p.certifiedIdentityClass = certifyIdentityShader(p.shader, assets);
         p.constants = constants.has_value() ? parseShaderConstants(*constants, properties) : ShaderConstantMap{};
         p.constantAnimations = constants.has_value()
             ? parseShaderConstantAnimations(*constants, p.constants, false)
@@ -322,6 +415,7 @@ void appendMaterialPassDecls(SceneRuntime& runtime,
         p.constantAnimations = std::move(mp.constantAnimations);
         p.timeStageConstantNames = std::move(mp.timeStageConstantNames);
         p.scriptSharedColorBindings = std::move(mp.scriptSharedColorBindings);
+        p.certifiedIdentityClass = mp.certifiedIdentityClass;
         if (!p.timeStageConstantNames.empty()) {
             runtime.timeStage.hasBindings = true;
         }
@@ -1906,6 +2000,7 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
             p.constantAnimations = std::move(mp.constantAnimations);
             p.timeStageConstantNames = std::move(mp.timeStageConstantNames);
             p.scriptSharedColorBindings = std::move(mp.scriptSharedColorBindings);
+            p.certifiedIdentityClass = mp.certifiedIdentityClass;
             if (!p.timeStageConstantNames.empty()) {
                 runtime.timeStage.hasBindings = true;
             }
@@ -1950,15 +2045,29 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
 
                 const EffectDecl effect = loadEffect(effectFile, assets);
 
+                const size_t effectPassBase = obj.effectPasses.size();
+                std::vector<size_t> effectDeclFirstExpandedPass(
+                    effect.passes.size(), std::numeric_limits<size_t>::max());
+                std::vector<std::pair<size_t, uint32_t>> pendingConstantSources;
+
                 // effect 自定义 fbos 必须被注册（含 scale/unique）
                 for (const auto& fbo : effect.fbos) {
-                    runtime.rts.create(fbo.name, {.scale = fbo.scale, .unique = fbo.unique});
+                    runtime.rts.create(fbo.name, {
+                        .scale = fbo.scale,
+                        .unique = fbo.unique,
+                        .pixelFormat = fbo.pixelFormat,
+                        .fixedWidth = fbo.fixedWidth,
+                        .fixedHeight = fbo.fixedHeight,
+                    });
                 }
 
                 // 展开 effect pass：一个 effect pass 可能带 material（且 material 可能含多个 passes）
                 // 对齐 CImage.cpp：对每个 effect pass，如果 material 缺失则按 command 生成 command pass；否则展开 material passes
                 size_t overrideIndex = 0;
-                for (const auto& ep : effect.passes) {
+                for (size_t effectDeclIndex = 0;
+                     effectDeclIndex < effect.passes.size();
+                     ++effectDeclIndex) {
+                    const auto& ep = effect.passes[effectDeclIndex];
                     // command pass（无 material）
                     if (!ep.material.has_value()) {
                         ScenePass p;
@@ -1966,6 +2075,7 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
                         p.binds = ep.binds;
                         p.source = ep.source;
                         p.target = ep.target;
+                        p.auxiliary = ep.auxiliary;
                         p.effectVisible = cloneUserSetting(visible);
 
                         // preserve effect instance metadata when available
@@ -1981,13 +2091,22 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
                             runtime.rts.create(nm);
                         }
 
+                        const size_t newPassIndex = obj.effectPasses.size();
+                        effectDeclFirstExpandedPass[effectDeclIndex] = newPassIndex;
                         obj.effectPasses.push_back(std::move(p));
+                        if (ep.constantSourcePass.has_value()) {
+                            pendingConstantSources.emplace_back(
+                                newPassIndex, *ep.constantSourcePass);
+                        }
                         continue;
                     }
 
                     // material-backed effect pass
                     // overrides 内含 ShaderConstantMap(unique_ptr)，不可拷贝；这里用指针引用。
-                    const ImageEffectOverrideDecl* passOverrides = (overrideIndex < overrides.size()) ? &overrides[overrideIndex] : nullptr;
+                    const ImageEffectOverrideDecl* passOverrides =
+                        ep.consumesOverride && overrideIndex < overrides.size()
+                            ? &overrides[overrideIndex]
+                            : nullptr;
 
                     auto effectMaterialPasses = loadMaterialPasses(*ep.material, assets, properties);
                     for (auto& mp : effectMaterialPasses) {
@@ -2006,12 +2125,14 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
                         p.constantAnimations = std::move(mp.constantAnimations);
                         p.timeStageConstantNames = std::move(mp.timeStageConstantNames);
                         p.scriptSharedColorBindings = std::move(mp.scriptSharedColorBindings);
+                        p.certifiedIdentityClass = mp.certifiedIdentityClass;
                         if (!p.timeStageConstantNames.empty()) {
                             runtime.timeStage.hasBindings = true;
                         }
                         p.binds = ep.binds;
                         p.source = ep.source;
                         p.target = ep.target;
+                        p.auxiliary = ep.auxiliary;
                         p.effectVisible = cloneUserSetting(visible);
 
                         // preserve effect instance metadata when available
@@ -2055,7 +2176,16 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
                         if (p.target.has_value()) runtime.rts.create(*p.target);
 
                         const int newPassIndex = (int)obj.effectPasses.size();
+                        if (effectDeclFirstExpandedPass[effectDeclIndex] ==
+                            std::numeric_limits<size_t>::max()) {
+                            effectDeclFirstExpandedPass[effectDeclIndex] =
+                                (size_t)newPassIndex;
+                        }
                         obj.effectPasses.push_back(std::move(p));
+                        if (ep.constantSourcePass.has_value()) {
+                            pendingConstantSources.emplace_back(
+                                (size_t)newPassIndex, *ep.constantSourcePass);
+                        }
 
                         // Audio-script-driven override constants on this
                         // pass (mumu's shake-effect `audioamount` is the
@@ -2081,9 +2211,43 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
                         }
                     }
 
-                    if (overrideIndex < overrides.size()) {
+                    if (ep.consumesOverride && overrideIndex < overrides.size()) {
                         overrideIndex++;
                     }
+                }
+
+                // Resolve only within this effect instance and fail closed for
+                // invalid/empty/self references.  The source may be a forward
+                // reference because all values are synchronized at frame start.
+                for (const auto& [destinationIndex, sourceDeclIndex] :
+                     pendingConstantSources) {
+                    if (destinationIndex < effectPassBase ||
+                        destinationIndex >= obj.effectPasses.size() ||
+                        sourceDeclIndex >= effectDeclFirstExpandedPass.size()) {
+                        continue;
+                    }
+                    const size_t sourceIndex =
+                        effectDeclFirstExpandedPass[sourceDeclIndex];
+                    if (sourceIndex == std::numeric_limits<size_t>::max() ||
+                        sourceIndex == destinationIndex ||
+                        sourceIndex < effectPassBase ||
+                        sourceIndex >= obj.effectPasses.size()) {
+                        continue;
+                    }
+                    obj.effectPasses[destinationIndex]
+                        .constantSourceEffectPass = sourceIndex;
+
+                    // Allocate the stable destination slots once at load time;
+                    // frame synchronization below only updates DynamicValue
+                    // payloads and performs no map insertion/allocation.
+                    auto seed = [&](const ShaderConstantMap& constants) {
+                        for (const auto& [key, setting] : constants) {
+                            obj.effectPasses[destinationIndex]
+                                .overrideConstants[key] = cloneUserSetting(setting);
+                        }
+                    };
+                    seed(obj.effectPasses[sourceIndex].constants);
+                    seed(obj.effectPasses[sourceIndex].overrideConstants);
                 }
             }
         }
@@ -2674,6 +2838,34 @@ SceneRuntime loadScene(const std::string& projectJsonPath, WallpaperEngine::Asse
                      " children=", g.childIds.size(),
                      " contiguous=", g.contiguousInSceneObjects ? 1 : 0);
         }
+    }
+
+    // Publish immutable PUEC topology/reach plans at the load boundary for
+    // every Puppet object. This is CPU-only metadata: the renderer allocates no
+    // compact atlas until the GUI setting or the environment capability route
+    // selects a registered plan. Keeping publication independent of activation
+    // lets the experimental switch take effect without a wallpaper reload.
+    for (auto& object : runtime.objects) {
+        if (!object.puppetController) continue;
+        object.puppetEffectRuntimePlan =
+            buildPuppetEffectRuntimePlan(object, runtime, assets);
+        const auto& runtimePlan = *object.puppetEffectRuntimePlan;
+        std::vector<uint32_t> shaderDependencyMasks;
+        shaderDependencyMasks.reserve(object.effectPasses.size());
+        for (const auto& pass : object.effectPasses) {
+            shaderDependencyMasks.push_back(
+                loadShaderRuntimeDependencyMask(pass.shaderName, assets));
+        }
+        object.puppetSparseEffectPlan =
+            std::make_shared<const PuppetSparseEffectPlan>(
+                buildPuppetSparseEffectPlan({
+                    .object = &object,
+                    .domain = &runtimePlan.compact,
+                    .dependency = &runtimePlan.dependency,
+                    .reach = &runtimePlan.reach,
+                    .shaderRuntimeDependencyMasks =
+                        std::move(shaderDependencyMasks),
+                }));
     }
 
     // Auto-detect: scenes that have any camera-parallax-eligible image with

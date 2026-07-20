@@ -20,6 +20,7 @@
 #include "RuntimeEnvOptions.h"
 #include "SceneAngleUnits.h"
 #include "SceneCameraMatrices.h"
+#include "TemporalJitterProjection.h"
 #include "SceneModelGeometry.h"
 #include "SceneModelMaterialCombos.h"
 #include "SceneReflectionCapture.h"
@@ -368,7 +369,9 @@ void SceneRenderer::renderModelObject(RenderFrameContext& ctx,
         ? ctx.transformResolver->resolveModelTransform(model)
         : ResolvedTransform{};
     glm::mat4 modelMatrix = modelMatrixFromResolved(transform);
-    glm::mat4 viewProj = modelPerspectiveViewProj(*ctx.scene, ctx.full);
+    glm::mat4 viewProj = temporalJitteredViewProjection(
+        modelPerspectiveViewProj(*ctx.scene, ctx.full),
+        ctx.resolution);
     glm::mat4 mvp = viewProj * modelMatrix;
     if (envFlag("SCENE_MODEL_IDENTITY_MATRICES", false)) {
         modelMatrix = glm::mat4(1.0f);

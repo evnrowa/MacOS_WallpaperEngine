@@ -752,9 +752,18 @@ class AssetLocator final {
     [[nodiscard]] std::optional<Data::Utils::ReadOnlyFileView> readFileView (const std::filesystem::path& path) const;
     [[nodiscard]] std::filesystem::path physicalPath (const std::filesystem::path& path) const;
 
+    // Product-owned, highest-priority derived assets. Replacement is atomic;
+    // clear restores the immutable mounted source without remounting or
+    // modifying user files.
+    void replaceDerivedTextAssets (
+        const std::vector<std::pair<std::filesystem::path, std::string>>& files);
+    void clearDerivedAssets () noexcept;
+    [[nodiscard]] std::size_t derivedAssetCount () const noexcept;
+
   private:
     ContainerUniquePtr filesystem_;
     scene_core::AssetRepository repository_;
+    std::shared_ptr<scene_core::MemoryStore> derivedOverlay_;
 };
 
 using AssetLocatorUniquePtr = std::unique_ptr<AssetLocator>;

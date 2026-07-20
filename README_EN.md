@@ -298,7 +298,8 @@ inventory.
 This minimal source distribution contains only the project source,
 compatibility layer, third-party libraries, and license material required to
 build `scene_macos.app`. It excludes old Git history, development tools, tests,
-corpora, golden images, Workshop content, and build artifacts.
+corpora, golden images, Workshop content, development documentation, audit
+evidence, and build artifacts.
 
 The Apache-2.0 license applies only to project-authored code. It does not alter
 the rights governing third-party libraries, Wallpaper Engine, or user-supplied

@@ -108,6 +108,10 @@ const PreparedScriptBindingPlan& preparedScriptBindingPlan(SceneRuntime& scene) 
                     auto findValue = [&](std::vector<ScenePass>& passes) -> WEDynamicValue* {
                         for (ScenePass& pass : passes) {
                             if (!passMatchesScript(pass)) continue;
+                            // Generated auxiliary passes mirror a source pass
+                            // after script evaluation; they must never become
+                            // the owner of the captured script binding.
+                            if (pass.auxiliary) continue;
                             if (auto it = pass.overrideConstants.find(script.boundProperty);
                                 it != pass.overrideConstants.end() && it->second && it->second->value) {
                                 return it->second->value.get();

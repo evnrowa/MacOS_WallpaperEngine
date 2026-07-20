@@ -882,10 +882,15 @@ namespace WallpaperEngine::Assets {
 
 AssetLocator::AssetLocator (ContainerUniquePtr filesystem) :
     filesystem_ (std::move (filesystem)),
-    repository_ (filesystem_ ? filesystem_->store () : std::shared_ptr<scene_core::OverlayStore> {}) {
+    repository_ (filesystem_ ? filesystem_->store () : std::shared_ptr<scene_core::OverlayStore> {}),
+    derivedOverlay_ (std::make_shared<scene_core::MemoryStore> ()) {
     if (!filesystem_) {
         throw std::invalid_argument ("AssetLocator requires a filesystem container");
     }
+    // AssetLocator is constructed only after callers finish mounting source,
+    // package and global stores. Mounting this last gives the derived namespace
+    // explicit priority while keeping source stores immutable underneath it.
+    filesystem_->store ()->mount ("", derivedOverlay_);
 }
 
 std::string AssetLocator::vertexShader (const std::filesystem::path& filename) const {
@@ -918,6 +923,30 @@ std::optional<Data::Utils::ReadOnlyFileView> AssetLocator::readFileView (const s
 
 std::filesystem::path AssetLocator::physicalPath (const std::filesystem::path& path) const {
     return repository_.physical_path (path.generic_string ()).value_or (std::filesystem::path {});
+}
+
+void AssetLocator::replaceDerivedTextAssets (
+    const std::vector<std::pair<std::filesystem::path, std::string>>& files) {
+    std::map<std::string, std::vector<std::byte>> replacement;
+    for (const auto& [path, text] : files) {
+        std::vector<std::byte> bytes (text.size ());
+        if (!text.empty ()) {
+            std::memcpy (bytes.data (), text.data (), text.size ());
+        }
+        const std::string normalized = path.generic_string ();
+        if (!replacement.emplace (normalized, std::move (bytes)).second) {
+            throw std::invalid_argument ("duplicate derived asset path: " + normalized);
+        }
+    }
+    derivedOverlay_->replace (std::move (replacement));
+}
+
+void AssetLocator::clearDerivedAssets () noexcept {
+    derivedOverlay_->clear ();
+}
+
+std::size_t AssetLocator::derivedAssetCount () const noexcept {
+    return derivedOverlay_->size ();
 }
 
 } // namespace WallpaperEngine::Assets

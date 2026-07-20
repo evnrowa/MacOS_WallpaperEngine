@@ -787,6 +787,7 @@ inline void applyParticleAttributeLocations(std::string& src) {
         {"a_Color", 2},
         {"a_TexCoordVec4C1", 3},
         {"a_TexCoordC2", 4},
+        {"a_TemporalMotionPixels", 5},
     };
     applyAttributeLocationsFromTable(src, kAttrs, sizeof(kAttrs) / sizeof(kAttrs[0]));
 }

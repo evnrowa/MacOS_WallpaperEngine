@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace SceneRuntime {
@@ -15,6 +16,11 @@ struct PixelExtent {
     [[nodiscard]] bool valid() const {
         return width > 0 && height > 0;
     }
+};
+
+struct SubpixelOffset {
+    float x = 0.0f;
+    float y = 0.0f;
 };
 
 enum class UpscalePath : uint8_t {
@@ -46,6 +52,11 @@ struct RenderResolutionContext {
     PixelExtent internalExtent;
     UpscalePath upscalePath = UpscalePath::Native;
     uint64_t epoch = 0;
+    // MetalFX raster displacement in internal input pixels. Positive x is
+    // right and positive y is down, matching Metal viewport coordinates and
+    // the jitterOffsetX/Y contract. Only the Temporal path may retain it.
+    SubpixelOffset temporalJitterPixels;
+    bool temporalJitterActive = false;
 
     [[nodiscard]] bool upscalingActive() const {
         if (upscalePath == UpscalePath::Native ||
@@ -72,6 +83,26 @@ struct RenderResolutionContext {
             : 1.0f;
     }
 
+    [[nodiscard]] float temporalJitterClipX() const {
+        if (!temporalJitterActive ||
+            upscalePath != UpscalePath::MetalFXTemporalExperimental ||
+            internalExtent.width <= 0) {
+            return 0.0f;
+        }
+        return 2.0f * temporalJitterPixels.x /
+               static_cast<float>(internalExtent.width);
+    }
+
+    [[nodiscard]] float temporalJitterClipY() const {
+        if (!temporalJitterActive ||
+            upscalePath != UpscalePath::MetalFXTemporalExperimental ||
+            internalExtent.height <= 0) {
+            return 0.0f;
+        }
+        return -2.0f * temporalJitterPixels.y /
+               static_cast<float>(internalExtent.height);
+    }
+
     // Headless/direct callers do not need to manufacture a context.  Resolve
     // missing dimensions to the actual destination and keep that path native.
     [[nodiscard]] RenderResolutionContext resolvedFor(int fallbackWidth,
@@ -85,6 +116,19 @@ struct RenderResolutionContext {
             resolved.internalExtent.width >= resolved.displayExtent.width &&
             resolved.internalExtent.height >= resolved.displayExtent.height) {
             resolved.upscalePath = UpscalePath::Native;
+        }
+        if (resolved.upscalePath !=
+                UpscalePath::MetalFXTemporalExperimental ||
+            !resolved.temporalJitterActive ||
+            !std::isfinite(resolved.temporalJitterPixels.x) ||
+            !std::isfinite(resolved.temporalJitterPixels.y)) {
+            resolved.temporalJitterPixels = {};
+            resolved.temporalJitterActive = false;
+        } else {
+            resolved.temporalJitterPixels.x = std::clamp(
+                resolved.temporalJitterPixels.x, -0.5f, 0.5f);
+            resolved.temporalJitterPixels.y = std::clamp(
+                resolved.temporalJitterPixels.y, -0.5f, 0.5f);
         }
         return resolved;
     }

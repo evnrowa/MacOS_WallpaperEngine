@@ -26,6 +26,9 @@ class PuppetAnimationController;
 
 namespace SceneRuntime {
 
+struct PuppetEffectRuntimePlan;
+struct PuppetSparseEffectPlan;
+
 struct AudioReactiveScaleConfig {
     int frequency = 0;
     float smoothing = 15.0f;
@@ -308,6 +311,14 @@ struct SceneObject {
     // Puppet 动画控制器（裸指针，避免需要完整类型定义）
     // 仅在 Objective-C++ 编译单元中使用，SceneRenderer 负责管理生命周期
     WallpaperEngine::SceneRuntime::PuppetAnimationController* puppetController = nullptr;
+
+    // Immutable, load-boundary PUEC analysis. Rejected plans remain published
+    // with a stable reason so runtime never re-learns or allocates on a miss.
+    std::shared_ptr<const PuppetEffectRuntimePlan> puppetEffectRuntimePlan;
+
+    // Immutable overlap-safe local-program projection. Rejected plans are
+    // retained so runtime activation is a lookup, never per-frame analysis.
+    std::shared_ptr<const PuppetSparseEffectPlan> puppetSparseEffectPlan;
     
     // 注意：Puppet 的 Metal buffers (puppetBoneBuffer, puppetVertexWeightBuffer)
     // 存储在 SceneRenderer 的内部数据结构中，而不是这里，以避免在头文件中暴露 Metal 类型

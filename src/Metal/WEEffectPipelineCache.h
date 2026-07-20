@@ -294,6 +294,10 @@ struct WEPipeline {
 
     // Vertex buffer index used for the fullscreen quad.
     uint32_t vertexBufferIndex = 0;
+    // Optional second per-vertex stream used by the experimental sparse
+    // particle motion provider. UINT32_MAX means the shader has no such
+    // attribute and the ordinary one-buffer vertex layout is unchanged.
+    uint32_t particleMotionVertexBufferIndex = UINT32_MAX;
     // Vertex inputs reflected from the vertex shader (for custom vertex layouts).
     std::vector<WEVertexInput> vertexInputs;
     // Fragment-stage texture bindings actually used by the shader (0..15).
@@ -309,6 +313,10 @@ struct WEPipeline {
     bool writesMotionOutput = false;
     bool writesMotionCoverageOutput = false;
     bool motionOutputPrefersReactiveMask = false;
+    // Statically named fragment texture slots whose sample coordinates were
+    // rewritten by the PUEC logical/storage transform.  Runtime admission
+    // checks this before publishing a compact result.
+    uint16_t effectDomainRemappedTextureMask = 0;
     bool ok = false;
     std::string error;
 };

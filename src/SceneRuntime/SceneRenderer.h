@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,12 +20,15 @@
 #endif
 
 #include "SceneRuntime/SceneRuntime.h"
+#include "SceneRuntime/SceneObjectMotionGeometry.h"
+#include "SceneRuntime/SceneObjectMotionCoverage.h"
 #include "SceneRuntime/ParticleMotionPlan.h"
 #include "SceneRuntime/RenderResolutionPolicy.h"
 #include "SceneRuntime/SceneParticleRandom.h"
 #include "SceneRuntime/SceneDirectionalShadow.h"
 
 #include "Metal/MetalPipelineCache.h"
+#include "Metal/TemporalPuppetMotion.h"
 #include "Metal/UniformRing.h"
 
 namespace WallpaperEngine::Assets { class AssetLocator; }
@@ -32,13 +36,22 @@ namespace Assets { class TextureLoader; }
 namespace Metal { class RenderTargetPool; }
 namespace Metal { class WEEffectPipelineCache; }
 namespace Metal { struct WEPipeline; }
+namespace Metal { struct WEPlainUniform; }
+namespace Metal { struct WEUniformLayout; }
+namespace Metal { struct EffectDomainDrawTransform; }
+namespace Metal { class PuppetEffectCompactAtlas; }
+namespace Metal { class PuppetSparseEffectCache; }
 namespace Metal { enum class OutputScalingMode : uint8_t; }
 namespace Metal { enum class DynamicDistortionQuality : uint8_t; }
 
 namespace SceneRuntime {
 
 struct RenderFrameContext;  // Defined in SceneRendererFrameContext.h
+struct ComposeLayerRenderCtx; // Defined in SceneRendererFrameContext.h
+struct PendingComposeSceneComposite; // Defined in SceneRendererFrameContext.h
 struct ImageObjectRenderCursor; // Defined in SceneRendererFrameContext.h
+struct ImageDirectSceneInputs; // Defined in SceneRendererImageDirectScene.h
+struct MaterialPrepassCachePlan; // Defined in SceneRendererMaterialPrepassCache.h
 struct EncoderBoundaryStats; // Defined in SceneRendererFrameContext.h
 enum class EncoderBreakReason : uint8_t; // Defined in SceneRendererFrameContext.h
 struct MainPingWritePlan; // Defined in MainPingCursorPolicy.h
@@ -46,8 +59,13 @@ struct PuppetRenderState;   // Defined in SceneRendererFrameContext.h
 struct PuppetClipGraphDrawRequest; // Defined in SceneRendererFrameContext.h
 struct PuppetClipGraphDrawResult;  // Defined in SceneRendererFrameContext.h
 struct EffectPassGeometry;  // Defined in SceneRendererFrameContext.h
+struct PuppetEffectCompactExecutionRequest;
+struct PuppetEffectCompactExecutionResult;
+struct PuppetSparseEffectExecutionRequest;
+struct PuppetSparseEffectExecutionResult;
 struct ParticleRenderState; // Defined in SceneRendererParticles.mm
 struct SceneGraph;          // Defined in SceneGraph.h
+class TransformResolver;    // Defined in TransformResolver.h
 class EffectInputJndProbe;  // Defined in EffectInputJndProbe.h
 
 struct WEQuadVertex {
@@ -150,6 +168,16 @@ enum class StandaloneEncoderSource : uint8_t {
     Count,
 };
 
+// Renderer-owned motion intermediates are intentionally separate from the
+// RenderTargetPool because their format/lifetime follows injected shader
+// variants.  Expose a unique-identity ledger so Temporal/FI accounting does
+// not incorrectly report the display bridge as the whole P4 memory cost.
+struct ShaderMotionTextureMemoryStats {
+    std::size_t uniqueTextureCount = 0;
+    std::uint64_t logicalBytes = 0;
+    std::uint64_t allocatedBytes = 0;
+};
+
 // Compact, renderer-owned copy of the per-frame counters needed by the
 // effect-quality auto calibration. Keeping this type here avoids exposing the
 // full RenderFrameContext (which already includes SceneRenderer.h).
@@ -157,6 +185,66 @@ struct FrameEncoderSummary {
     int renderEncoders = 0;
     int effectEncoders = 0;
     int blitEncoders = 0;
+};
+
+// P5e renderer-authored proof that every visible history particle was routed
+// through the zero-motion/reactive MRT variant.  `complete` is deliberately
+// stronger than "a mask texture existed": MetalRenderer may retain Temporal
+// history only when resources, routing, shader injection and the current plus
+// previous footprint union all succeeded for the frame.
+struct TemporalParticleReactiveObservation {
+    bool requested = false;
+    bool resourcesReady = false;
+    bool complete = false;
+    std::uint32_t candidateSystems = 0;
+    std::uint32_t visibleSystems = 0;
+    std::uint32_t visitedVisibleSystems = 0;
+    std::uint32_t encodedSystems = 0;
+    std::uint32_t noDrawSystems = 0;
+    bool shaderUnsupported = false;
+};
+
+// Experimental FI proof for the sparse particle vertex-motion stream. Exact
+// quads have a stable particle identity and a translation-equivalent
+// previous/current projection. Birth/death, trail geometry and other changing
+// footprints remain explicit fallback quads rather than being mislabeled as
+// exact. FI admission is allowed only when the renderer visited every visible
+// system and the fallback fraction stays bounded.
+struct TemporalParticleMotionObservation {
+    bool requested = false;
+    bool resourcesReady = false;
+    bool complete = false;
+    std::uint32_t candidateSystems = 0;
+    std::uint32_t visibleSystems = 0;
+    std::uint32_t visitedVisibleSystems = 0;
+    std::uint32_t encodedSystems = 0;
+    std::uint32_t noDrawSystems = 0;
+    std::uint64_t currentQuads = 0;
+    std::uint64_t exactQuads = 0;
+    std::uint64_t fallbackQuads = 0;
+    std::uint64_t deathQuads = 0;
+    std::uint64_t uploadedVertexBytes = 0;
+    std::uint64_t residentVertexBufferBytes = 0;
+    std::uint64_t retainedSnapshotEntries = 0;
+    bool shaderUnsupported = false;
+
+    [[nodiscard]] double fallbackFraction() const noexcept {
+        const std::uint64_t total = currentQuads + deathQuads;
+        if (total == 0) return 0.0;
+        return static_cast<double>(fallbackQuads + deathQuads) /
+               static_cast<double>(total);
+    }
+
+    [[nodiscard]] bool proofReady() const noexcept {
+        return requested && resourcesReady && complete &&
+               !shaderUnsupported;
+    }
+
+    [[nodiscard]] bool representable(
+        double maxFallbackFraction = 0.30) const noexcept {
+        return proofReady() &&
+               fallbackFraction() <= maxFallbackFraction;
+    }
 };
 
 // Step-2：最小 SceneRenderer（只支持 image object）。
@@ -174,29 +262,52 @@ class SceneRenderer {
     // - objects 顺序渲染到 _rt_FullFrameBuffer
     // - 最后把 _rt_FullFrameBuffer copy 到 drawable
     void render(SceneRuntime& scene,
-           WallpaperEngine::Assets::AssetLocator& assets,
-           id<MTLCommandBuffer> cmd,
-           id<MTLTexture> drawableTexture,
-           float timeSeconds,
-           Metal::OutputScalingMode outputScalingMode,
-           bool aggressiveOptimizationEnabled,
-	           Metal::DynamicDistortionQuality dynamicDistortionQuality,
-	           int msaaSampleCount = 1,
-		           bool deferredFinalRoiEnabled = false,
-		           bool lazyImagePingRtsEnabled = true,
-		           id<MTLTexture> temporalMotionTexture = nil,
-		           bool shaderMotionOutputEnabled = false,
-			           id<MTLTexture> temporalReactiveMaskTexture = nil,
-			           // Playback speed of the animation clock: 1.0 = normal,
-			           // 0.0 = frozen (used for smooth pause/resume from the GUI).
-			           // At < 1.0 the simulation dt floor drops to 0 so a paused
-			           // wallpaper fully stops; the headless/normal path passes 1.0
-		           // and is byte-identical to before.
-	           float playbackTimeScale = 1.0f,
-	           float textSupersampleScale = 1.0f,
-	           bool maskBoundaryReconstructionEnabled = false,
-	           float maskBoundaryReconstructionScale = 0.5f,
-	           RenderResolutionContext resolutionContext = {});
+                WallpaperEngine::Assets::AssetLocator& assets,
+                id<MTLCommandBuffer> cmd,
+                id<MTLTexture> drawableTexture,
+                float timeSeconds,
+                Metal::OutputScalingMode outputScalingMode,
+                bool aggressiveOptimizationEnabled,
+                Metal::DynamicDistortionQuality dynamicDistortionQuality,
+                int msaaSampleCount = 1,
+                bool deferredFinalRoiEnabled = false,
+                bool lazyImagePingRtsEnabled = true,
+                bool puppetEffectCompactionEnabled = false,
+                bool puppetSparseTemporalEffectsEnabled = false,
+                id<MTLTexture> temporalMotionTexture = nil,
+                bool shaderMotionOutputEnabled = false,
+                bool puppetMotionProviderActive = false,
+                bool objectMotionGeometryOutputEnabled = false,
+                bool objectDepthGeometryOutputEnabled = false,
+                id<MTLTexture> temporalReactiveMaskTexture = nil,
+                // Playback speed of the animation clock: 1.0 = normal,
+                // 0.0 = frozen (used for smooth pause/resume from the GUI).
+                // At < 1.0 the simulation dt floor drops to 0 so a paused
+                // wallpaper fully stops; the headless/normal path passes 1.0
+                // and is byte-identical to before.
+                float playbackTimeScale = 1.0f,
+                float textSupersampleScale = 1.0f,
+                bool maskBoundaryReconstructionEnabled = false,
+                float maskBoundaryReconstructionScale = 0.5f,
+                RenderResolutionContext resolutionContext = {},
+                bool preserveSimulationElapsedTime = false,
+                std::span<const int> lateParticleOverlayIds = {},
+                std::span<const int> temporalParticleReactiveIds = {});
+
+    // P5c transient split: render the compatible topmost particle suffix
+    // directly into the already upscaled/interpolated display texture. This
+    // method advances only particle simulation; scripts, object animation,
+    // Puppet physics and the real-frame motion history remain untouched.
+    bool renderLateParticleOverlay(
+        SceneRuntime& scene,
+        WallpaperEngine::Assets::AssetLocator& assets,
+        id<MTLCommandBuffer> cmd,
+        id<MTLTexture> displayTexture,
+        float timeSeconds,
+        float dtSeconds,
+        Metal::OutputScalingMode outputScalingMode,
+        std::span<const int> lateParticleOverlayIds,
+        RenderResolutionContext resolutionContext = {});
 
     // Call once per frame immediately after the host creates the
     // MTLCommandBuffer.  Waits on the in-flight semaphore (CPU stalls if
@@ -204,6 +315,12 @@ class SceneRenderer {
     // advances the uniform ring slot and registers a completion handler on
     // `cmd` that releases the slot when the GPU finishes the frame.
     void beginCommandBuffer(id<MTLCommandBuffer> cmd);
+
+    // A retained Temporal output can be presented without evaluating the
+    // scene. Keep the renderer's input-clock anchor current so the first real
+    // frame after a pointer/property change consumes one display interval
+    // rather than an arbitrarily long retained-output residency.
+    void noteRetainedOutputPresentation(float timeSeconds);
 
     // R7 framebuffer-only present experiment: copy an already display-sized
     // color texture into a CAMetalDrawable through a render pass. Unlike a
@@ -213,6 +330,14 @@ class SceneRenderer {
     void presentDisplayTexture(id<MTLCommandBuffer> cmd,
                                id<MTLTexture> sourceTexture,
                                id<MTLTexture> drawableTexture);
+
+    // The renderer-authored field is in internal/source pixels. MetalFX FI
+    // consumes display pixels, so unequal extents require one RG16Float
+    // resample plus endpoint scaling; equal extents use a direct blit.
+    bool rescaleTemporalMotionToDisplay(id<MTLCommandBuffer> cmd,
+                                        id<MTLTexture> sourceTexture,
+                                        id<MTLTexture> destinationTexture,
+                                        const char* label = nullptr);
 
     // Flush the WE PSO binary archive to disk.  Hosts that exit via
     // exit() / NSApp terminate (bypassing C++ stack destructors) must
@@ -226,11 +351,58 @@ class SceneRenderer {
     // clock. Hosts must propagate their effective pause state explicitly so a
     // frozen wallpaper does not leave AVPlayer-backed material textures running.
     void setVideoPlaybackPaused(bool paused);
+    // Explicit product/lifecycle boundary for the renderer-owned PSTE cache.
+    // Safe to call with no cache entries; increments no epoch on a no-op.
+    void purgePuppetSparseEffectCache();
     bool shaderMotionUnsupportedTemporalThisFrame() const {
         return m_shaderMotionUnsupportedTemporalThisFrame;
     }
+    Metal::TemporalPuppetMotionFrameObservation
+    lastFramePuppetMotionObservation() const {
+        return m_lastFramePuppetMotionObservation;
+    }
+    ShaderMotionTextureMemoryStats shaderMotionTextureMemoryStats() const;
     FrameEncoderSummary lastFrameEncoderSummary() const {
         return m_lastFrameEncoderSummary;
+    }
+    const std::vector<SceneObjectMotionGeometry>&
+    lastFrameObjectMotionGeometries() const {
+        return m_lastFrameObjectMotionGeometries;
+    }
+    const std::vector<SceneObjectMotionCoverageSource>&
+    lastFrameObjectMotionCoverageSources() const {
+        return m_lastFrameObjectMotionCoverageSources;
+    }
+    bool lastFrameObjectMotionObservationComplete() const {
+        return m_lastFrameObjectMotionObservationComplete;
+    }
+    TemporalParticleReactiveObservation
+    lastFrameTemporalParticleReactiveObservation() const {
+        return m_lastFrameTemporalParticleReactiveObservation;
+    }
+    TemporalParticleMotionObservation
+    lastFrameTemporalParticleMotionObservation() const {
+        return m_lastFrameTemporalParticleMotionObservation;
+    }
+    // Diagnostic-only handles for the exact P5e current/previous particle
+    // footprints that formed the latest real-frame reactive union. They are
+    // retained through an FI replay tick, but are nil whenever the provider
+    // was disabled, incomplete, or had no corresponding coverage.
+    id<MTLTexture> lastFrameTemporalParticleCurrentReactiveMask() const {
+        return m_particleReactiveLastCurrentIndex >= 0 &&
+                       m_particleReactiveLastCurrentIndex < 2
+            ? m_particleReactiveMasks[
+                  static_cast<std::size_t>(
+                      m_particleReactiveLastCurrentIndex)]
+            : nil;
+    }
+    id<MTLTexture> lastFrameTemporalParticlePreviousReactiveMask() const {
+        return m_particleReactiveLastPreviousIndex >= 0 &&
+                       m_particleReactiveLastPreviousIndex < 2
+            ? m_particleReactiveMasks[
+                  static_cast<std::size_t>(
+                      m_particleReactiveLastPreviousIndex)]
+            : nil;
     }
 
   private:
@@ -241,9 +413,34 @@ class SceneRenderer {
     std::optional<bool> m_videoPlaybackPausedOverride;
 
     std::shared_ptr<Metal::WEEffectPipelineCache> m_we;
+    std::unique_ptr<Metal::PuppetEffectCompactAtlas> m_puppetEffectCompactAtlas;
+    std::unique_ptr<Metal::PuppetSparseEffectCache> m_puppetSparseEffectCache;
+    // Non-owning draw-local state, installed only while encoding a proven
+    // compact rect or final Puppet run.
+    const Metal::EffectDomainDrawTransform* m_activeEffectDomainTransform = nullptr;
+    // Transient PUEC main-atlas geometry.  Non-null only while one batched
+    // effect draw is being encoded; the vector is owned by the caller's stack.
+    const std::vector<WEQuadVertex>* m_activeEffectDomainBatchVertices = nullptr;
     id<MTLBuffer> m_fullscreenVB;
     bool m_shaderMotionUnsupportedTemporalThisFrame = false;
+    Metal::TemporalPuppetMotionFrameObservation
+        m_lastFramePuppetMotionObservation;
     FrameEncoderSummary m_lastFrameEncoderSummary;
+    // Capacity is retained across real frames. Geometry is populated only when
+    // the host explicitly requests the experimental P3 provider, so the
+    // default renderer path performs no per-object temporal allocation/work.
+    std::vector<SceneObjectMotionGeometry> m_lastFrameObjectMotionGeometries;
+    std::vector<SceneObjectMotionCoverageSource>
+        m_lastFrameObjectMotionCoverageSources;
+    std::unordered_map<int, SceneObjectMotionGeometry>
+        m_objectMotionGeometryCache;
+    std::unordered_map<int, SceneObjectMotionCoverageSource>
+        m_objectMotionCoverageCache;
+    bool m_lastFrameObjectMotionObservationComplete = false;
+    TemporalParticleReactiveObservation
+        m_lastFrameTemporalParticleReactiveObservation;
+    TemporalParticleMotionObservation
+        m_lastFrameTemporalParticleMotionObservation;
 
     // Matches the 3-deep CAMetalLayer drawable pool so the CPU can stay up to
     // two frames ahead of the GPU instead of one — fewer CPU/GPU sync stalls
@@ -269,8 +466,12 @@ class SceneRenderer {
     bool m_wePrewarmed = false;
     float m_lastTimeSeconds = -1.0f;
     float m_smoothedDeltaTime = 1.0f / 60.0f;
+    bool m_preservedSimulationElapsedTimeLastFrame = false;
     uint64_t m_rendererInstanceId = 0;
     uint64_t m_frameCounter = 0;
+    uint64_t m_lateParticleFrameCounter = 0;
+    uint32_t m_effectOptimizerDisplayWidth = 0;
+    uint32_t m_effectOptimizerDisplayHeight = 0;
 
     struct AggressiveStaticCacheState {
       uint64_t hash = 0;
@@ -336,6 +537,18 @@ class SceneRenderer {
     };
     PreparedRenderPlanCache m_preparedRenderPlan;
     PreparedRenderPlanCache& preparedRenderPlanForFrame(const SceneRuntime& scene);
+    void refreshPreparedDynamicFacts(
+        const SceneRuntime& scene,
+        WallpaperEngine::Assets::AssetLocator& assets,
+        PreparedRenderPlanCache& preparedPlan);
+    bool preparedObjectIsDynamic(
+        const SceneRuntime& scene,
+        const SceneObject& obj,
+        TransformResolver& transformResolver) const;
+    bool preparedObjectHasTemporalDynamicInputs(
+        const SceneRuntime& scene,
+        const SceneObject& obj,
+        TransformResolver& transformResolver) const;
     const PreparedObjectFacts* preparedObjectFactsFor(const SceneObject& obj) const;
 
     struct MaterialPrepassCacheState {
@@ -404,6 +617,16 @@ class SceneRenderer {
     // from the blanket invisible-object early-out.  Rebuilt each frame.
     std::unordered_set<int> m_layerCompositeSourceIds;
     std::unordered_map<std::string, id<MTLTexture>> m_shaderMotionLocalTextures;
+    // Two R8 masks retain exactly one prior real-frame particle footprint.
+    // The current and previous masks are max-composited into MetalFX's central
+    // reactive target, covering births, deaths and disocclusions without
+    // accumulating an unbounded history trail.
+    std::array<id<MTLTexture>, 2> m_particleReactiveMasks = {nil, nil};
+    int m_particleReactivePreviousIndex = -1;
+    bool m_particleReactivePreviousHasCoverage = false;
+    int m_particleReactiveLastCurrentIndex = -1;
+    int m_particleReactiveLastPreviousIndex = -1;
+    id<MTLRenderPipelineState> m_particleReactiveUnionPipeline = nil;
 
     // Parsed puppet meshes are static for an object.  Cache the expanded,
     // sanitized WESkinVertex stream so each frame only updates dynamic bone
@@ -620,6 +843,11 @@ class SceneRenderer {
 
     struct ParticleSystemState {
       static constexpr size_t kUniformFrameSignatureSize = 26;
+      struct TemporalMotionSnapshot {
+        glm::vec3 position{0.0f};
+        glm::vec3 rotation{0.0f};
+        float halfSize = 0.0f;
+      };
       struct PreparedDrawPlan {
         const SceneParticleObject* object = nullptr;
         bool useRopeShader = false;
@@ -670,6 +898,15 @@ class SceneRenderer {
       SceneParticleRandom rng;
       id<MTLBuffer> instanceBuffer;
       size_t instanceCapacity = 0;
+      id<MTLBuffer> temporalMotionBuffer;
+      size_t temporalMotionCapacity = 0;
+      std::unordered_map<std::uint64_t, TemporalMotionSnapshot>
+          previousTemporalMotionSnapshots;
+      std::unordered_map<std::uint64_t, TemporalMotionSnapshot>
+          currentTemporalMotionSnapshots;
+      std::uint64_t temporalMotionSnapshotFrame = UINT64_MAX;
+      glm::mat4 temporalMotionPreviousMvp{1.0f};
+      bool temporalMotionPreviousMvpValid = false;
       // Cached transform-only particle uniform state. The signature includes
       // every input used to build these matrices/eye values; dynamic shader
       // values such as time and particle material properties are not cached.
@@ -811,6 +1048,113 @@ class SceneRenderer {
               EncoderBoundaryStats* boundaryStats,
               StandaloneEncoderSource source);
 
+    void prepareWETextureSamplerBindingsCtx(
+        WallpaperEngine::Assets::AssetLocator& assets,
+        const Metal::WEPipeline& pipeline,
+        const std::string& shaderBase,
+        const std::map<std::string, int>& pipelineCombos,
+        const std::array<std::string, 16>* textureNames,
+        float timeSeconds,
+        std::array<id<MTLTexture>, 16>& texSlots,
+        std::array<id<MTLSamplerState>, 16>& effectiveSamplers);
+    void bindWETextureSamplerBindingsCtx(
+        id<MTLRenderCommandEncoder> enc,
+        const Metal::WEPipeline& pipeline,
+        const std::array<id<MTLTexture>, 16>& texSlots,
+        const std::array<id<MTLSamplerState>, 16>& effectiveSamplers,
+        bool hasMotionOutput,
+        id<MTLTexture> previousMotionTexture,
+        EncoderBindings* bindings);
+    std::optional<glm::vec4> bindWEVertexGeometryCtx(
+        id<MTLRenderCommandEncoder> enc,
+        const Metal::WEPipeline& pipeline,
+        const std::string& shaderBase,
+        const std::array<std::string, 16>* textureNames,
+        float timeSeconds,
+        std::optional<vector_float2> uvScale,
+        std::optional<vector_float2> uvOffset,
+        WEQuadSpace quadSpace,
+        const std::optional<std::array<WEQuadVertex, 6>>& customVertices,
+        bool pipelineHasSkinning,
+        EncoderBindings* bindings);
+    bool drawWEBoundGeometryCtx(
+        id<MTLRenderCommandEncoder> enc,
+        const Metal::WEPipeline& pipeline,
+        bool pipelineHasSkinning,
+        EncoderBindings* bindings);
+    const glm::vec4& resolveWETextureResolutionCtx(
+        int slot,
+        const std::array<id<MTLTexture>, 16>& texSlots,
+        const std::array<std::string, 16>* textureNames,
+        std::array<glm::vec4, 16>& textureResolutionCache,
+        std::array<bool, 16>& textureResolutionReady);
+    void applyWEPackedBuiltinUniformsCtx(
+        const Metal::WEUniformLayout& layout,
+        std::vector<uint8_t>& ubo,
+        const Metal::WEPipeline& pipeline,
+        const SceneRuntime& scene,
+        float shaderTimeSeconds,
+        float timeSeconds,
+        float motionDeltaTime,
+        float objectAlpha,
+        const glm::vec4& objectColor4,
+        const glm::vec4& foldedObjectColor4,
+        const std::optional<glm::mat4>& modelMatrix,
+        const std::optional<glm::mat4>& modelViewProjMatrix,
+        const glm::mat4& effectTexProjection,
+        const glm::mat4& effectTexProjectionInverse,
+        const glm::vec2& mousePos,
+        const glm::vec2& mousePosLast,
+        const glm::vec4& pointerState,
+        id<MTLTexture> dst,
+        const std::optional<glm::mat4>& viewProjMatrix,
+        const std::optional<glm::vec4>& activeSpritesheetUv,
+        const std::array<id<MTLTexture>, 16>& texSlots,
+        const std::array<std::string, 16>* textureNames,
+        std::array<glm::vec4, 16>& textureResolutionCache,
+        std::array<bool, 16>& textureResolutionReady);
+    void writeWEPlainUniformCtx(
+        id<MTLRenderCommandEncoder> enc,
+        const Metal::WEPlainUniform& uniform,
+        bool isVertexStage,
+        const Metal::WEPipeline& pipeline,
+        const std::vector<uint8_t>& vsUBO,
+        const std::vector<uint8_t>& fsUBO,
+        const SceneRuntime& scene,
+        const std::string& shaderBase,
+        float shaderTimeSeconds,
+        float timeSeconds,
+        float motionDeltaTime,
+        bool overridesLightshaftsShaderTime,
+        float objectAlpha,
+        const glm::vec4& objectColor4,
+        const glm::vec4& foldedObjectColor4,
+        const std::optional<glm::mat4>& modelMatrix,
+        const std::optional<glm::mat4>& modelViewProjMatrix,
+        const glm::mat4& effectTexProjection,
+        const glm::mat4& effectTexProjectionInverse,
+        const glm::vec2& mousePos,
+        const glm::vec2& mousePosLast,
+        const glm::vec4& pointerState,
+        id<MTLTexture> dst,
+        const std::optional<glm::mat4>& viewProjMatrix,
+        const std::optional<glm::vec4>& activeSpritesheetUv,
+        const WallpaperEngine::Data::Model::UserSettingUniquePtr* materialSetting,
+        const std::optional<float>& materialFloatValue,
+        const std::optional<glm::vec4>& foldedMaterialColor4,
+        float waterwavesStrengthScale,
+        float shakeStrengthScale,
+        float lightshaftsRenderingIntensityScale,
+        bool remapsAutoSwaySpace,
+        const std::optional<vector_float2>& textureSpacePositionScale,
+        const std::optional<vector_float2>& textureSpacePositionOffset,
+        float autoSwayScalarScale,
+        const std::array<id<MTLTexture>, 16>& texSlots,
+        const std::array<std::string, 16>* textureNames,
+        std::array<glm::vec4, 16>& textureResolutionCache,
+        std::array<bool, 16>& textureResolutionReady,
+        EncoderBindings* bindings);
+
     bool drawWEFullscreenIntoEncoder(id<MTLRenderCommandEncoder> enc,
                                      WallpaperEngine::Assets::AssetLocator& assets,
                                      SceneRuntime& scene,
@@ -913,6 +1257,59 @@ class SceneRenderer {
     id<MTLTexture> sampleableSceneTextureCtx(RenderFrameContext& ctx,
                                               id<MTLTexture> texture,
                                               const std::string& textureName);
+    void ensureFrameHasContentCtx(RenderFrameContext& ctx);
+    void presentFrameCtx(RenderFrameContext& ctx);
+    void closeFrameCtx(RenderFrameContext& ctx,
+                       bool composeFBOChildStatsEnabled);
+    RenderFrameContext makeFrameTargetContext(
+        SceneRuntime& scene,
+        WallpaperEngine::Assets::AssetLocator& assets,
+        id<MTLCommandBuffer> cmd,
+        id<MTLTexture> drawableTexture,
+        float timeSeconds,
+        Metal::OutputScalingMode outputScalingMode,
+        bool aggressiveOptimizationEnabled,
+        Metal::DynamicDistortionQuality dynamicDistortionQuality,
+        bool deferredFinalRoiEnabled,
+        bool lazyImagePingRtsEnabled,
+        bool puppetEffectCompactionEnabled,
+        bool puppetSparseTemporalEffectsEnabled,
+        id<MTLTexture> temporalMotionTexture,
+        bool shaderMotionOutputEnabled,
+        id<MTLTexture> temporalReactiveMaskTexture,
+        float textSupersampleScale,
+        bool maskBoundaryReconstructionEnabled,
+        float maskBoundaryReconstructionScale,
+        RenderResolutionContext resolutionContext);
+    void prepareFrameResources(
+        SceneRuntime& scene,
+        WallpaperEngine::Assets::AssetLocator& assets,
+        float playbackTimeScale);
+    float advanceFrameInputAndClock(
+        SceneRuntime& scene,
+        float timeSeconds,
+        float playbackTimeScale,
+        bool preserveSimulationElapsedTime);
+    void updateFrameParallax(SceneRuntime& scene, float dtSeconds);
+    void updateActiveSceneLights(
+        const SceneRuntime& scene,
+        TransformResolver& transformResolver);
+    void refreshLayerCompositeSourceIds(
+        const SceneRuntime& scene,
+        TransformResolver& transformResolver,
+        const PreparedRenderPlanCache& preparedPlan);
+    uint64_t aggressiveStaticFrameHashCtx(
+        const RenderFrameContext& ctx,
+        const std::vector<const SceneObject*>& objects,
+        const std::unordered_set<int>& activeNamedObjectAnimationIds) const;
+    void dumpFrameStageCtx(RenderFrameContext& ctx, const std::string& stage);
+    void dumpFrameAfterObjectCtx(RenderFrameContext& ctx,
+                                 const SceneObject& object,
+                                 const char* tag);
+    void renderObjectParticlePhaseCtx(
+        RenderFrameContext& ctx,
+        bool composeFBOEnabled,
+        const std::unordered_set<int>& activeNamedObjectAnimationIds);
 
     // Image-object render helpers extracted from renderImageObjectImpl /
     // renderPassthroughOwnerEffectsCtx (behavior-preserving; defined in
@@ -1079,6 +1476,8 @@ class SceneRenderer {
                             const std::string& shaderName,
                             const std::string& combo,
                             int fallbackSlot);
+    const std::map<int, std::string>& samplerModesForShaderCtx(
+        RenderFrameContext& ctx, const std::string& shaderName);
     void applyLegacyMaskRemapCtx(RenderFrameContext& ctx,
                                  const std::string& shaderName,
                                  std::array<id<MTLTexture>, 16>& texSlots,
@@ -1087,6 +1486,19 @@ class SceneRenderer {
                                              const std::string& shaderName);
     void applyPuppetCombosCtx(const std::optional<PuppetSkinningData>& puppetSkinning,
                               std::map<std::string, int>& combos);
+    PuppetEffectCompactExecutionResult executePuppetEffectCompact(
+        RenderFrameContext& ctx,
+        const SceneObject& obj,
+        ImageObjectRenderCursor& cur,
+        const PuppetEffectCompactExecutionRequest& request);
+    PuppetSparseEffectExecutionResult executePuppetSparseEffect(
+        RenderFrameContext& ctx,
+        const SceneObject& obj,
+        ImageObjectRenderCursor& cur,
+        const PuppetSparseEffectExecutionRequest& request);
+    void populatePuppetSkinGeometryCtx(const SceneObject& obj, int boneCount,
+                                       const glm::vec2& objSize,
+                                       PuppetSkinningData& skin);
     void buildPuppetSkinningCtx(RenderFrameContext& ctx, const SceneObject& obj,
                                 const glm::vec2& authoredOriginScreen,
                                 const glm::vec2& objSize,
@@ -1106,6 +1518,44 @@ class SceneRenderer {
     void dumpObjectRtTextureCtx(RenderFrameContext& ctx, const SceneObject& obj,
                                 bool dumpObjectRt, int& dumpObjectRtIndex,
                                 id<MTLTexture> tex, const std::string& stage);
+    std::optional<MTLScissorRect> intersectWithViewportScissorCtx(
+        const RenderFrameContext& ctx, std::optional<MTLScissorRect> scissor,
+        id<MTLTexture> target, bool enabled, float guardPx) const;
+    bool queueComposeSceneCompositeCtx(
+        RenderFrameContext& ctx, bool deferComposeSceneComposites,
+        PendingComposeSceneComposite&& pending);
+    bool registerObjectMotionCoverageCtx(
+        RenderFrameContext& ctx,
+        int objectId,
+        std::size_t geometryIndex,
+        id<MTLTexture> coverageTexture,
+        const std::array<WEQuadVertex, 6>& coverageQuad,
+        float alphaScale,
+        SceneObjectMotionCoverageMode coverageMode =
+            SceneObjectMotionCoverageMode::Alpha);
+    bool registerStandaloneObjectDepthCoverageCtx(
+        RenderFrameContext& ctx,
+        int objectId,
+        int sceneIndex,
+        id<MTLTexture> coverageTexture,
+        const std::array<WEQuadVertex, 6>& coverageQuad,
+        SceneObjectMotionCoverageMode coverageMode);
+    bool renderImageDirectToSceneCtx(
+        RenderFrameContext& ctx, const SceneObject& obj,
+        ImageObjectRenderCursor& cur, PuppetRenderState& pstate,
+        const ImageDirectSceneInputs& inputs);
+    MaterialPrepassCachePlan prepareMaterialPrepassCacheCtx(
+        RenderFrameContext& ctx, const SceneObject& obj, ImageObjectRenderCursor& cur,
+        const PuppetRenderState& pstate, bool skipMaterialAndEffects,
+        bool usePuppetFinalSkinning, bool textureSpaceEffectPuppetFinalCandidate,
+        bool imageLayerCompositeSource, const std::optional<size_t>& deferredFinalSceneEffectIndex,
+        bool pulseStraightEffectSource, const EffectPassGeometry& geometry,
+        const std::string& baseTextureName, float objectAlpha, const glm::vec4& objectColor4,
+        vector_float2 baseTextureUvMax, bool useBaseTexturePlacement,
+        vector_float2 objectPositionScale, vector_float2 objectPositionOffset,
+        float mainScale, int scaledW, int scaledH, int objW, int objH,
+        const std::string& pingA, id<MTLTexture> __strong& maskSource,
+        bool& currentIsStraightEffectSource);
 
     // --- Extracted render sub-sections ---
     void renderImageObjectImpl(RenderFrameContext& ctx, const SceneObject& obj,
@@ -1114,16 +1564,45 @@ class SceneRenderer {
     void renderDirectionalShadowPhase(RenderFrameContext& ctx);
     void renderModelPhase(RenderFrameContext& ctx);
     void renderScriptDynamicLayers(RenderFrameContext& ctx);
+    void clearPassthroughObjectBaseCtx(RenderFrameContext& ctx,
+                                       id<MTLTexture> texture,
+                                       MTLClearColor clearColor,
+                                       NSString* label);
+    bool tryRenderPassthroughObjectLocalEffectsCtx(RenderFrameContext& ctx,
+                                                   const SceneObject& obj,
+                                                   bool dumpObjectRt,
+                                                   int& dumpObjectRtIndex);
     void renderPassthroughObjectSpaceEffectsCtx(RenderFrameContext& ctx,
                                                 const SceneObject& obj,
                                                 bool dumpObjectRt,
                                                 int& dumpObjectRtIndex);
+    struct PassthroughMaskBoundaryPlan;
     struct MaskBoundaryCompositeSource {
         id<MTLTexture> baseTexture = nil;
         id<MTLTexture> effectTexture = nil;
         id<MTLTexture> maskTexture = nil;
         vector_float2 maskUvMax = {1.0f, 1.0f};
     };
+    bool hasVisibleComposeImageChildrenCtx(
+        const RenderFrameContext& ctx, const SceneObject& obj) const;
+    PassthroughMaskBoundaryPlan buildPassthroughMaskBoundaryPlanCtx(
+        RenderFrameContext& ctx, const SceneObject& obj,
+        std::optional<size_t> skipEffectPassIndex);
+    id<MTLTexture> snapshotPassthroughSceneMotionCtx(
+        RenderFrameContext& ctx, const SceneObject& obj,
+        id<MTLTexture> motionDst, size_t effectPassIndex);
+    std::optional<MaskBoundaryCompositeSource> finishPassthroughMaskBoundaryCtx(
+        RenderFrameContext& ctx, const SceneObject& obj,
+        const PassthroughMaskBoundaryPlan& plan,
+        id<MTLTexture> sceneSample, id<MTLTexture> effectTexture,
+        bool deferTerminalMaskReconstruction,
+        bool dumpObjectRt, int& dumpObjectRtIndex);
+    std::optional<MaskBoundaryCompositeSource> renderPassthroughSceneEffectPassesCtx(
+        RenderFrameContext& ctx, const SceneObject& obj,
+        const PassthroughMaskBoundaryPlan& plan,
+        std::optional<size_t> skipEffectPassIndex,
+        bool deferTerminalMaskReconstruction,
+        bool dumpPassthroughRt, int& dumpPassthroughRtIndex);
     bool tryRenderSinglePassPassthroughFetchCtx(
         RenderFrameContext& ctx,
         const SceneObject& obj,
@@ -1142,14 +1621,49 @@ class SceneRenderer {
                                                 const glm::vec2& sceneTopLeftPx,
                                                 const glm::vec2& composeSizePx,
                                                 float rotRadiansZ);
+    id<MTLTexture> snapshotPassthroughOwnerMotionCtx(
+        RenderFrameContext& ctx,
+        const SceneObject& obj,
+        id<MTLTexture> motionDst,
+        size_t effectPassIndex);
     bool renderPassthroughOwnerEffectsCtx(RenderFrameContext& ctx, const SceneObject& obj);
+    bool tryDrawComposeDeferredMotionCompositeCtx(
+        RenderFrameContext& ctx,
+        ComposeLayerRenderCtx& composeLayer,
+        const PendingComposeSceneComposite& pending,
+        bool preserveDestination,
+        bool destinationKnownEmpty);
     void flushComposeDeferredSceneCompositesCtx(RenderFrameContext& ctx);
     void flushComposePendingMotionCompositesCtx(RenderFrameContext& ctx);
     void flushPendingTemporalMotionCompositesCtx(RenderFrameContext& ctx);
     void clearTemporalMotionTextureIfNeededCtx(RenderFrameContext& ctx, NSString* label);
     void applySceneBloomPostCtx(RenderFrameContext& ctx);
 
+    // Script cursor hit-testing and event delivery.
+    bool evaluatedObjectViewportBoundsCtx(const RenderFrameContext& ctx,
+                                          const SceneObject& obj,
+                                          glm::vec2& outLo,
+                                          glm::vec2& outHi) const;
+    void dispatchCursorEventsCtx(
+        RenderFrameContext& ctx,
+        const std::unordered_set<int>& activeNamedObjectAnimationIds);
+
     // --- Experimental compose-layer FBO path (SCENE_COMPOSELAYER_FBO=1) ----
+    bool evaluatedObjectBoundsCtx(const RenderFrameContext& ctx,
+                                  int objectId,
+                                  glm::vec2& outTL,
+                                  glm::vec2& outBR) const;
+    uint64_t admitComposeGroupCacheCtx(
+        RenderFrameContext& ctx,
+        const SceneRuntime::SceneRuntime::ComposeGroup& group,
+        const std::unordered_set<int>& activeNamedObjectAnimationIds);
+    bool dispatchComposeGroupForObjectCtx(
+        RenderFrameContext& ctx,
+        const SceneObject& obj,
+        bool composeFBOEnabled,
+        std::unordered_set<int>& handledComposeChildIds,
+        std::unordered_set<int>& firedComposeGroups,
+        const std::unordered_set<int>& activeNamedObjectAnimationIds);
     // Returns true if the group was rendered via the FBO path. When
     // renderedChildIds is left empty, the caller should mark all children as
     // handled; diagnostic child filters fill it with the subset rendered via
@@ -1159,6 +1673,23 @@ class SceneRenderer {
                                 bool cacheEligible = false,
                                 uint64_t cacheHash = 0,
                                 std::vector<int>* renderedChildIds = nullptr);
+    struct ComposeGroupPlan;
+    bool prepareComposeGroupOwnerCtx(RenderFrameContext& ctx,
+                                     ComposeGroupPlan& plan);
+    bool validateComposeGroupChildrenCtx(RenderFrameContext& ctx,
+                                         const ComposeGroupPlan& plan);
+    bool prepareComposeGroupRenderTargetCtx(RenderFrameContext& ctx,
+                                            ComposeGroupPlan& plan);
+    bool flushCachedComposeGroupIfHitCtx(RenderFrameContext& ctx,
+                                        ComposeGroupPlan& plan);
+    bool renderComposeGroupChildrenCtx(RenderFrameContext& ctx,
+                                       ComposeGroupPlan& plan);
+    void flushComposeGroupResultCtx(RenderFrameContext& ctx,
+                                    ComposeGroupPlan& plan);
+    void dumpComposeGroupTextureCtx(RenderFrameContext& ctx,
+                                    ComposeGroupPlan& plan,
+                                    id<MTLTexture> texture,
+                                    const char* stage);
     // Copies the current scene-FB rectangle at (sceneTopLeftPx, composeSizePx)
     // into composeRT, scaling to the RT's native resolution.  Called at the
     // start of a compose pass to give children a valid background to blend
@@ -1233,6 +1764,8 @@ class SceneRenderer {
                                          int maxSceneIndex);
     void interleavedParticlesEnd(RenderFrameContext& ctx,
                                  InterleavedParticleState& state);
+    void beginTemporalParticleReactiveFrame(RenderFrameContext& ctx);
+    void finalizeTemporalParticleReactiveFrame(RenderFrameContext& ctx);
 #endif
 };
 

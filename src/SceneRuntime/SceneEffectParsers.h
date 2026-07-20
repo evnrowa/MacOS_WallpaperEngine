@@ -17,6 +17,7 @@
 
 #include "WallpaperEngine/Assets/AssetLocator.h"
 #include "WallpaperEngine/Data/JSON.h"
+#include "RenderTargetRegistry.h"
 #include "ScenePass.h"  // PassType
 
 namespace SceneRuntime {
@@ -29,7 +30,38 @@ struct EffectFboDecl {
     std::string name;
     float scale = 1.0f;
     bool unique = false;
+    RenderTargetPixelFormat pixelFormat = RenderTargetPixelFormat::BGRA8Unorm;
+    uint32_t fixedWidth = 0;
+    uint32_t fixedHeight = 0;
 };
+
+inline RenderTargetPixelFormat parseEffectFboPixelFormat(const std::string& format) {
+    if (format == "rgba16f" || format == "rgba16float") {
+        return RenderTargetPixelFormat::RGBA16Float;
+    }
+    if (format == "rgba32f" || format == "rgba32float") {
+        return RenderTargetPixelFormat::RGBA32Float;
+    }
+    if (format == "r11g11b10f" || format == "rg11b10float") {
+        return RenderTargetPixelFormat::R11G11B10Float;
+    }
+    if (format == "r16f" || format == "r16float") {
+        return RenderTargetPixelFormat::R16Float;
+    }
+    if (format == "rg16f" || format == "rg16float") {
+        return RenderTargetPixelFormat::RG16Float;
+    }
+    if (format == "r32f" || format == "r32float") {
+        return RenderTargetPixelFormat::R32Float;
+    }
+    if (format == "r8" || format == "r8unorm") {
+        return RenderTargetPixelFormat::R8Unorm;
+    }
+    if (format == "rg8" || format == "rg8unorm") {
+        return RenderTargetPixelFormat::RG8Unorm;
+    }
+    return RenderTargetPixelFormat::BGRA8Unorm;
+}
 
 struct EffectPassDecl {
     std::optional<std::string> material;
@@ -37,6 +69,13 @@ struct EffectPassDecl {
     std::optional<std::string> command; // "copy" or "swap" (其他值按 swap 处理)
     std::optional<std::string> source;
     std::optional<std::string> target;
+    // Experimental, explicit dataflow contract for offline-generated effect
+    // variants.  A helper pass can opt out of consuming the next authored
+    // scene override and mirror the already-evaluated constants of another
+    // pass in the same effect.  Defaults preserve exported WE semantics.
+    bool consumesOverride = true;
+    bool auxiliary = false;
+    std::optional<uint32_t> constantSourcePass;
 };
 
 inline std::map<int, std::string> parseEffectBinds(const JSON& it) {
@@ -78,6 +117,14 @@ inline std::vector<EffectFboDecl> parseEffectFbos(const JSON& it) {
             fbo.scale = 1.0f;
         }
         fbo.unique = cur.optional("unique", false);
+        fbo.pixelFormat = parseEffectFboPixelFormat(
+            cur.optional<std::string>("format", "rgba8888"));
+        const int width = cur.optional("width", 0);
+        const int height = cur.optional("height", 0);
+        if (width > 0 && height > 0) {
+            fbo.fixedWidth = (uint32_t)width;
+            fbo.fixedHeight = (uint32_t)height;
+        }
         out.push_back(std::move(fbo));
     }
 
@@ -97,6 +144,12 @@ inline std::vector<EffectPassDecl> parseEffectPasses(const JSON& it) {
         pass.material = material;
         pass.binds = binds.has_value() ? parseEffectBinds(*binds) : std::map<int, std::string>{};
         pass.command = command;
+        pass.consumesOverride = cur.optional("weconsumeoverride", true);
+        pass.auxiliary = cur.optional("weauxiliary", false);
+        const int constantSourcePass = cur.optional("weconstantssourcepass", -1);
+        if (constantSourcePass >= 0) {
+            pass.constantSourcePass = (uint32_t)constantSourcePass;
+        }
 
         if (command.has_value()) {
             pass.source = cur.require<std::string>("source", "Effect command must have a source");

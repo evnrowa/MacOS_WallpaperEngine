@@ -13,6 +13,7 @@ struct LayerRenderStrategyData {
     int effectDrawPassCount = 0;
     bool directToSceneEligible = false;
     bool skipMaterialAndEffects = false;
+    bool neutralOpacityBypassed = false;
 };
 
 struct LayerRenderStrategyObservation {
@@ -25,6 +26,7 @@ struct LayerRenderStrategyObservation {
     bool materialUntargeted = false;
     bool materialGeneric = false;
     bool colorBlendZero = false;
+    bool neutralOpacityBypassed = false;
     int effectDrawPassCount = 0;
     int nonDeferredDrawPasses = 0;
 };

@@ -17,6 +17,13 @@
 #include "ViewportPlacement.h"
 #include "PuppetPipeline.h"
 #include "PuppetRenderPlan.h"
+#include "PuppetEffectRuntimePlan.h"
+#include "PuppetSparseEffectPlan.h"
+#include "PuppetEffectCandidateRegistry.h"
+#include "PuppetEffectDirectSource.h"
+#include "SceneRendererPuppetEffectCompact.h"
+#include "SceneRendererPuppetSparseEffect.h"
+#include "Metal/EffectDomainTransform.h"
 
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Data/Assets/Texture.h"
@@ -33,7 +40,6 @@
 #include <ctime>
 #include <functional>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -42,7 +48,6 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "SceneFakeClock.h"
-#include "DeferredFinalRoiMath.h"
 #include "HashCombine.h"
 #include "TextPropAccessors.h"
 #include "TextLayerRasterScale.h"
@@ -50,7 +55,11 @@
 #include "TextLayerRenderer.h"
 #include "ImageObjectPassReaders.h"
 #include "ImageObjectEffectPredicates.h"
+#include "EffectIdentityBypass.h"
 #include "ImageObjectDeferredFinalGeom.h"
+#include "SceneRendererImageDirectScene.h"
+#include "SceneRendererDeferredFinalROI.h"
+#include "SceneRendererMaterialPrepassCache.h"
 #include "ShaderMotionTextures.h"
 #include "PuppetSkinDeltaStats.h"
 #include "SceneBillboardProjection.h"
@@ -62,56 +71,10 @@
 #include "SceneShaderMetadata.h"
 #include "SceneRendererEffectProfile.h"
 #include "EffectInputJndProbe.h"
+#include "TemporalJitterProjection.h"
 #include "Script/WEScriptRuntime.h"
 
 namespace SceneRuntime {
-
-namespace {
-
-struct ScopedTransientRenderTargetPair {
-    Metal::RenderTargetPool* pool = nullptr;
-    std::string first;
-    std::string second;
-    bool active = false;
-
-    ~ScopedTransientRenderTargetPair() {
-        if (!active || !pool) return;
-        pool->releaseTransientTexture(first);
-        pool->releaseTransientTexture(second);
-    }
-};
-
-// MetalFX Spatial renders the scene framebuffer at the user-selected internal
-// scale.  Keep every object-local effect surface in that same resolution
-// domain: an authored WxH effect RT becomes W*scaleX by H*scaleY physically,
-// while shaders continue to observe the authored dimensions.  This is a
-// deliberately forceful policy (including masks, text, puppets, shapes,
-// compose children, and explicit RT users); set SCENE_METALFX_OBJECT_RT_SCALE=0
-// only for rollback/A-B diagnosis.
-static bool forceMetalFXEffectRtScale(const RenderResolutionContext& resolution) {
-    static const bool kEnabled = envFlag("SCENE_METALFX_OBJECT_RT_SCALE", true);
-    return kEnabled &&
-           resolution.upscalingActive() &&
-           resolution.upscalePath == UpscalePath::MetalFXSpatial;
-}
-
-static PixelExtent forceScaledEffectExtent(const RenderResolutionContext& resolution,
-                                           int logicalWidth,
-                                           int logicalHeight) {
-    const int safeWidth = std::max(1, logicalWidth);
-    const int safeHeight = std::max(1, logicalHeight);
-    if (!forceMetalFXEffectRtScale(resolution)) {
-        return PixelExtent{safeWidth, safeHeight};
-    }
-    return PixelExtent{
-        std::max(1, (int)std::lround((double)safeWidth *
-                                    (double)resolution.internalScaleX())),
-        std::max(1, (int)std::lround((double)safeHeight *
-                                    (double)resolution.internalScaleY())),
-    };
-}
-
-} // namespace
 
 // File-scope static caches for shader combo slot lookups.
 static std::unordered_map<std::string, std::map<std::string, int>> s_imageObjComboSlots1;
@@ -119,323 +82,6 @@ static std::unordered_map<std::string, std::map<std::string, int>> s_imageObjCom
 static std::unordered_map<std::string, std::map<int, std::string>> s_imageObjSamplerModes;
 static std::unordered_map<std::string, bool> s_imageObjDeferredFinalLocalRtSafe;
 
-static bool passUsesImageLayerCompositeDependency(const ScenePass& pass) {
-    auto isImageLayerCompositeRt = [](const std::string& name) {
-        static const std::string kPrefix = "_rt_imageLayerComposite_";
-        return name.rfind(kPrefix, 0) == 0;
-    };
-    if (pass.source.has_value() && isImageLayerCompositeRt(*pass.source)) return true;
-    if (pass.target.has_value() && isImageLayerCompositeRt(*pass.target)) return true;
-    for (const auto& tex : pass.textures) {
-        if (isImageLayerCompositeRt(tex.name)) return true;
-    }
-    for (const auto& [slot, name] : pass.binds) {
-        (void)slot;
-        if (isImageLayerCompositeRt(name)) return true;
-    }
-    return false;
-}
-
-static bool passesUseImageLayerCompositeDependency(const std::vector<ScenePass>& passes) {
-    for (const auto& pass : passes) {
-        if (!scenePassEffectVisible(pass)) continue;
-        if (pass.type == PassType::Swap) continue;
-        if (passUsesImageLayerCompositeDependency(pass)) return true;
-    }
-    return false;
-}
-
-struct DeferredFinalLocalRoiState {
-    bool valid = false;
-    bool useful = false;
-    bool probePending = false;
-    uint64_t frames = 0;
-    uint64_t lastProbeFrame = 0;
-    uint64_t nextProbeFrame = 0;
-    uint32_t uselessProbeStreak = 0;
-    uint32_t stableUsefulProbeStreak = 0;
-    uint32_t movingUsefulProbeStreak = 0;
-    uint64_t usefulProbeInterval = 0;
-    double lastUsefulMotion = 0.0;
-    double lastProbeRatio = 1.0;
-    int width = 0;
-    int height = 0;
-    MTLScissorRect scissor{0, 0, 0, 0};
-};
-
-static std::unordered_map<std::string, DeferredFinalLocalRoiState> s_imageObjDeferredFinalLocalRoi;
-static std::mutex s_imageObjDeferredFinalLocalRoiMutex;
-static std::mutex s_imageObjDeferredFinalLocalRoiPipelineMutex;
-
-struct DeferredFinalLocalRoiTileBounds {
-    uint32_t minX = 0;
-    uint32_t minY = 0;
-    uint32_t maxX = 0;
-    uint32_t maxY = 0;
-};
-
-struct DeferredFinalLocalRoiGpuParams {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t threshold = 0;
-    uint32_t tilesX = 0;
-};
-
-struct DeferredFinalLocalRoiResolvedBounds {
-    bool found = false;
-    bool useful = false;
-    MTLScissorRect rect{0, 0, 0, 0};
-    double ratio = 1.0;
-};
-
-struct DeferredFinalLocalRoiProbeRect {
-    int x = 0;
-    int y = 0;
-    int width = 0;
-    int height = 0;
-    bool partial = false;
-};
-
-struct DeferredFinalLocalRoiPublishInfo {
-    uint32_t uselessProbeStreak = 0;
-    uint32_t stableUsefulProbeStreak = 0;
-    uint32_t movingUsefulProbeStreak = 0;
-    uint64_t nextProbeFrame = 0;
-    uint64_t backoffFrames = 0;
-    uint64_t usefulProbeInterval = 0;
-    double usefulMotion = 0.0;
-};
-
-// deferredFinalLocalRoiBackoffFrames / deferredFinalLocalRoiScissorMotion /
-// deferredFinalLocalRoiUsefulInterval now live in DeferredFinalRoiMath.h (included above).
-
-static DeferredFinalLocalRoiResolvedBounds resolveDeferredFinalLocalRoiBounds(
-    int width,
-    int height,
-    int minX,
-    int minY,
-    int maxX,
-    int maxY,
-    int guardPx,
-    float maxUsefulRatio) {
-    DeferredFinalLocalRoiResolvedBounds out;
-    out.found = maxX >= minX && maxY >= minY;
-    out.rect = MTLScissorRect{0, 0,
-                              (NSUInteger)std::max(1, width),
-                              (NSUInteger)std::max(1, height)};
-    if (!out.found) return out;
-
-    const int x0 = std::max(0, minX - guardPx);
-    const int y0 = std::max(0, minY - guardPx);
-    const int x1 = std::min(width, maxX + 1 + guardPx);
-    const int y1 = std::min(height, maxY + 1 + guardPx);
-    out.rect = MTLScissorRect{
-        (NSUInteger)x0,
-        (NSUInteger)y0,
-        (NSUInteger)std::max(1, x1 - x0),
-        (NSUInteger)std::max(1, y1 - y0),
-    };
-    out.ratio = (double)out.rect.width * (double)out.rect.height /
-                std::max(1.0, (double)width * (double)height);
-    out.useful = out.ratio < (double)maxUsefulRatio &&
-                 !(out.rect.x == 0 && out.rect.y == 0 &&
-                   out.rect.width == (NSUInteger)width &&
-                   out.rect.height == (NSUInteger)height);
-    return out;
-}
-
-static DeferredFinalLocalRoiPublishInfo publishDeferredFinalLocalRoiBounds(
-    const std::string& roiKey,
-    int width,
-    int height,
-    const DeferredFinalLocalRoiResolvedBounds& resolved,
-    int baseProbeInterval,
-    int maxBackoffFrames,
-    int minUsefulProbeInterval,
-    int warmupUsefulProbeInterval,
-    double motionThreshold) {
-    DeferredFinalLocalRoiPublishInfo info;
-    std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-    auto& state = s_imageObjDeferredFinalLocalRoi[roiKey];
-    const bool hadPreviousUseful =
-        state.valid && state.useful && state.width == width && state.height == height;
-    const MTLScissorRect previousScissor = state.scissor;
-
-    state.probePending = false;
-    state.width = width;
-    state.height = height;
-    state.valid = true;
-    state.useful = resolved.found && resolved.useful;
-    state.scissor = resolved.rect;
-    state.lastProbeRatio = resolved.ratio;
-    if (state.useful) {
-        const double motion = hadPreviousUseful
-            ? deferredFinalLocalRoiScissorMotion(previousScissor, resolved.rect, width, height)
-            : 0.0;
-        const bool moving = hadPreviousUseful && motion > motionThreshold;
-        if (moving) {
-            state.movingUsefulProbeStreak = std::min<uint32_t>(state.movingUsefulProbeStreak + 1u, 32u);
-            state.stableUsefulProbeStreak = 0;
-        } else {
-            state.stableUsefulProbeStreak = std::min<uint32_t>(state.stableUsefulProbeStreak + 1u, 32u);
-            state.movingUsefulProbeStreak = 0;
-        }
-        state.usefulProbeInterval = deferredFinalLocalRoiUsefulInterval(
-            hadPreviousUseful, moving,
-            state.stableUsefulProbeStreak,
-            state.movingUsefulProbeStreak,
-            baseProbeInterval,
-            minUsefulProbeInterval,
-            warmupUsefulProbeInterval);
-        state.lastUsefulMotion = motion;
-        state.uselessProbeStreak = 0;
-        state.nextProbeFrame = 0;
-    } else {
-        state.uselessProbeStreak = std::min<uint32_t>(state.uselessProbeStreak + 1u, 32u);
-        state.stableUsefulProbeStreak = 0;
-        state.movingUsefulProbeStreak = 0;
-        state.usefulProbeInterval = 0;
-        state.lastUsefulMotion = 0.0;
-        const uint64_t backoffFrames = deferredFinalLocalRoiBackoffFrames(
-            state.uselessProbeStreak, baseProbeInterval, maxBackoffFrames);
-        state.nextProbeFrame = state.frames + backoffFrames;
-        info.backoffFrames = backoffFrames;
-    }
-    info.uselessProbeStreak = state.uselessProbeStreak;
-    info.stableUsefulProbeStreak = state.stableUsefulProbeStreak;
-    info.movingUsefulProbeStreak = state.movingUsefulProbeStreak;
-    info.nextProbeFrame = state.nextProbeFrame;
-    info.usefulProbeInterval = state.usefulProbeInterval;
-    info.usefulMotion = state.lastUsefulMotion;
-    return info;
-}
-
-static void invalidateDeferredFinalLocalRoiForReprobe(const std::string& roiKey) {
-    std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-    auto& state = s_imageObjDeferredFinalLocalRoi[roiKey];
-    state.probePending = false;
-    state.valid = false;
-    state.useful = false;
-    state.nextProbeFrame = 0;
-    state.usefulProbeInterval = 0;
-}
-
-static id<MTLComputePipelineState> deferredFinalLocalRoiTilePipeline(id<MTLDevice> device) {
-    if (!device) return nil;
-
-    std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiPipelineMutex);
-    static id<MTLDevice> s_device = nil;
-    static id<MTLComputePipelineState> s_pipeline = nil;
-    static bool s_compileFailed = false;
-
-    if (s_pipeline && s_device == device) return s_pipeline;
-    if (s_device != device) {
-        s_device = device;
-        s_pipeline = nil;
-        s_compileFailed = false;
-    }
-    if (s_compileFailed) return nil;
-
-    static const char* kMSL = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
-struct RoiParams {
-    uint width;
-    uint height;
-    uint threshold;
-    uint tilesX;
-};
-
-struct RoiTileBounds {
-    uint minX;
-    uint minY;
-    uint maxX;
-    uint maxY;
-};
-
-kernel void we_deferred_final_roi_tile_bounds(texture2d<float, access::read> src [[texture(0)]],
-                                              device RoiTileBounds* outBounds [[buffer(0)]],
-                                              constant RoiParams& p [[buffer(1)]],
-                                              uint2 tid [[thread_position_in_threadgroup]],
-                                              uint2 tgid [[threadgroup_position_in_grid]],
-                                              uint2 tgSize [[threads_per_threadgroup]]) {
-    threadgroup atomic_uint minX;
-    threadgroup atomic_uint minY;
-    threadgroup atomic_uint maxX;
-    threadgroup atomic_uint maxY;
-    threadgroup atomic_uint found;
-
-    if (tid.x == 0 && tid.y == 0) {
-        atomic_store_explicit(&minX, p.width, memory_order_relaxed);
-        atomic_store_explicit(&minY, p.height, memory_order_relaxed);
-        atomic_store_explicit(&maxX, 0u, memory_order_relaxed);
-        atomic_store_explicit(&maxY, 0u, memory_order_relaxed);
-        atomic_store_explicit(&found, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint x = tgid.x * tgSize.x + tid.x;
-    const uint y = tgid.y * tgSize.y + tid.y;
-    if (x < p.width && y < p.height) {
-        const float4 px = src.read(uint2(x, y));
-        const float coverage = max(max(px.r, px.g), max(px.b, px.a)) * 255.0;
-        if (coverage > (float)p.threshold) {
-            atomic_fetch_min_explicit(&minX, x, memory_order_relaxed);
-            atomic_fetch_min_explicit(&minY, y, memory_order_relaxed);
-            atomic_fetch_max_explicit(&maxX, x, memory_order_relaxed);
-            atomic_fetch_max_explicit(&maxY, y, memory_order_relaxed);
-            atomic_store_explicit(&found, 1u, memory_order_relaxed);
-        }
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid.x == 0 && tid.y == 0) {
-        RoiTileBounds b;
-        if (atomic_load_explicit(&found, memory_order_relaxed) != 0u) {
-            b.minX = atomic_load_explicit(&minX, memory_order_relaxed);
-            b.minY = atomic_load_explicit(&minY, memory_order_relaxed);
-            b.maxX = atomic_load_explicit(&maxX, memory_order_relaxed);
-            b.maxY = atomic_load_explicit(&maxY, memory_order_relaxed);
-        } else {
-            b.minX = p.width;
-            b.minY = p.height;
-            b.maxX = 0u;
-            b.maxY = 0u;
-        }
-        outBounds[tgid.y * p.tilesX + tgid.x] = b;
-    }
-}
-)MSL";
-
-    NSError* error = nil;
-    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-    opts.languageVersion = MTLLanguageVersion3_0;
-    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kMSL]
-                                               options:opts
-                                                 error:&error];
-    if (!lib) {
-        s_compileFailed = true;
-        const char* msg = error ? [[error localizedDescription] UTF8String] : "(unknown)";
-        sLog.error("[DeferredFinalROI] GPU reduction library compile failed: ", msg);
-        return nil;
-    }
-
-    id<MTLFunction> fn = [lib newFunctionWithName:@"we_deferred_final_roi_tile_bounds"];
-    if (!fn) {
-        s_compileFailed = true;
-        sLog.error("[DeferredFinalROI] GPU reduction function missing");
-        return nil;
-    }
-
-    s_pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
-    if (!s_pipeline) {
-        s_compileFailed = true;
-        const char* msg = error ? [[error localizedDescription] UTF8String] : "(unknown)";
-        sLog.error("[DeferredFinalROI] GPU reduction pipeline compile failed: ", msg);
-    }
-    return s_pipeline;
-}
 
 static vector_float2 vectorFloat2(glm::vec2 v) {
     return vector_float2{v.x, v.y};
@@ -455,10 +101,7 @@ void clearImageObjectStaticCaches() {
     s_imageObjComboSlots1.clear();
     s_imageObjComboSlots2.clear();
     s_imageObjDeferredFinalLocalRtSafe.clear();
-    {
-        std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-        s_imageObjDeferredFinalLocalRoi.clear();
-    }
+    clearDeferredFinalRoiState();
     clearTextLayerCaches();
 }
 
@@ -858,36 +501,6 @@ static std::string resolveTextLayerContent(const SceneObject& obj) {
 // measureTextLayerTextureSizeCached / createTextLayerTexture now live in
 // TextLayerRenderer.{h,mm} (included above).
 
-std::optional<MTLColorWriteMask> SceneRenderer::effectiveWriteMaskCtx(
-    RenderFrameContext& ctx, const ScenePass& pass) {
-    if (ctx.activeComposeLayer.has_value() &&
-        ctx.activeComposeLayer->ownerLocalRt &&
-        pass.alphaWriting == ScenePass::AlphaWritingMode::Disabled) {
-        return (MTLColorWriteMask)(MTLColorWriteMaskRed |
-                                   MTLColorWriteMaskGreen |
-                                   MTLColorWriteMaskBlue |
-                                   MTLColorWriteMaskAlpha);
-    }
-    return writeMaskForAlphaWriting(pass.alphaWriting);
-}
-
-void SceneRenderer::applyForceOpaqueAlphaComboCtx(
-    const ScenePass& pass,
-    const std::array<std::string, 16>& names,
-    std::map<std::string, int>& combos,
-    float alphaForOpaque) {
-    if (combos.contains("FORCE_OPAQUE_ALPHA")) return;
-    if (pass.shaderName != "genericimage2" &&
-        pass.shaderName != "genericimage3" &&
-        pass.shaderName != "genericimage4") {
-        return;
-    }
-    if (alphaForOpaque < 0.999f) return;
-    if (names[0].empty() || isRuntimeTextureBinding(m_rts, names[0])) return;
-    if (auto hasAlpha = m_textures.hasAlpha(names[0]); hasAlpha.has_value() && !*hasAlpha) {
-        combos["FORCE_OPAQUE_ALPHA"] = 1;
-    }
-}
 
 void SceneRenderer::applySamplerComboDefaultsCtx(
     RenderFrameContext& ctx,
@@ -932,6 +545,22 @@ int SceneRenderer::samplerComboSlotCtx(
         return found->second;
     }
     return fallbackSlot;
+}
+
+const std::map<int, std::string>& SceneRenderer::samplerModesForShaderCtx(
+    RenderFrameContext& ctx, const std::string& shaderName) {
+    auto& assets = *ctx.assets;
+    auto it = s_imageObjSamplerModes.find(shaderName);
+    if (it != s_imageObjSamplerModes.end()) return it->second;
+    std::map<int, std::string> modes;
+    try {
+        modes = parseSamplerModes(assets.fragmentShader(shaderName));
+    } catch (...) {}
+    try {
+        const auto vertexModes = parseSamplerModes(assets.vertexShader(shaderName));
+        modes.insert(vertexModes.begin(), vertexModes.end());
+    } catch (...) {}
+    return s_imageObjSamplerModes.emplace(shaderName, std::move(modes)).first->second;
 }
 
 void SceneRenderer::applyLegacyMaskRemapCtx(
@@ -1016,20 +645,9 @@ void SceneRenderer::applyLegacyMaskRemapCtx(
     // its depth map is exported as masks/depthparallax_mask_*, but slot 1 is
     // declared mode:"depth". Moving it to the MASK slot leaves g_Texture1
     // black and turns a depth effect into a flat/opposing translation.
-    auto modesIt = s_imageObjSamplerModes.find(shaderName);
-    if (modesIt == s_imageObjSamplerModes.end()) {
-        std::map<int, std::string> modes;
-        try {
-            modes = parseSamplerModes(assets.fragmentShader(shaderName));
-        } catch (...) {}
-        try {
-            const auto vertexModes = parseSamplerModes(assets.vertexShader(shaderName));
-            modes.insert(vertexModes.begin(), vertexModes.end());
-        } catch (...) {}
-        modesIt = s_imageObjSamplerModes.emplace(shaderName, std::move(modes)).first;
-    }
-    if (const auto modeIt = modesIt->second.find(legacyExportSlot);
-        modeIt != modesIt->second.end() &&
+    const auto& samplerModes = samplerModesForShaderCtx(ctx, shaderName);
+    if (const auto modeIt = samplerModes.find(legacyExportSlot);
+        modeIt != samplerModes.end() &&
         !samplerModeAllowsLegacyOpacityMaskRemap(modeIt->second)) {
         return;
     }
@@ -1068,869 +686,6 @@ bool SceneRenderer::shaderAllowsDeferredFinalLocalRTCtx(
     return safe;
 }
 
-void SceneRenderer::buildPuppetSkinningCtx(
-    RenderFrameContext& ctx, const SceneObject& obj,
-    const glm::vec2& authoredOriginScreen, const glm::vec2& objSize,
-    const glm::mat4& puppetMvp, id<MTLTexture> baseTexture,
-    std::optional<PuppetSkinningData>& puppetSkinning) {
-    auto& scene = *ctx.scene;
-    auto& full = ctx.full;
-    (void)scene; (void)full;
-    if (obj.puppetController != nullptr && obj.puppetController->isValid()) {
-        static const bool kForce3DBones = []() {
-            const char* s = ::getenv("SCENE_PUPPET_ENABLE_3D_BONES");
-            return s && s[0] == '1' && s[1] == '\0';
-        }();
-        const bool use3DBones = kForce3DBones ||
-            obj.puppetController->uses3DBoneTransforms();
-        const std::vector<glm::mat4>* boneTransformsPtr = nullptr;
-        const std::vector<glm::mat4>* previousBoneTransformsPtr = nullptr;
-        if (use3DBones) {
-            boneTransformsPtr = &obj.puppetController->getBoneTransforms3DRef();
-            previousBoneTransformsPtr =
-                &obj.puppetController->getPreviousBoneTransforms3DRef();
-        } else {
-            boneTransformsPtr = &obj.puppetController->getBoneTransformsAsMat4Ref();
-            previousBoneTransformsPtr = &obj.puppetController->getPreviousBoneTransformsAsMat4Ref();
-        }
-        // Use the initial (captured at t=0) animated bone world as the
-        // inverse-bind matrix.  The MDLS bind pose may not match the
-        // starting pose of the animation layers, so using MDLS would cause
-        // a permanent static offset.  Capturing the initial blended pose
-        // gives the pose the mesh was authored to match.
-        // Skinning's inverse-bind matrix.
-        //
-        // Default: use the .mdl MDLS bone matrices (rest pose decoded from
-        // the file).  This is the mathematically correct inverse-bind and
-        // preserves any non-identity offset the "absolute" animation layer
-        // applies at t=0 — required for multi-layer composite puppets like
-        // the Long Island tree (1 absolute + 4 additive layers), whose
-        // "组合" layer's t=0 keyframe folds the mesh into its on-screen
-        // canopy shape.  Without MDLS, the initial-captured animated pose
-        // is used as inverse-bind; at rest `m = invRest * boneWorld =
-        // inverse(initialAnimated) * initialAnimated = I`, which cancels
-        // the absolute layer's fold and leaves the mesh in its "unfolded"
-        // authoring pose.
-        //
-        // SCENE_PUPPET_USE_INITIAL_BIND=1 reverts to the prior behaviour
-        // of using the t=0 animated pose as inverse-bind.  This was the
-        // default for a while and still matches single-layer animations whose
-        // t=0 keyframes are identity-equivalent. Escape hatch in case any
-        // scene regresses.
-        static const bool kUseInitialBind = []() {
-            const char* s = ::getenv("SCENE_PUPPET_USE_INITIAL_BIND");
-            return s && s[0] == '1' && s[1] == '\0';
-        }();
-        const std::vector<glm::mat4>* inverseRestTransformsPtr = nullptr;
-        if (use3DBones) {
-            const std::vector<glm::mat4>& initialInv =
-                obj.puppetController->getInitialBoneWorldInverse3D();
-            const std::vector<glm::mat4>& mdlsInv =
-                obj.puppetController->getRestBoneWorldInverse3D();
-            inverseRestTransformsPtr =
-                (kUseInitialBind && !initialInv.empty()) ? &initialInv : &mdlsInv;
-        } else {
-            const std::vector<glm::mat4>& initialInv =
-                obj.puppetController->getInitialBoneWorldInverseAsMat4();
-            const std::vector<glm::mat4>& mdlsInv =
-                obj.puppetController->getRestBoneWorldInverseAsMat4();
-            inverseRestTransformsPtr =
-                (kUseInitialBind && !initialInv.empty()) ? &initialInv : &mdlsInv;
-        }
-        const std::vector<glm::mat4>& boneTransforms = *boneTransformsPtr;
-        const bool hasInverseRestTransforms =
-            inverseRestTransformsPtr && !inverseRestTransformsPtr->empty();
-        const int boneCount = static_cast<int>(boneTransforms.size());
-        // Access the parsed mesh from the puppet data (via getVertexWeights' parent).
-        const auto& puppetMesh = obj.puppetController->getPuppetMesh();
-        if (boneCount > 0 && hasInverseRestTransforms &&
-            (puppetMesh.valid || obj.puppetController->getVertexWeights().size() >= 4)) {
-            PuppetSkinningData skin;
-            skin.boneCount = boneCount;
-            // Pack bone transforms as mat4x3 in std140 layout (16 floats/bone).
-            // The shader path is column-vector after our mul(x, y) rewrite
-            // (`mat * vec`), so the bind-to-animated delta is
-            // animated_world * inverse(rest_world).  Mesh vertices are stored
-            // in the authored bind-pose space, and the inverse rest transform
-            // removes the absolute bind pose before applying animation.
-            skin.boneMatrices.resize(boneCount * 16, 0.0f);
-            skin.previousBoneMatrices.resize(boneCount * 16, 0.0f);
-            auto packBoneMatrix = [](std::vector<float>& out, int boneIndex, const glm::mat4& m) {
-                float* dst = &out[static_cast<size_t>(boneIndex) * 16u];
-                dst[0] = m[0][0];  dst[1] = m[0][1];  dst[2] = m[0][2];  dst[3] = 0.0f;
-                dst[4] = m[1][0];  dst[5] = m[1][1];  dst[6] = m[1][2];  dst[7] = 0.0f;
-                dst[8] = m[2][0];  dst[9] = m[2][1];  dst[10] = m[2][2]; dst[11] = 0.0f;
-                dst[12] = m[3][0]; dst[13] = m[3][1]; dst[14] = m[3][2]; dst[15] = 0.0f;
-            };
-            for (int b = 0; b < boneCount; ++b) {
-                const glm::mat4 invRest =
-                    (*inverseRestTransformsPtr)[std::min(
-                        b, (int)inverseRestTransformsPtr->size() - 1)];
-                const glm::mat4 m = boneTransforms[b] * invRest;
-                packBoneMatrix(skin.boneMatrices, b, m);
-
-                const std::vector<glm::mat4>* prevTransforms =
-                    (previousBoneTransformsPtr && !previousBoneTransformsPtr->empty())
-                        ? previousBoneTransformsPtr
-                        : &boneTransforms;
-                const glm::mat4 prevBone =
-                    (*prevTransforms)[std::min(b, (int)prevTransforms->size() - 1)];
-                const glm::mat4 prevM = prevBone * invRest;
-                packBoneMatrix(skin.previousBoneMatrices, b, prevM);
-            }
-            if (obj.puppetController->usesBoneAlpha()) {
-                skin.boneAlphas = obj.puppetController->getBoneAlphas();
-                skin.boneAlphas.resize((size_t)boneCount, 1.0f);
-            }
-
-            auto sanitizeSkinVertex = [&](WESkinVertex& sv) {
-                float weightSum = 0.0f;
-                for (int j = 0; j < 4; ++j) {
-                    const bool validIndex = sv.blendIndices[j] < static_cast<uint32_t>(boneCount);
-                    const bool validWeight = std::isfinite(sv.blendWeights[j]) && sv.blendWeights[j] > 0.0f;
-                    if (!validIndex || !validWeight) {
-                        sv.blendIndices[j] = 0;
-                        sv.blendWeights[j] = 0.0f;
-                        continue;
-                    }
-                    weightSum += sv.blendWeights[j];
-                }
-
-                if (weightSum <= 1e-6f) {
-                    sv.blendIndices[0] = 0;
-                    sv.blendWeights[0] = 1.0f;
-                    for (int j = 1; j < 4; ++j) {
-                        sv.blendIndices[j] = 0;
-                        sv.blendWeights[j] = 0.0f;
-                    }
-                    return;
-                }
-
-                const float invWeightSum = 1.0f / weightSum;
-                for (int j = 0; j < 4; ++j) {
-                    sv.blendWeights[j] *= invWeightSum;
-                }
-            };
-
-            if (puppetMesh.valid && !puppetMesh.indices.empty()) {
-                // MDLV POSITION is already authored in object-local space and
-                // must reach the skinning shader unchanged. RenderDoc confirms
-                // this for both former recenter classes: m3 EID1157 uploads
-                // m眼睛's raw Y range [-49, 26.9196] (center -11.0402), and
-                // long_island EID1222 uploads 0-植物-右下's raw range
-                // [-150, 119] (center -15.5). Their vertex shaders perform
-                // only bone skinning followed by the authored MVP; there is no
-                // mesh-bounds correction. Bounds remain diagnostics, never a
-                // placement input.
-
-                // Use the subdivided puppet mesh from the .mdl file.
-                const size_t triCount = puppetMesh.indices.size();
-                auto& vertexCache = m_puppetSkinVertexCache[obj.id];
-                const bool cacheHit =
-                    vertexCache.valid &&
-                    vertexCache.meshVerticesPtr == puppetMesh.vertices.data() &&
-                    vertexCache.meshIndicesPtr == puppetMesh.indices.data() &&
-                    vertexCache.meshVertexCount == puppetMesh.vertices.size() &&
-                    vertexCache.meshIndexCount == triCount &&
-                    vertexCache.boneCount == boneCount;
-                if (!cacheHit) {
-                    vertexCache.vertices.clear();
-                    vertexCache.vertices.reserve(triCount);
-                    const auto appendVertex = [&](uint32_t vi) {
-                        const auto& mv = puppetMesh.vertices[std::min(vi, (uint32_t)puppetMesh.vertices.size() - 1)];
-                        vertexCache.vertices.emplace_back();
-                        auto& sv = vertexCache.vertices.back();
-                        sv.px = mv.position.x;
-                        sv.py = mv.position.y;
-                        sv.pz = mv.position.z;
-                        sv.u = mv.texCoord.x;
-                        sv.v = mv.texCoord.y;
-                        for (int j = 0; j < 4; ++j) {
-                            sv.blendIndices[j] = mv.blendIndices[j];
-                            sv.blendWeights[j] = mv.blendWeights[j];
-                        }
-                        sanitizeSkinVertex(sv);
-                    };
-                    for (const uint32_t vi : puppetMesh.indices) {
-                        appendVertex(vi);
-                    }
-                    vertexCache.meshVerticesPtr = puppetMesh.vertices.data();
-                    vertexCache.meshIndicesPtr = puppetMesh.indices.data();
-                    vertexCache.meshVertexCount = puppetMesh.vertices.size();
-                    vertexCache.meshIndexCount = triCount;
-                    vertexCache.boneCount = boneCount;
-                    vertexCache.valid = true;
-                }
-                skin.cachedVertices = &vertexCache.vertices;
-                skin.triangleStrip =
-                    puppetMesh.topology == decltype(puppetMesh.topology)::TriangleStrip;
-
-                // SCENE_PUPPET_CENTER_PROBE=<id[,id...]> logs the same CPU
-                // skinning transform used by the Metal shader, then compares a
-                // source-space vertex cluster around an attachment with that
-                // attachment's rigid bone transform.  This is intentionally
-                // env-gated because it is only useful while diagnosing parent
-                // puppet / child attachment drift.
-                static const std::vector<int> kCenterProbeIds = []() {
-                    std::vector<int> ids;
-                    const char* s = ::getenv("SCENE_PUPPET_CENTER_PROBE");
-                    if (!s || !*s) return ids;
-                    const char* p = s;
-                    while (*p) {
-                        while (*p == ' ' || *p == ',' || *p == '\t') ++p;
-                        if (!*p) break;
-                        char* end = nullptr;
-                        const long value = std::strtol(p, &end, 10);
-                        if (end == p) break;
-                        ids.push_back(static_cast<int>(value));
-                        p = end;
-                    }
-                    return ids;
-                }();
-                if (!kCenterProbeIds.empty() &&
-                    std::find(kCenterProbeIds.begin(), kCenterProbeIds.end(), obj.id) != kCenterProbeIds.end()) {
-                    static const std::string kCenterProbeAttachment = []() {
-                        const char* s = ::getenv("SCENE_PUPPET_CENTER_ATTACH");
-                        return std::string((s && *s) ? s : "头发");
-                    }();
-                    static const float kCenterProbeRadius = []() {
-                        const char* s = ::getenv("SCENE_PUPPET_CENTER_RADIUS");
-                        if (!s || !*s) return 180.0f;
-                        char* end = nullptr;
-                        const float value = std::strtof(s, &end);
-                        return (end != s && value > 0.0f) ? value : 180.0f;
-                    }();
-
-                    const auto skinPoint = [&](const WESkinVertex& v) {
-                        const glm::vec3 p(v.px, v.py, v.pz);
-                        glm::vec3 out(0.0f);
-                        float weightSum = 0.0f;
-                        for (int j = 0; j < 4; ++j) {
-                            const float w = v.blendWeights[j];
-                            if (w <= 0.0f) continue;
-                            const int b = static_cast<int>(v.blendIndices[j]);
-                            if (b < 0 || b >= skin.boneCount) continue;
-                            const float* m = &skin.boneMatrices[static_cast<size_t>(b) * 16u];
-                            const glm::vec3 q(
-                                m[0] * p.x + m[4] * p.y + m[8]  * p.z + m[12],
-                                m[1] * p.x + m[5] * p.y + m[9]  * p.z + m[13],
-                                m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]);
-                            out += q * w;
-                            weightSum += w;
-                        }
-                        if (weightSum <= 0.0f) return p;
-                        return out / weightSum;
-                    };
-
-                    auto extendBounds = [](const glm::vec3& p, glm::vec2& mn, glm::vec2& mx,
-                                           float& minZ, float& maxZ) {
-                        mn.x = std::min(mn.x, p.x);
-                        mn.y = std::min(mn.y, p.y);
-                        mx.x = std::max(mx.x, p.x);
-                        mx.y = std::max(mx.y, p.y);
-                        minZ = std::min(minZ, p.z);
-                        maxZ = std::max(maxZ, p.z);
-                    };
-
-                    glm::vec2 allMin(std::numeric_limits<float>::max());
-                    glm::vec2 allMax(-std::numeric_limits<float>::max());
-                    glm::vec2 ndcMin(std::numeric_limits<float>::max());
-                    glm::vec2 ndcMax(-std::numeric_limits<float>::max());
-                    glm::vec2 clusterMin(std::numeric_limits<float>::max());
-                    glm::vec2 clusterMax(-std::numeric_limits<float>::max());
-                    float allMinZ = std::numeric_limits<float>::max();
-                    float allMaxZ = -std::numeric_limits<float>::max();
-                    float clusterMinZ = std::numeric_limits<float>::max();
-                    float clusterMaxZ = -std::numeric_limits<float>::max();
-                    size_t clusterCount = 0;
-
-                    const auto restAttachment = obj.puppetController->getRestAttachmentTransform3D(kCenterProbeAttachment);
-                    const auto animatedAttachment = obj.puppetController->getAttachmentTransform3D(kCenterProbeAttachment);
-                    const glm::vec2 restAttachmentPoint = restAttachment.has_value()
-                        ? glm::vec2((*restAttachment)[3][0], (*restAttachment)[3][1])
-                        : glm::vec2(0.0f);
-                    const float radius2 = kCenterProbeRadius * kCenterProbeRadius;
-
-                    const auto& skinVertices = skin.vertexData();
-                    for (const auto& v : skinVertices) {
-                        const glm::vec3 skinned = skinPoint(v);
-                        extendBounds(skinned, allMin, allMax, allMinZ, allMaxZ);
-                        const glm::vec4 clip = puppetMvp * glm::vec4(skinned, 1.0f);
-                        const float invW = std::fabs(clip.w) > 1.0e-6f ? (1.0f / clip.w) : 1.0f;
-                        const glm::vec2 ndc(clip.x * invW, clip.y * invW);
-                        ndcMin = glm::min(ndcMin, ndc);
-                        ndcMax = glm::max(ndcMax, ndc);
-                        if (restAttachment.has_value()) {
-                            const float dx = v.px - restAttachmentPoint.x;
-                            const float dy = v.py - restAttachmentPoint.y;
-                            if ((dx * dx + dy * dy) <= radius2) {
-                                extendBounds(skinned, clusterMin, clusterMax, clusterMinZ, clusterMaxZ);
-                                ++clusterCount;
-                            }
-                        }
-                    }
-
-                    if (!skinVertices.empty()) {
-                        const glm::vec2 allCenter = (allMin + allMax) * 0.5f;
-                        const glm::vec2 clusterCenter = clusterCount > 0
-                            ? (clusterMin + clusterMax) * 0.5f
-                            : glm::vec2(std::numeric_limits<float>::quiet_NaN());
-                        const glm::vec2 animatedAttachmentPoint = animatedAttachment.has_value()
-                            ? glm::vec2((*animatedAttachment)[3][0], (*animatedAttachment)[3][1])
-                            : glm::vec2(std::numeric_limits<float>::quiet_NaN());
-
-                        struct CenterProbeBaseline {
-                            bool hasAll = false;
-                            bool hasCluster = false;
-                            bool hasAttachment = false;
-                            glm::vec2 all = glm::vec2(0.0f);
-                            glm::vec2 cluster = glm::vec2(0.0f);
-                            glm::vec2 attachment = glm::vec2(0.0f);
-                        };
-                        static std::unordered_map<int, CenterProbeBaseline> s_centerProbeBaseline;
-                        CenterProbeBaseline& base = s_centerProbeBaseline[obj.id];
-                        if (!base.hasAll) {
-                            base.hasAll = true;
-                            base.all = allCenter;
-                        }
-                        if (clusterCount > 0 && !base.hasCluster) {
-                            base.hasCluster = true;
-                            base.cluster = clusterCenter;
-                        }
-                        if (animatedAttachment.has_value() && !base.hasAttachment) {
-                            base.hasAttachment = true;
-                            base.attachment = animatedAttachmentPoint;
-                        }
-
-                        const glm::vec2 allDelta = allCenter - base.all;
-                        const glm::vec2 clusterDelta = base.hasCluster ? (clusterCenter - base.cluster) : glm::vec2(0.0f);
-                        const glm::vec2 attachmentDelta = base.hasAttachment ? (animatedAttachmentPoint - base.attachment) : glm::vec2(0.0f);
-                        std::fprintf(stderr,
-                            "[PuppetCenterProbe] id=%d name=%s attach=%s allCenter=%g,%g allDelta=%g,%g "
-                            "allBounds=(%g,%g)-(%g,%g) allZ=%g,%g "
-                            "ndcBounds=(%g,%g)-(%g,%g) "
-                            "clusterCount=%zu clusterCenter=%g,%g clusterDelta=%g,%g "
-                            "clusterBounds=(%g,%g)-(%g,%g) clusterZ=%g,%g "
-                            "restAttach=%g,%g animAttach=%g,%g attachDelta=%g,%g radius=%g\n",
-                            obj.id, obj.name.c_str(), kCenterProbeAttachment.c_str(),
-                            allCenter.x, allCenter.y, allDelta.x, allDelta.y,
-                            allMin.x, allMin.y, allMax.x, allMax.y,
-                            allMinZ, allMaxZ,
-                            ndcMin.x, ndcMin.y, ndcMax.x, ndcMax.y,
-                            clusterCount, clusterCenter.x, clusterCenter.y, clusterDelta.x, clusterDelta.y,
-                            clusterCount > 0 ? clusterMin.x : std::numeric_limits<float>::quiet_NaN(),
-                            clusterCount > 0 ? clusterMin.y : std::numeric_limits<float>::quiet_NaN(),
-                            clusterCount > 0 ? clusterMax.x : std::numeric_limits<float>::quiet_NaN(),
-                            clusterCount > 0 ? clusterMax.y : std::numeric_limits<float>::quiet_NaN(),
-                            clusterCount > 0 ? clusterMinZ : std::numeric_limits<float>::quiet_NaN(),
-                            clusterCount > 0 ? clusterMaxZ : std::numeric_limits<float>::quiet_NaN(),
-                            restAttachmentPoint.x, restAttachmentPoint.y,
-                            animatedAttachmentPoint.x, animatedAttachmentPoint.y,
-                            attachmentDelta.x, attachmentDelta.y,
-                            kCenterProbeRadius);
-                        static const int kPuppetProbeLevelForCenter = []() {
-                            const char* s = ::getenv("SCENE_PUPPET_PROBE");
-                            if (!s || !*s) return 0;
-                            return (int)(s[0] - '0');
-                        }();
-                        if (kPuppetProbeLevelForCenter >= 3) {
-                            const size_t n = std::min<size_t>(12, skinVertices.size());
-                            for (size_t i = 0; i < n; ++i) {
-                                const WESkinVertex& v = skinVertices[i];
-                                const glm::vec3 skinned = skinPoint(v);
-                                const glm::vec4 clip = puppetMvp * glm::vec4(skinned, 1.0f);
-                                const float invW = std::fabs(clip.w) > 1.0e-6f ? (1.0f / clip.w) : 1.0f;
-                                std::fprintf(stderr,
-                                    "[PuppetCenterProbeVertex] id=%d v=%zu src=(%g,%g,%g) skin=(%g,%g,%g) "
-                                    "ndc=(%g,%g,%g,%g) uv=(%g,%g) idx=(%u,%u,%u,%u) w=(%g,%g,%g,%g)\n",
-                                    obj.id, i,
-                                    v.px, v.py, v.pz,
-                                    skinned.x, skinned.y, skinned.z,
-                                    clip.x * invW, clip.y * invW, clip.z * invW, clip.w,
-                                    v.u, v.v,
-                                    v.blendIndices[0], v.blendIndices[1], v.blendIndices[2], v.blendIndices[3],
-                                    v.blendWeights[0], v.blendWeights[1], v.blendWeights[2], v.blendWeights[3]);
-                            }
-                        }
-                    }
-                }
-
-                // --- SCENE_PUPPET_PROBE diagnostic ---
-                // Logs key puppet render inputs so you can correlate
-                // authored origin, mesh bounds, and any recenter offset
-                // applied.  Env-gated, zero cost when disabled.
-                static const bool kPuppetProbe = []() {
-                    const char* s = ::getenv("SCENE_PUPPET_PROBE");
-                    return (s && s[0] >= '1' && s[0] <= '9' && s[1] == '\0');
-                }();
-                if (kPuppetProbe) {
-                    const float texEps = 1.0f;
-                    const bool hasCropOffsetPuppet =
-                        std::abs(obj.cropOffset.x) > texEps ||
-                        std::abs(obj.cropOffset.y) > texEps;
-                    const glm::vec2 meshCenter = puppetMesh.boundsCenter();
-                    const glm::vec2 meshSize = puppetMesh.boundsSize();
-                    glm::vec2 gpuBoundsMin(std::numeric_limits<float>::max());
-                    glm::vec2 gpuBoundsMax(-std::numeric_limits<float>::max());
-                    for (const WESkinVertex& vertex : skin.vertexData()) {
-                        gpuBoundsMin = glm::min(
-                            gpuBoundsMin, glm::vec2(vertex.px, vertex.py));
-                        gpuBoundsMax = glm::max(
-                            gpuBoundsMax, glm::vec2(vertex.px, vertex.py));
-                    }
-                    sLog.out("[PuppetProbe] id=", obj.id, " name=", obj.name,
-                             " objSize=", objSize.x, "x", objSize.y,
-                             " cropOffset=", obj.cropOffset.x, ",", obj.cropOffset.y,
-                             " hasCrop=", hasCropOffsetPuppet ? 1 : 0,
-                             " authoredOrigin=", authoredOriginScreen.x, ",", authoredOriginScreen.y,
-                             " meshBounds=(", puppetMesh.boundsMin.x, ",", puppetMesh.boundsMin.y,
-                             ")-(", puppetMesh.boundsMax.x, ",", puppetMesh.boundsMax.y, ")",
-                             " meshCenter=", meshCenter.x, ",", meshCenter.y,
-                             " meshSize=", meshSize.x, "x", meshSize.y,
-                             " gpuBounds=(", gpuBoundsMin.x, ",", gpuBoundsMin.y,
-                             ")-(", gpuBoundsMax.x, ",", gpuBoundsMax.y, ")",
-                             " vertexPolicy=authored",
-                             " texSize=", baseTexture ? (int)baseTexture.width : 0, "x",
-                             baseTexture ? (int)baseTexture.height : 0);
-                    // SCENE_PUPPET_PROBE=2 → also dump a handful of source mesh
-                    // vertices (pos/UV) to pin down the coord convention.  Look
-                    // for a vertex at or near mesh bounds min-Y and max-Y and
-                    // cross-reference its UV.v — tells us if mesh Y is
-                    // texture-Y-down (same sign) or GL-Y-up (flipped).
-                    static const int kPuppetProbeLevel = []() {
-                        const char* s = ::getenv("SCENE_PUPPET_PROBE");
-                        if (!s) return 0;
-                        return (int)(s[0] - '0');
-                    }();
-                    if (kPuppetProbeLevel >= 2) {
-                        auto logVert = [&](size_t i) {
-                            if (i >= puppetMesh.vertices.size()) return;
-                            const auto& v = puppetMesh.vertices[i];
-                            sLog.out("  v[", (int)i, "] pos=(", v.position.x, ",", v.position.y, ",", v.position.z,
-                                     ") uv=(", v.texCoord.x, ",", v.texCoord.y, ")");
-                        };
-                        // First / last triangle indices; and a "top-most" and
-                        // "bottom-most" mesh vertex by Y-value.
-                        size_t minYi = 0, maxYi = 0;
-                        float minY = 1e9f, maxY = -1e9f;
-                        for (size_t i = 0; i < puppetMesh.vertices.size(); ++i) {
-                            const float y = puppetMesh.vertices[i].position.y;
-                            if (y < minY) { minY = y; minYi = i; }
-                            if (y > maxY) { maxY = y; maxYi = i; }
-                        }
-                        sLog.out("[PuppetProbe] id=", obj.id, " minY-vertex:");
-                        logVert(minYi);
-                        sLog.out("[PuppetProbe] id=", obj.id, " maxY-vertex:");
-                        logVert(maxYi);
-                        // UV v histogram — bucket vertex count by UV v bucket
-                        // to see how UVs are distributed across the texture.
-                        // If most vertices cluster in v=0..0.25, UVs sample
-                        // only the content region while mesh positions span
-                        // the full mesh-Y range (i.e. content gets "stretched"
-                        // across the mesh).
-                        int bucket[10] = {0};
-                        for (const auto& v : puppetMesh.vertices) {
-                            int b = (int)(std::max(0.0f, std::min(0.999f, v.texCoord.y)) * 10.0f);
-                            if (b < 0) b = 0;
-                            if (b >= 10) b = 9;
-                            bucket[b]++;
-                        }
-                        sLog.out("[PuppetProbe] id=", obj.id, " UV v histogram (10 buckets over [0,1]):");
-                        sLog.out("  [0.0-0.1]=", bucket[0], " [0.1-0.2]=", bucket[1],
-                                 " [0.2-0.3]=", bucket[2], " [0.3-0.4]=", bucket[3],
-                                 " [0.4-0.5]=", bucket[4], " [0.5-0.6]=", bucket[5],
-                                 " [0.6-0.7]=", bucket[6], " [0.7-0.8]=", bucket[7],
-                                 " [0.8-0.9]=", bucket[8], " [0.9-1.0]=", bucket[9]);
-                        // Same for UV u to see horizontal distribution.
-                        int buU[10] = {0};
-                        for (const auto& v : puppetMesh.vertices) {
-                            int b = (int)(std::max(0.0f, std::min(0.999f, v.texCoord.x)) * 10.0f);
-                            if (b < 0) b = 0;
-                            if (b >= 10) b = 9;
-                            buU[b]++;
-                        }
-                        sLog.out("[PuppetProbe] id=", obj.id, " UV u histogram:");
-                        sLog.out("  [0.0-0.1]=", buU[0], " [0.1-0.2]=", buU[1],
-                                 " [0.2-0.3]=", buU[2], " [0.3-0.4]=", buU[3],
-                                 " [0.4-0.5]=", buU[4], " [0.5-0.6]=", buU[5],
-                                 " [0.6-0.7]=", buU[6], " [0.7-0.8]=", buU[7],
-                                 " [0.8-0.9]=", buU[8], " [0.9-1.0]=", buU[9]);
-                    }
-                }
-            } else {
-                // Fallback: 4-corner quad with per-corner nearest-bone weights.
-                //
-                // Corners are CENTERED at mesh origin to match the puppet
-                // albedo RT's centered ortho(-W/2..W/2, -H/2..H/2).  Using
-                // top-left-anchored corners (0,0)..(W,H) would map to clip
-                // (0,0)..(2,2) — only the upper-right RT quadrant filled.
-                //
-                // Without a parsed mesh we don't know real per-vertex bone
-                // weights.  PuppetParser fills in 4 default VertexWeight
-                // entries all bound to bone[0] (the rig root), which means
-                // animations that drive child bones (legs, arms, wings) have
-                // ZERO visible effect — the corners stay rigid.  Instead
-                // bind each corner to the rest-pose bone whose translation
-                // is closest to that corner in mesh space.  This is a
-                // heuristic — it can't beat the real subdivided mesh — but
-                // it makes one-bone-per-quadrant rigs (typical for fantasy's
-                // small puppets) come alive: top-half bones drive the top
-                // edge, leg bones the bottom edge, etc.
-                //
-                // SCENE_PUPPET_FALLBACK_BIND=root forces the legacy single-
-                // bone-0 binding for regression comparison.
-                static const bool kBindNearest = []() {
-                    const char* s = ::getenv("SCENE_PUPPET_FALLBACK_BIND");
-                    return !(s && std::string(s) == "root");
-                }();
-
-                const auto& vertexWeights = obj.puppetController->getVertexWeights();
-                const float texW = objSize.x > 0.0f ? objSize.x : 1.0f;
-                const float texH = objSize.y > 0.0f ? objSize.y : 1.0f;
-                const float halfW = texW * 0.5f;
-                const float halfH = texH * 0.5f;
-                struct CornerDef { float px, py, u, v; };
-                // Puppet mesh space is Y-UP (positive Y = top of mesh).
-                // Texture V is Y-down (V=0 top, V=1 bottom), so map +halfH→V=0.
-                const CornerDef corners[4] = {
-                    {-halfW,  halfH, 0.0f, 0.0f}, {-halfW, -halfH, 0.0f, 1.0f},
-                    { halfW,  halfH, 1.0f, 0.0f}, { halfW, -halfH, 1.0f, 1.0f},
-                };
-                // Compute per-corner inverse-distance weights across the
-                // top 4 nearest rest-pose bones.  This is the standard
-                // "linear blend skinning by distance" used to spread motion
-                // across nearby bones — far better than nearest=1.0 which
-                // delegates each corner fully to one bone and inflates the
-                // animation amplitude into rubber-band territory.
-                struct CornerWeights { uint32_t idx[4] = {0,0,0,0}; float w[4] = {0,0,0,0}; };
-                CornerWeights cornerWeights[4];
-                if (kBindNearest) {
-                    const auto restWorld = obj.puppetController->getRestBoneWorldTransforms();
-                    if (!restWorld.empty()) {
-                        for (int c = 0; c < 4; ++c) {
-                            const float cx = corners[c].px;
-                            const float cy = corners[c].py;
-                            // Score every bone by inverse distance (with eps).
-                            std::vector<std::pair<float, int>> scored;
-                            scored.reserve(restWorld.size());
-                            for (int b = 0; b < (int)restWorld.size(); ++b) {
-                                const float bx = restWorld[b][2][0];
-                                const float by = restWorld[b][2][1];
-                                const float d2 = (bx - cx) * (bx - cx) + (by - cy) * (by - cy);
-                                const float w = 1.0f / std::sqrt(d2 + 1.0f);
-                                scored.emplace_back(w, b);
-                            }
-                            // Keep top 4 by weight (partial sort).
-                            const int kKeep = std::min<int>(4, (int)scored.size());
-                            std::partial_sort(scored.begin(), scored.begin() + kKeep, scored.end(),
-                                              [](const auto& a, const auto& b) { return a.first > b.first; });
-                            float sum = 0.0f;
-                            for (int i = 0; i < kKeep; ++i) sum += scored[i].first;
-                            const float invSum = sum > 1e-9f ? 1.0f / sum : 1.0f;
-                            for (int i = 0; i < kKeep; ++i) {
-                                cornerWeights[c].idx[i] = (uint32_t)scored[i].second;
-                                cornerWeights[c].w[i] = scored[i].first * invSum;
-                            }
-                        }
-                    }
-                }
-                const int triIndices[6] = {0, 1, 2, 2, 1, 3};
-                skin.vertices.resize(6);
-                for (int i = 0; i < 6; ++i) {
-                    const int ci = triIndices[i];
-                    auto& sv = skin.vertices[i];
-                    sv.px = corners[ci].px; sv.py = corners[ci].py; sv.pz = 0.0f;
-                    sv.u = corners[ci].u; sv.v = corners[ci].v;
-                    if (kBindNearest) {
-                        for (int j = 0; j < 4; ++j) {
-                            sv.blendIndices[j] = cornerWeights[ci].idx[j];
-                            sv.blendWeights[j] = cornerWeights[ci].w[j];
-                        }
-                    } else {
-                        const auto& vw = vertexWeights[std::min(ci, (int)vertexWeights.size() - 1)];
-                        for (int j = 0; j < 4; ++j) {
-                            sv.blendIndices[j] = (vw.boneIndices[j] >= 0) ? (uint32_t)vw.boneIndices[j] : 0u;
-                            sv.blendWeights[j] = vw.weights[j];
-                        }
-                    }
-                    sanitizeSkinVertex(sv);
-                }
-            }
-            puppetSkinning = std::move(skin);
-            if (puppetSkinTraceObjectId() >= 0 && obj.id == puppetSkinTraceObjectId()) {
-                const auto st = puppetSkinDeltaStats(puppetSkinning->boneMatrices,
-                                                     puppetSkinning->boneCount);
-                sLog.out("[PuppetSkinTrace] frame=", ctx.frameIndex,
-                         " obj=", obj.id,
-                         " build bones=", puppetSkinning->boneCount,
-                         " dev=", st.identityDeviation,
-                         " maxTy=", st.maxAbsTy,
-                         " maxTyBone=", st.maxAbsTyBone);
-                if (envFlag("SCENE_PUPPET_SKIN_MATRIX_TRACE", false) &&
-                    ctx.frameIndex == static_cast<uint64_t>(
-                        envInt("SCENE_PUPPET_SKIN_MATRIX_TRACE_FRAME").value_or(0))) {
-                    for (int b = 0; b < puppetSkinning->boneCount; ++b) {
-                        const float* m = &puppetSkinning->boneMatrices[
-                            static_cast<size_t>(b) * 16u];
-                        sLog.out("[PuppetSkinMatrix] obj=", obj.id,
-                                 " bone=", b,
-                                 " rows=(", m[0], ",", m[4], ",", m[8], ",", m[12], ")",
-                                 " (", m[1], ",", m[5], ",", m[9], ",", m[13], ")",
-                                 " (", m[2], ",", m[6], ",", m[10], ",", m[14], ")");
-                    }
-                    const auto& traceVertices = puppetSkinning->vertexData();
-                    constexpr size_t kTraceVertexIndices[] = {
-                        0, 1791, 3612, 4911, 6426, 8037,
-                        9924, 13167, 14745, 16053, 17076,
-                    };
-                    for (const size_t vertexIndex : kTraceVertexIndices) {
-                        if (vertexIndex >= traceVertices.size()) continue;
-                        const WESkinVertex& vertex = traceVertices[vertexIndex];
-                        glm::vec3 skinned(0.0f);
-                        for (int influence = 0; influence < 4; ++influence) {
-                            const uint32_t bone = std::min<uint32_t>(
-                                vertex.blendIndices[influence],
-                                static_cast<uint32_t>(puppetSkinning->boneCount - 1));
-                            const float* m = &puppetSkinning->boneMatrices[
-                                static_cast<size_t>(bone) * 16u];
-                            const glm::vec3 transformed(
-                                m[0] * vertex.px + m[4] * vertex.py +
-                                    m[8] * vertex.pz + m[12],
-                                m[1] * vertex.px + m[5] * vertex.py +
-                                    m[9] * vertex.pz + m[13],
-                                m[2] * vertex.px + m[6] * vertex.py +
-                                    m[10] * vertex.pz + m[14]);
-                            skinned += transformed * vertex.blendWeights[influence];
-                        }
-                        const glm::vec4 clip = puppetMvp * glm::vec4(skinned, 1.0f);
-                        sLog.out("[PuppetSkinVertex] obj=", obj.id,
-                                 " vertex=", vertexIndex,
-                                 " clip=", clip.x, ",", clip.y, ",", clip.z, ",", clip.w,
-                                 " uv=", vertex.u, ",", vertex.v);
-                    }
-                }
-            }
-        }
-    }
-}
-
-void SceneRenderer::applyPuppetCombosCtx(
-    const std::optional<PuppetSkinningData>& puppetSkinning,
-    std::map<std::string, int>& combos) {
-    if (puppetSkinning.has_value()) {
-        combos["SKINNING"] = 1;
-        combos["BONECOUNT"] = puppetSkinning->boneCount;
-        if (!puppetSkinning->boneAlphas.empty()) {
-            combos["SKINNING_ALPHA"] = 1;
-        }
-    }
-}
-
-PuppetClipGraphDrawResult SceneRenderer::drawPuppetClipGraphCtx(
-    RenderFrameContext& ctx,
-    const SceneObject& obj,
-    const PuppetClipGraphDrawRequest& request) {
-    PuppetClipGraphDrawResult result;
-    if (!request.plan || !request.plan->valid || !request.mesh ||
-        !request.skinning || !request.pass || !request.colorTarget ||
-        !request.textures[0] || !ctx.scene || !ctx.assets || !ctx.cmd) {
-        return result;
-    }
-    const PuppetRenderPlan& plan = *request.plan;
-    const auto& mesh = *request.mesh;
-    if (plan.clipPasses.empty()) return result;
-
-    auto& scene = *ctx.scene;
-    auto& assets = *ctx.assets;
-    auto& skinning = *request.skinning;
-    auto applySkinningCombos = [&](std::map<std::string, int>& combos) {
-        combos["SKINNING"] = 1;
-        combos["BONECOUNT"] = skinning.boneCount;
-        if (!skinning.boneAlphas.empty()) combos["SKINNING_ALPHA"] = 1;
-    };
-
-    endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
-    const PuppetSkinningData* previousSkinning = m_activePuppetSkinning;
-    m_activePuppetSkinning = &skinning;
-
-    std::vector<id<MTLTexture>> clippingMasks;
-    clippingMasks.reserve(plan.clipPasses.size());
-    bool graphValid = true;
-    for (const PuppetClipPassPlan& clipPlan : plan.clipPasses) {
-        if (clipPlan.clipGroupIndex >= mesh.clipGroups.size()) {
-            graphValid = false;
-            break;
-        }
-        const auto& clip = mesh.clipGroups[clipPlan.clipGroupIndex];
-        const std::string maskRtName =
-            "_rt_PuppetClipMask_" + std::to_string(obj.id) + "_" +
-            std::to_string(clipPlan.clipGroupIndex);
-        RenderTargetRegistry::RenderTargetSpec maskSpec;
-        maskSpec.pixelFormat = RenderTargetPixelFormat::R8Unorm;
-        maskSpec.lifetimeClass = RenderTargetLifetimeClass::Frame;
-        maskSpec.clearSemantics = RenderTargetClearSemantics::ClearTransparent;
-        scene.rts.create(maskRtName, maskSpec);
-        // Original WE renders Puppet clipping masks at half the destination
-        // dimensions and samples them through normalized screen UVs.
-        const int maskWidth = std::max(1, ((int)request.colorTarget.width + 1) / 2);
-        const int maskHeight = std::max(1, ((int)request.colorTarget.height + 1) / 2);
-        m_rts.setFixedSize(maskRtName, maskWidth, maskHeight);
-        id<MTLTexture> maskRt = m_rts.getTexture(maskRtName);
-        id<MTLTexture> authoredMask = m_textures.tryLoadTexture(clip.maskTexture, assets);
-        if (!maskRt || !authoredMask) {
-            graphValid = false;
-            break;
-        }
-
-        ScenePass maskPass;
-        maskPass.shaderName = "clippingmaskimage4";
-        maskPass.blending = WallpaperEngine::Data::Model::BlendingMode_Translucent;
-        maskPass.depthtest = WallpaperEngine::Data::Model::DepthtestMode_Disabled;
-        maskPass.depthwrite = WallpaperEngine::Data::Model::DepthwriteMode_Disabled;
-
-        std::array<id<MTLTexture>, 16> maskTextures = {};
-        std::array<std::string, 16> maskNames = {};
-        maskTextures[0] = request.textures[0];
-        maskTextures[1] = authoredMask;
-        maskNames[0] = request.textureNames[0];
-        maskNames[1] = clip.maskTexture;
-        std::map<std::string, int> maskCombos;
-        applySkinningCombos(maskCombos);
-        maskCombos["ALPHATOCOVERAGE"] = 0;
-        const auto maskSamplers = buildSamplerSlotsCtx(maskNames);
-
-        bool maskEmpty = true;
-        for (const PuppetDrawSlice& source : clipPlan.maskSources) {
-            skinning.selectVertices(source.indexOffset, source.indexCount);
-            const bool drewMask = drawWEFullscreen(
-                ctx.cmd, assets, scene, maskPass, maskRt,
-                maskTextures, &maskNames, maskSamplers, maskCombos,
-                (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent,
-                1.0f, glm::vec4(1.0f),
-                request.modelMatrix, std::nullopt, request.modelViewProjMatrix,
-                std::nullopt, std::nullopt, std::nullopt,
-                WEQuadSpace::Scene, std::nullopt,
-                !maskEmpty, maskEmpty, ctx.timeSeconds,
-                &ctx.encoderBoundaryStats, StandaloneEncoderSource::Puppet,
-                maskEmpty
-                    ? std::optional<MTLClearColor>(MTLClearColorMake(0, 0, 0, 0))
-                    : std::nullopt);
-            if (!drewMask) {
-                graphValid = false;
-                break;
-            }
-            maskEmpty = false;
-            result.maskDraws++;
-            ctx.frameStats.renderEncoders++;
-            ctx.frameStats.maskEncoders++;
-            ctx.encoderBoundaryStats.noteLegacyStandalone(
-                StandaloneEncoderSource::Puppet);
-        }
-        if (!graphValid || maskEmpty) {
-            graphValid = false;
-            break;
-        }
-        if (request.dumpMasks && request.dumpIndex) {
-            dumpObjectRtTextureCtx(ctx, obj, true, *request.dumpIndex, maskRt,
-                                   "puppet_clip_mask_" +
-                                       std::to_string(clipPlan.clipGroupIndex));
-        }
-        clippingMasks.push_back(maskRt);
-    }
-
-    auto drawColorSlice = [&](const PuppetDrawSlice& slice,
-                              id<MTLTexture> clippingMask) -> bool {
-        skinning.selectVertices(slice.indexOffset, slice.indexCount);
-        auto sliceTextures = request.textures;
-        auto sliceNames = request.textureNames;
-        auto sliceCombos = request.combos;
-        applySkinningCombos(sliceCombos);
-        if (clippingMask) {
-            sliceTextures[8] = clippingMask;
-            sliceNames[8] = "_rt_PuppetClipMask";
-            sliceCombos["CLIPPINGTARGET"] = 1;
-            sliceCombos["CLIPPINGUVS"] = 1;
-        }
-        const auto sliceSamplers = buildSamplerSlotsCtx(sliceNames);
-        const bool firstColorDraw = !result.colorModified;
-        const bool drew = drawWEFullscreen(
-            ctx.cmd, assets, scene, *request.pass, request.colorTarget,
-            sliceTextures, &sliceNames, sliceSamplers, sliceCombos,
-            request.blendOverride, request.objectAlpha, request.objectColor4,
-            request.modelMatrix, std::nullopt, request.modelViewProjMatrix,
-            request.scissor, request.uvScale, request.uvOffset,
-            WEQuadSpace::Scene, std::nullopt,
-            firstColorDraw ? request.preserveColor : true,
-            firstColorDraw ? request.colorTargetKnownEmpty : false,
-            ctx.timeSeconds,
-            &ctx.encoderBoundaryStats, StandaloneEncoderSource::Puppet,
-            firstColorDraw ? request.clearColor : std::nullopt,
-            request.writeMask,
-            nil,
-            request.motionTarget,
-            request.motionDeltaTime,
-            request.previousMotionTexture,
-            request.motionCoverageTarget,
-            nullptr,
-            false,
-            std::nullopt,
-            nullptr,
-            nullptr,
-            request.preserveMotionAttachments);
-        if (drew) {
-            result.colorModified = true;
-            result.colorDraws++;
-            ctx.frameStats.renderEncoders++;
-            ctx.frameStats.sceneEncoders++;
-            ctx.encoderBoundaryStats.noteLegacyStandalone(
-                StandaloneEncoderSource::Puppet);
-        }
-        return drew;
-    };
-
-    if (graphValid) {
-        for (const PuppetDrawSlice& source : plan.visibleMaskSources) {
-            if (!drawColorSlice(source, nil)) {
-                graphValid = false;
-                break;
-            }
-        }
-    }
-    if (graphValid) {
-        for (size_t clipIndex = 0; clipIndex < plan.clipPasses.size(); ++clipIndex) {
-            if (clipIndex >= clippingMasks.size() ||
-                !drawColorSlice(plan.clipPasses[clipIndex].target,
-                                clippingMasks[clipIndex])) {
-                graphValid = false;
-                break;
-            }
-        }
-    }
-    if (graphValid) {
-        for (const PuppetDrawSlice& ordinary : plan.ordinarySubmeshes) {
-            if (!drawColorSlice(ordinary, nil)) {
-                graphValid = false;
-                break;
-            }
-        }
-    }
-
-    skinning.selectAllVertices();
-    m_activePuppetSkinning = previousSkinning;
-    result.success = graphValid && result.colorModified;
-    if (envFlag("SCENE_PUPPET_CLIP_GRAPH_TRACE", false)) {
-        sLog.out("[PuppetClipGraph] obj=", obj.id,
-                 " name=", obj.name,
-                 " stage=", request.stage ? request.stage : "unknown",
-                 " success=", result.success ? 1 : 0,
-                 " masks=", result.maskDraws,
-                 " draws=", result.colorDraws,
-                 " motion=", request.motionTarget ? 1 : 0,
-                 " coverage=", request.motionCoverageTarget ? 1 : 0);
-    }
-    return result;
-}
-
 void SceneRenderer::dumpObjectRtTextureCtx(
     RenderFrameContext& ctx, const SceneObject& obj, bool dumpObjectRt,
     int& dumpObjectRtIndex, id<MTLTexture> tex, const std::string& stage) {
@@ -1941,2134 +696,6 @@ void SceneRenderer::dumpObjectRtTextureCtx(
     scheduleObjectRtDump(ctx.cmd, tex, label.str());
 }
 
-bool SceneRenderer::flushPassthroughObjectDeferredFinalCtx(
-    RenderFrameContext& ctx,
-    const SceneObject& obj,
-    const ScenePass& finalPass,
-    id<MTLTexture> objectTexture,
-    const std::string& objectTextureName,
-    const glm::vec2& sceneTopLeftPx,
-    const glm::vec2& composeSizePx,
-    float rotRadiansZ) {
-    if (!objectTexture || !ctx.full || !ctx.cmd || !m_we) return false;
-
-    auto& scene = *ctx.scene;
-    auto& assets = *ctx.assets;
-    id<MTLTexture> dst = ctx.full;
-    const double dstW = (double)dst.width;
-    const double dstH = (double)dst.height;
-    if (dstW <= 0.0 || dstH <= 0.0) return false;
-
-    const double orthoW = (double)ctx.orthoSafe.x;
-    const double orthoH = (double)ctx.orthoSafe.y;
-    if (orthoW <= 0.0 || orthoH <= 0.0) return false;
-
-    const double pxScaleX = dstW / orthoW;
-    const double pxScaleY = dstH / orthoH;
-    const glm::vec2 viewportTopLeft =
-        scenePointToVisibleViewport(sceneTopLeftPx, ctx.orthoSize, ctx.orthoSafe);
-    const double composeRectX = (double)viewportTopLeft.x * pxScaleX;
-    const double composeRectY = (double)viewportTopLeft.y * pxScaleY;
-    const double composeRectW = (double)composeSizePx.x * pxScaleX;
-    const double composeRectH = (double)composeSizePx.y * pxScaleY;
-    if (composeRectW <= 0.0 || composeRectH <= 0.0) return false;
-
-    const double centerXPx = composeRectX + composeRectW * 0.5;
-    const double centerYPx = composeRectY + composeRectH * 0.5;
-    const float ndcCenterX = (float)(2.0 * centerXPx / dstW - 1.0);
-    const float ndcCenterY = (float)(1.0 - 2.0 * centerYPx / dstH);
-    const float ndcHalfX = (float)(composeRectW / dstW);
-    const float ndcHalfY = (float)(composeRectH / dstH);
-    const float effRot = -rotRadiansZ;
-    const float c = std::cos(effRot);
-    const float s = std::sin(effRot);
-    auto corner = [&](float x, float y) -> glm::vec3 {
-        const float sx = x * ndcHalfX;
-        const float sy = y * ndcHalfY;
-        return glm::vec3(c * sx - s * sy + ndcCenterX,
-                         s * sx + c * sy + ndcCenterY,
-                         0.0f);
-    };
-
-    const glm::vec3 tl = corner(-1.0f, 1.0f);
-    const glm::vec3 bl = corner(-1.0f, -1.0f);
-    const glm::vec3 tr = corner(1.0f, 1.0f);
-    const glm::vec3 br = corner(1.0f, -1.0f);
-    std::array<WEQuadVertex, 6> clipQuadVertices = {
-        makeWEQuadVertex(tl, 0.0f, 0.0f),
-        makeWEQuadVertex(bl, 0.0f, 1.0f),
-        makeWEQuadVertex(tr, 1.0f, 0.0f),
-        makeWEQuadVertex(tr, 1.0f, 0.0f),
-        makeWEQuadVertex(bl, 0.0f, 1.0f),
-        makeWEQuadVertex(br, 1.0f, 1.0f),
-    };
-    std::optional<MTLScissorRect> scissor = scissorFromClipQuad(clipQuadVertices, dst);
-    if (ctx.viewportSceneScissorEnabled &&
-        ctx.viewportCropActive &&
-        !ctx.activeComposeLayer.has_value()) {
-        const auto viewportScissor =
-            scissorFromUvRect(ctx.viewportVisibleUvRect, dst, ctx.viewportSceneScissorGuardPx);
-        if (viewportScissor.has_value()) {
-            if (scissor.has_value()) {
-                if (auto clipped = intersectScissorRects(*scissor, *viewportScissor)) {
-                    scissor = clipped;
-                }
-            } else {
-                scissor = viewportScissor;
-            }
-        }
-    }
-
-    std::array<id<MTLTexture>, 16> texSlots = {};
-    std::array<std::string, 16> texNames = {};
-    texSlots[0] = objectTexture;
-    texNames[0] = objectTextureName;
-
-    const Properties* finalTextureProperties = ctx.scene ? &ctx.scene->properties : nullptr;
-    auto bindFinalTexture = [&](const TextureBinding& binding) -> id<MTLTexture> {
-        const std::string name = effectiveTextureBindingName(binding, finalTextureProperties);
-        if (name == "previous") return objectTexture;
-        if (isSceneTextureName(name)) return objectTexture;
-        return resolveTextureBinding(m_rts, m_textures, assets, binding, finalTextureProperties,
-                                     ctx.timeSeconds, std::string());
-    };
-
-    for (const auto& tb : finalPass.textures) {
-        if (tb.index < 0 || tb.index >= 16) continue;
-        if (tb.index == 0) continue;
-        if (id<MTLTexture> tex = bindFinalTexture(tb)) {
-            texSlots[tb.index] = tex;
-        }
-        texNames[tb.index] = effectiveTextureBindingName(tb, finalTextureProperties);
-    }
-    for (const auto& [slot, name] : finalPass.binds) {
-        if (slot < 0 || slot >= 16) continue;
-        if (slot == 0) continue;
-        if (name == "previous" || isSceneTextureName(name)) {
-            texSlots[slot] = objectTexture;
-            texNames[slot] = name;
-            continue;
-        }
-        if (id<MTLTexture> tex = resolveTextureBinding(m_rts, m_textures, assets,
-                                                       name, ctx.timeSeconds, std::string())) {
-            texSlots[slot] = tex;
-        }
-        texNames[slot] = name;
-    }
-    applyLegacyMaskRemapCtx(ctx, finalPass.shaderName, texSlots, texNames);
-
-    std::map<std::string, int> combos = finalPass.combos;
-    for (const auto& [k, v] : finalPass.overrideCombos) combos[k] = v;
-    applySamplerComboDefaultsCtx(ctx, finalPass.shaderName, texNames, combos);
-    if (!combos.contains("MASK")) {
-        const int maskSlot = samplerComboSlotCtx(ctx, finalPass.shaderName, "MASK", 1);
-        combos["MASK"] = (maskSlot >= 0 && maskSlot < 16 && texSlots[maskSlot] != nil) ? 1 : 0;
-    }
-    const float objectAlpha = evalObjectAlpha(obj, ctx.timeSeconds, ctx.scriptAnimationEvents);
-    const glm::vec4 objectColor4 = evalObjectColor4(obj);
-    applyForceOpaqueAlphaComboCtx(finalPass, texNames, combos, objectAlpha);
-    const auto samplers = buildSamplerSlotsCtx(texNames);
-
-    uint8_t blendMode = (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent;
-    if (!obj.materialPasses.empty()) {
-        blendMode = (uint8_t)obj.materialPasses.front().blending;
-    }
-    const bool finalMaskLike =
-        finalPass.shaderName.find("opacity") != std::string::npos ||
-        finalPass.shaderName.find("clipping_mask") != std::string::npos;
-    if (finalMaskLike &&
-        blendMode == (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Normal) {
-        blendMode = (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent;
-    }
-
-    flushPendingColorBlendBatchCtx(ctx);
-    endSceneEncoderCtx(ctx, EncoderBreakReason::ReadAfterWrite);
-    const Metal::WEPipeline* preflight = nullptr;
-    id<MTLRenderCommandEncoder> enc =
-        ensureSceneEncoderCtx(ctx,
-                              finalPass,
-                              dst,
-                              combos,
-                              blendMode,
-                              !ctx.fullKnownEmpty,
-                              ctx.fullKnownEmpty,
-                              ctx.fullKnownEmpty ? ctx.finalSceneClear : std::nullopt,
-                              effectiveWriteMaskCtx(ctx, finalPass),
-                              &preflight);
-    const bool drew =
-        enc &&
-        drawWEFullscreenIntoEncoder(enc,
-                                    assets,
-                                    scene,
-                                    finalPass,
-                                    dst,
-                                    texSlots,
-                                    &texNames,
-                                    samplers,
-                                    combos,
-                                    blendMode,
-                                    objectAlpha,
-                                    objectColor4,
-                                    std::nullopt,
-                                    std::nullopt,
-                                    std::nullopt,
-                                    scissor,
-                                    std::nullopt,
-                                    std::nullopt,
-                                    WEQuadSpace::Scene,
-                                    clipQuadVertices,
-                                    ctx.timeSeconds,
-                                    &ctx.sceneBindings,
-                                    effectiveWriteMaskCtx(ctx, finalPass),
-                                    -1,
-                                    1.0f,
-                                    std::nullopt,
-                                    std::nullopt,
-                                    1.0f,
-                                    preflight);
-    if (!drew) return false;
-
-    ctx.fullKnownEmpty = false;
-    invalidateFullPingPongSyncCtx(ctx);
-    ctx.writtenRTs.insert((__bridge const void*)dst);
-    return true;
-}
-
-void SceneRenderer::renderPassthroughObjectSpaceEffectsCtx(
-    RenderFrameContext& ctx, const SceneObject& obj,
-    bool dumpObjectRt, int& dumpObjectRtIndex) {
-    auto& scene = *ctx.scene;
-    auto& full = ctx.full;
-    auto& fullKnownEmpty = ctx.fullKnownEmpty;
-    auto& writtenRTs = ctx.writtenRTs;
-    auto& fullRtName = ctx.fullRtName;
-    auto& fullPrimary = ctx.fullPrimary;
-    auto& fullSecondary = ctx.fullSecondary;
-    const auto& evaluatedScene = *ctx.evaluatedScene;
-    auto resolveObjectVisible = [&](const SceneObject& o) -> bool {
-        return ctx.transformResolver->resolveObjectVisible(o);
-    };
-    auto renderPassthroughSceneEffects = [&](
-        std::optional<size_t> skipEffectPassIndex = std::nullopt,
-        bool deferTerminalMaskReconstruction = false) {
-        return renderPassthroughSceneEffectsCtx(
-            ctx, obj, skipEffectPassIndex, deferTerminalMaskReconstruction);
-    };
-    auto dumpObjectRtTexture = [&](id<MTLTexture> tex, const std::string& stage) {
-        dumpObjectRtTextureCtx(ctx, obj, dumpObjectRt, dumpObjectRtIndex, tex, stage);
-    };
-        const bool passthroughVisible = resolveObjectVisible(obj);
-        const bool layerCompositeSource = m_layerCompositeSourceIds.count(obj.id) != 0;
-        // OBJECT-SPACE passthrough effects:
-        // WallpaperEngine renders local composelayer effects into a positioned
-        // object-sized RT, then composites that RT back at the layer transform.
-        // Running these passes full-screen maps their UVs to the drawable
-        // instead of the object quad: rounded component masks cover the whole
-        // scene, lost_cat clouds get mis-scaled, and over_seas' Defilement
-        // scroll wraps a scene-wide strip into the sky. Prime the object RT
-        // from the scene rect, run the normal pass loop over that RT, then
-        // flush it back to the scene. Fullscreen passthrough layers keep the
-        // legacy full-scene path below.
-        static const bool kCloudObjSpace = []() {
-            const char* s = ::getenv("SCENE_CLOUD_OBJECT_SPACE");
-            return !(s && s[0] == '0' && s[1] == '\0');  // default ON
-        }();
-        static const bool kScrollObjSpace = []() {
-            const char* s = ::getenv("SCENE_SCROLL_OBJECT_SPACE");
-            return !(s && s[0] == '0' && s[1] == '\0');  // default ON
-        }();
-        static const float kCloudObjScale = []() {
-            const char* s = ::getenv("SCENE_CLOUD_OBJECT_SPACE_SCALE");
-            const float v = s ? (float)std::atof(s) : 0.5f;  // default 0.5x RT
-            return (v >= 0.1f && v <= 1.0f) ? v : 0.5f;
-        }();
-        bool hasProceduralNoise = false;
-        bool hasScroll = false;
-        bool hasSimpleAudioBars = false;
-        for (const auto& p : obj.effectPasses) {
-            if (!scenePassEffectVisible(p)) continue;
-            if (p.shaderName.find("procedural_noise") != std::string::npos) { hasProceduralNoise = true; break; }
-        }
-        for (const auto& p : obj.effectPasses) {
-            if (!scenePassEffectVisible(p)) continue;
-            if (isMotionEffectShaderName(p.shaderName, "effects/scroll")) { hasScroll = true; break; }
-        }
-        for (const auto& p : obj.effectPasses) {
-            if (!scenePassEffectVisible(p)) continue;
-            if (p.shaderName.find("Simple_Audio_Bars") != std::string::npos) {
-                hasSimpleAudioBars = true;
-                break;
-            }
-        }
-        // Does this compose layer composite child objects over its base?  If so the base
-        // MUST be the primed scene (children blend over the background, e.g. m3's matrix);
-        // only childless self-contained panels (xy clock backplate) get a solid base.
-        bool hasComposeChildren = false;
-        for (const auto& child : scene.objects) {
-            if (child.composeLayerOwner < 0 ||
-                child.composeLayerOwner >= (int)scene.objects.size()) continue;
-            if (scene.objects[child.composeLayerOwner].id == obj.id) { hasComposeChildren = true; break; }
-        }
-        bool hasVisiblePassthroughEffects = false;
-        bool onlyMaskLikePassthroughEffects = true;
-        bool passthroughEffectsUseLayerCompositeDependency = false;
-        for (const auto& p : obj.effectPasses) {
-            if (!scenePassEffectVisible(p)) continue;
-            if (p.type == PassType::Swap) continue;
-            hasVisiblePassthroughEffects = true;
-            passthroughEffectsUseLayerCompositeDependency =
-                passthroughEffectsUseLayerCompositeDependency ||
-                passUsesImageLayerCompositeDependency(p);
-            const bool maskLike =
-                p.shaderName.find("clipping_mask") != std::string::npos ||
-                p.shaderName.find("opacity") != std::string::npos;
-            if (!maskLike) {
-                onlyMaskLikePassthroughEffects = false;
-                break;
-            }
-        }
-        if (!hasComposeChildren && hasVisiblePassthroughEffects &&
-            onlyMaskLikePassthroughEffects &&
-            !passthroughEffectsUseLayerCompositeDependency &&
-            !hasProceduralNoise && !hasScroll && !hasSimpleAudioBars) {
-            return;
-        }
-        const EvaluatedLayerNode* passthroughNode = evaluatedScene.findNode(obj.id);
-        bool hasLocalPassthroughFootprint = false;
-        if (passthroughNode &&
-            passthroughNode->geometry.objSize.x > 0.0f &&
-            passthroughNode->geometry.objSize.y > 0.0f) {
-            const auto& g = passthroughNode->geometry;
-            const glm::vec2 baseSize = g.restoreAutosizeCanvas ? g.logicalSize : g.objSize;
-            const glm::vec2 scaled(baseSize.x * passthroughNode->transform.worldScale.x,
-                                   baseSize.y * passthroughNode->transform.worldScale.y);
-            const glm::vec2 objSize(std::abs(scaled.x), std::abs(scaled.y));
-            const bool coversScene =
-                objSize.x >= ctx.orthoSafe.x * 0.98f &&
-                objSize.y >= ctx.orthoSafe.y * 0.98f;
-            hasLocalPassthroughFootprint = !obj.fullscreen && !coversScene;
-        }
-        const bool useObjectSpacePassthrough =
-            hasLocalPassthroughFootprint ||
-            (kCloudObjSpace && hasProceduralNoise) ||
-            (kScrollObjSpace && hasScroll);
-        const EvaluatedLayerNode* genNode =
-            useObjectSpacePassthrough ? passthroughNode : nullptr;
-        if (genNode && full && (passthroughVisible || layerCompositeSource) &&
-            genNode->geometry.objSize.x > 0.0f && genNode->geometry.objSize.y > 0.0f) {
-            const auto& g = genNode->geometry;
-            const glm::vec2 baseSize = g.restoreAutosizeCanvas ? g.logicalSize : g.objSize;
-            const glm::vec2 scaled(baseSize.x * genNode->transform.worldScale.x,
-                                   baseSize.y * genNode->transform.worldScale.y);
-            const glm::vec2 objSize(std::abs(scaled.x), std::abs(scaled.y));
-            // Inside a compose group the scene FB is the compose RT, whose
-            // origin sits at composeTopLeft in scene coordinates.
-            glm::vec2 authoredOrigin = g.authoredOriginScreen;
-            if (ctx.activeComposeLayer.has_value()) {
-                authoredOrigin = ctx.activeComposeLayer->scenePointToComposeLocal(
-                    authoredOrigin);
-            }
-            const glm::vec2 objTL = authoredOrigin - objSize * 0.5f;
-            const float objRtScale = forceMetalFXEffectRtScale(ctx.resolution)
-                ? 1.0f
-                : (hasScroll ? 1.0f : (hasProceduralNoise ? kCloudObjScale : 1.0f));
-            const bool worldRtSize = envFlag("SCENE_PASSTHROUGH_WORLD_RT_SIZE", false);
-            const glm::vec2 rtFootprint = worldRtSize ? objSize : baseSize;
-            const int rtW = std::clamp((int)std::lround((double)rtFootprint.x * (double)objRtScale), 1, 8192);
-            const int rtH = std::clamp((int)std::lround((double)rtFootprint.y * (double)objRtScale), 1, 8192);
-            const PixelExtent physicalRt =
-                forceScaledEffectExtent(ctx.resolution, rtW, rtH);
-            const int logicalRtW = (layerCompositeSource && objRtScale < 0.999f)
-                ? std::max(1, (int)std::lround(objSize.x))
-                : rtW;
-            const int logicalRtH = (layerCompositeSource && objRtScale < 0.999f)
-                ? std::max(1, (int)std::lround(objSize.y))
-                : rtH;
-            const auto* layerSourceRtNames =
-                layerCompositeSource ? &getImageLayerRtNames(obj.id) : nullptr;
-            const std::string objAName = layerSourceRtNames
-                ? layerSourceRtNames->pingA
-                : "_rt_PassthroughObjA_" + std::to_string(obj.id);
-            const std::string objBName = layerSourceRtNames
-                ? layerSourceRtNames->pingB
-                : "_rt_PassthroughObjB_" + std::to_string(obj.id);
-            if (layerSourceRtNames) {
-                scene.rts.create(objAName);
-                scene.rts.create(objBName);
-            }
-            const RenderTargetExtent objRtExtent{
-                .physical = physicalRt,
-                .logical = {logicalRtW, logicalRtH},
-                .domain = (physicalRt.width < logicalRtW ||
-                           physicalRt.height < logicalRtH)
-                    ? RenderResolutionDomain::ObjectInternal
-                    : RenderResolutionDomain::AuthoredExact,
-                .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                .resolutionEpoch = ctx.resolution.epoch,
-            };
-            m_rts.configureExtent(objAName, objRtExtent);
-            m_rts.configureExtent(objBName, objRtExtent);
-            const bool scopeBoundTransient = layerSourceRtNames == nullptr;
-            id<MTLTexture> objA = scopeBoundTransient
-                ? m_rts.getTransientTexture(objAName)
-                : m_rts.getTexture(objAName);
-            id<MTLTexture> objB = scopeBoundTransient
-                ? m_rts.getTransientTexture(objBName)
-                : m_rts.getTexture(objBName);
-            ScopedTransientRenderTargetPair transientPair{
-                &m_rts, objAName, objBName, scopeBoundTransient};
-            id<MTLTexture> objectSceneSource =
-                sampleableSceneTextureCtx(ctx, full, fullRtName);
-            if (objA && objB && objectSceneSource) {
-                id<MTLTexture> savedFull = full;
-                id<MTLTexture> savedPrimary = fullPrimary;
-                id<MTLTexture> savedSecondary = fullSecondary;
-                const std::string savedName = fullRtName;
-                const float objRotRadZ = sceneAngleRadians(genNode->transform.worldAnglesDeg.z);
-                // Prime object RT from the scene FB at the object's screen rect so
-                // procedural_noise's g_Texture0 (=framebuffer) blends over the sky.
-                std::optional<glm::vec4> sourceUvRect;
-                if (hasScroll) {
-                    const float orthoH = std::max(ctx.orthoSafe.y, 1.0f);
-                    // The scene FBO can be wider than the final output on
-                    // non-16:9 viewports.  WE's scroll pass samples the visible
-                    // frame, so keep scroll sources out of the cropped side
-                    // gutters while preserving the composelayer's authored
-                    // vertical slice.
-                    sourceUvRect = glm::vec4(
-                        ctx.viewportVisibleUvRect.x,
-                        objTL.y / orthoH,
-                        ctx.viewportVisibleUvRect.z,
-                        (objTL.y + objSize.y) / orthoH);
-                }
-                // Self-contained UI panel compose layers (e.g. xy's media/clock backplate:
-                // rounded_mask + blurprecise, local footprint) are FROSTED GLASS. They must
-                // prime RGB from the scene FB so blur/tint samples the real background, and they
-                // must keep scene alpha so the blur chain still has coverage. The authored
-                // rounded_mask/ui_editor_properties_opacity then controls the final panel alpha.
-                // Clearing alpha here made xy's backplate fully transparent.
-                const bool selfContainedFrostedBase =
-                    !hasProceduralNoise && !hasScroll && !hasComposeChildren;
-                const bool selfContainedComposeBase =
-                    selfContainedFrostedBase && envFlag("SCENE_COMPOSE_SOLID_BASE", false);
-                const bool selfContainedGeneratorBase =
-                    hasSimpleAudioBars && !hasComposeChildren;
-                if (selfContainedComposeBase) {
-                    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
-                    MTLRenderPassDescriptor* rpClr = [MTLRenderPassDescriptor renderPassDescriptor];
-                    rpClr.colorAttachments[0].texture = objA;
-                    rpClr.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    rpClr.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    rpClr.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
-                    if (id<MTLRenderCommandEncoder> clrEnc =
-                            [ctx.cmd renderCommandEncoderWithDescriptor:rpClr]) {
-                        clrEnc.label = @"composeSolidBaseClear";
-                        ctx.encoderBoundaryStats.noteStandaloneOpen(
-                            StandaloneEncoderSource::Compose);
-                        [clrEnc endEncoding];
-                        ctx.encoderBoundaryStats.noteStandaloneClose(
-                            StandaloneEncoderSource::Compose);
-                    }
-                } else if (selfContainedGeneratorBase) {
-                    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
-                    MTLRenderPassDescriptor* rpClr = [MTLRenderPassDescriptor renderPassDescriptor];
-                    rpClr.colorAttachments[0].texture = objA;
-                    rpClr.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    rpClr.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    rpClr.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-                    if (id<MTLRenderCommandEncoder> clrEnc =
-                            [ctx.cmd renderCommandEncoderWithDescriptor:rpClr]) {
-                        clrEnc.label = @"composeGeneratorTransparentBaseClear";
-                        ctx.encoderBoundaryStats.noteStandaloneOpen(
-                            StandaloneEncoderSource::Compose);
-                        [clrEnc endEncoding];
-                        ctx.encoderBoundaryStats.noteStandaloneClose(
-                            StandaloneEncoderSource::Compose);
-                    }
-                } else {
-                    primeComposeLayerFromSceneCtx(ctx, objectSceneSource, objA, objTL, objSize, sourceUvRect,
-                                                  false /* zeroAlpha */);
-                }
-                // Run the (unmodified) effect loop onto the object RT pair.
-                full = objA;
-                fullPrimary = objA;
-                fullSecondary = objB;
-                fullRtName = objAName;
-                fullKnownEmpty = false;
-                auto deferredFinalSceneEffectIndex = [&]() -> std::optional<size_t> {
-                    if (!passthroughVisible || layerCompositeSource) return std::nullopt;
-                    for (size_t i = obj.effectPasses.size(); i > 0; --i) {
-                        const ScenePass& candidate = obj.effectPasses[i - 1];
-                        if (!scenePassEffectVisible(candidate)) continue;
-                        if (candidate.type == PassType::Swap) continue;
-                        const bool maskLike =
-                            candidate.shaderName.find("opacity") != std::string::npos ||
-                            candidate.shaderName.find("clipping_mask") != std::string::npos;
-                        if (candidate.type == PassType::Material &&
-                            !candidate.source.has_value() &&
-                            !candidate.target.has_value() &&
-                            maskLike) {
-                            return i - 1;
-                        }
-                        break;
-                    }
-                    return std::nullopt;
-                }();
-                const bool deferTerminalMaskReconstruction =
-                    !deferredFinalSceneEffectIndex.has_value() &&
-                    passthroughVisible &&
-                    !layerCompositeSource &&
-                    envFlag("SCENE_EFFECT_MASK_BOUNDARY_FUSE_FLUSH", true);
-                const auto deferredMaskComposite = renderPassthroughSceneEffects(
-                    deferredFinalSceneEffectIndex,
-                    deferTerminalMaskReconstruction);
-                id<MTLTexture> objResult = full;
-                const std::string objResultName = fullRtName;
-                // Composite the finished object RT back at the object transform.
-                full = savedFull;
-                fullPrimary = savedPrimary;
-                fullSecondary = savedSecondary;
-                if (layerCompositeSource && !passthroughVisible) {
-                    if (dumpObjectRt) {
-                        dumpObjectRtTexture(objResult, "passthrough_layer_source");
-                    }
-                    if (envFlag("SCENE_LAYER_COMPOSITE_SOURCE_TRACE", false)) {
-                        sLog.out("[LayerCompositeSource] obj=", obj.id,
-                                 " name=", obj.name,
-                                 " rt=", objAName,
-                                 " size=", (int)objResult.width, "x", (int)objResult.height);
-                    }
-                    writtenRTs.insert((__bridge const void*)objResult);
-                    fullRtName = savedName;
-                    return;
-                }
-                bool flushedWithDeferredFinal = false;
-                if (deferredFinalSceneEffectIndex.has_value() &&
-                    *deferredFinalSceneEffectIndex < obj.effectPasses.size()) {
-                    flushedWithDeferredFinal =
-                        flushPassthroughObjectDeferredFinalCtx(
-                            ctx, obj, obj.effectPasses[*deferredFinalSceneEffectIndex],
-                            objResult, objResultName, objTL, objSize, objRotRadZ);
-                }
-                if (!flushedWithDeferredFinal) {
-                    const bool flushedWithMaskComposite =
-                        deferredMaskComposite.has_value() &&
-                        flushMaskedEffectCompositeToSceneCtx(
-                            ctx, *deferredMaskComposite, objTL, objSize,
-                            objRotRadZ, glm::vec2(1.0f, 1.0f));
-                    if (!flushedWithMaskComposite) {
-                        flushComposeLayerToSceneCtx(
-                            ctx, objResult, objTL, objSize, objRotRadZ,
-                            glm::vec2(1.0f, 1.0f), true /* alphaBlend */);
-                    }
-                }
-                fullRtName = savedName;
-                fullKnownEmpty = false;
-                return;
-            }
-        }
-
-        // OPT (env SCENE_GENERATOR_EFFECT_SCALE=<0.1..1.0>, default 1.0=off):
-        // a passthrough generator effect (e.g. clouds' procedural_noise) runs
-        // ALU-heavy full-screen passes that read+write the scene FB and
-        // dominate fill cost.  Render the whole chain at reduced resolution by
-        // downsampling the scene FB into a low-res ping-pong pair, running the
-        // (unmodified) pass loop there, then upsampling back — reusing the
-        // battle-tested compose prime/flush scaled-copy primitives.  Softens
-        // the background *behind* the effect (low-freq → usually invisible);
-        // off by default so normal rendering is byte-identical.
-        static const float kGenEffectScale = []() {
-            const char* s = ::getenv("SCENE_GENERATOR_EFFECT_SCALE");
-            const float v = s ? (float)std::atof(s) : 1.0f;
-            return (v >= 0.1f && v <= 1.0f) ? v : 1.0f;
-        }();
-        bool genEligible = false;
-        if (kGenEffectScale < 0.999f && full && resolveObjectVisible(obj)) {
-            for (const auto& p : obj.effectPasses) {
-                if (!scenePassEffectVisible(p)) continue;
-                if (p.shaderName.find("procedural_noise") != std::string::npos) { genEligible = true; break; }
-            }
-        }
-        if (!genEligible) {
-            renderPassthroughSceneEffects();
-            return;
-        }
-        // --- low-res wrap ---
-        id<MTLTexture> savedFull = full;
-        id<MTLTexture> savedPrimary = fullPrimary;
-        id<MTLTexture> savedSecondary = fullSecondary;
-        const std::string savedName = fullRtName;
-        const glm::vec2 footprint = ctx.orthoSafe;
-        const int loW = std::max(1, (int)std::lround((double)savedFull.width * (double)kGenEffectScale));
-        const int loH = std::max(1, (int)std::lround((double)savedFull.height * (double)kGenEffectScale));
-        const std::string loAName = "_rt_GenEffectLoA_" + std::to_string(obj.id);
-        const std::string loBName = "_rt_GenEffectLoB_" + std::to_string(obj.id);
-        m_rts.setFixedSize(loAName, loW, loH);
-        m_rts.setFixedSize(loBName, loW, loH);
-        id<MTLTexture> loA = m_rts.getTexture(loAName);
-        id<MTLTexture> loB = m_rts.getTexture(loBName);
-        if (!loA || !loB) {
-            renderPassthroughSceneEffects();
-            return;
-        }
-        id<MTLTexture> generatorSceneSource =
-            sampleableSceneTextureCtx(ctx, savedFull, savedName);
-        if (!generatorSceneSource) {
-            renderPassthroughSceneEffects();
-            return;
-        }
-        // Downsample current scene FB -> loA (scaled copy).
-        primeComposeLayerFromSceneCtx(ctx, generatorSceneSource, loA,
-                                      glm::vec2(0.0f, 0.0f), footprint);
-        // Redirect the (unmodified) passthrough loop onto the low-res pair.
-        full = loA;
-        fullPrimary = loA;
-        fullSecondary = loB;
-        fullRtName = loAName;
-        fullKnownEmpty = false;
-        renderPassthroughSceneEffects();
-        id<MTLTexture> loResult = full;
-        // Restore the real full FB as the flush destination, upsample back.
-        full = savedFull;
-        fullPrimary = savedPrimary;
-        fullSecondary = savedSecondary;
-        flushComposeLayerToSceneCtx(ctx, loResult, glm::vec2(0.0f, 0.0f), footprint, 0.0f, glm::vec2(1.0f, 1.0f));
-        fullRtName = savedName;
-        fullKnownEmpty = false;
-        return;
-}
-
-bool SceneRenderer::tryRenderSinglePassPassthroughFetchCtx(
-    RenderFrameContext& ctx,
-    const SceneObject& obj,
-    std::optional<size_t> skipEffectPassIndex,
-    bool deferTerminalMaskReconstruction) {
-    static const bool kEnabled =
-        envFlag("SCENE_PASSTHROUGH_SCENE_FETCH", true);
-    if (!kEnabled) return false;
-
-    ctx.encoderBoundaryStats.notePassthroughSceneFetchAttempt();
-    const auto reject = [&](PassthroughSceneFetchRejectReason reason) {
-        ctx.encoderBoundaryStats.notePassthroughSceneFetchReject(reason);
-        return false;
-    };
-
-    if (!m_we || !ctx.scene || !ctx.assets || !ctx.transformResolver ||
-        skipEffectPassIndex.has_value() || deferTerminalMaskReconstruction) {
-        return reject(PassthroughSceneFetchRejectReason::DeferredOrReconstruct);
-    }
-
-    const ScenePass* selected = nullptr;
-    size_t selectedIndex = 0;
-    for (size_t i = 0; i < obj.effectPasses.size(); ++i) {
-        const ScenePass& candidate = obj.effectPasses[i];
-        if (!scenePassEffectVisible(candidate) ||
-            candidate.type == PassType::Swap ||
-            candidate.shaderName.empty()) {
-            continue;
-        }
-        if (selected) {
-            return reject(PassthroughSceneFetchRejectReason::PassShape);
-        }
-        selected = &candidate;
-        selectedIndex = i;
-    }
-    if (!selected) {
-        return reject(PassthroughSceneFetchRejectReason::PassShape);
-    }
-
-    const ScenePass& pass = *selected;
-    if (pass.type != PassType::Material || pass.source.has_value() ||
-        pass.target.has_value() || !pass.textures.empty() ||
-        !pass.binds.empty() ||
-        pass.blending !=
-            WallpaperEngine::Data::Model::BlendingMode_Normal) {
-        return reject(PassthroughSceneFetchRejectReason::PassContract);
-    }
-    if (pass.depthtest !=
-            WallpaperEngine::Data::Model::DepthtestMode_Disabled ||
-        pass.depthwrite !=
-            WallpaperEngine::Data::Model::DepthwriteMode_Disabled) {
-        return reject(PassthroughSceneFetchRejectReason::Depth);
-    }
-
-    if (ctx.activeComposeLayer.has_value()) {
-        return reject(PassthroughSceneFetchRejectReason::Compose);
-    }
-    for (const SceneObject& child : ctx.scene->objects) {
-        if (child.composeLayerOwner < 0 ||
-            child.composeLayerOwner >= (int)ctx.scene->objects.size()) {
-            continue;
-        }
-        if (ctx.scene->objects[child.composeLayerOwner].id != obj.id) continue;
-        if (ctx.transformResolver->resolveObjectVisible(child)) {
-            return reject(PassthroughSceneFetchRejectReason::Compose);
-        }
-    }
-
-    const bool isPrimary = ctx.full && ctx.full == ctx.fullPrimary;
-    const bool isSecondary = ctx.full && ctx.full == ctx.fullSecondary;
-    if (isPrimary == isSecondary) {
-        return reject(PassthroughSceneFetchRejectReason::Attachment);
-    }
-    id<MTLTexture> other = isPrimary ? ctx.fullSecondary : ctx.fullPrimary;
-    if (!other || other == ctx.full ||
-        other.width != ctx.full.width || other.height != ctx.full.height ||
-        other.pixelFormat != ctx.full.pixelFormat ||
-        (isPrimary && ctx.fullRtName != "_rt_FullFrameBuffer") ||
-        (isSecondary && ctx.fullRtName != "_rt_FullFrameBuffer_Copy") ||
-        !ctx.sceneEnc || ctx.sceneEncDst != ctx.full) {
-        return reject(PassthroughSceneFetchRejectReason::Attachment);
-    }
-    if (ctx.fullKnownEmpty) {
-        return reject(PassthroughSceneFetchRejectReason::EmptyScene);
-    }
-    if (ctx.full.sampleCount != 1 || other.sampleCount != 1) {
-        return reject(PassthroughSceneFetchRejectReason::Multisample);
-    }
-    if (ctx.sceneEncDepth != nil) {
-        return reject(PassthroughSceneFetchRejectReason::Depth);
-    }
-    if (ctx.shaderMotionOutputEnabled ||
-        !ctx.pendingTemporalMotionComposites.empty()) {
-        return reject(PassthroughSceneFetchRejectReason::Motion);
-    }
-    if (!ctx.pendingColorBlendBatch.empty() || m_activeModelDraw != nullptr ||
-        m_activePuppetSkinning != nullptr ||
-        m_activeTextureAnimationDraw.has_value()) {
-        return reject(PassthroughSceneFetchRejectReason::ActiveDrawState);
-    }
-    if (!m_activeSceneLights.pointColor.empty() ||
-        !m_activeSceneLights.spotColor.empty() ||
-        !m_activeSceneLights.tubeColor.empty() ||
-        !m_activeSceneLights.directionalColor.empty() ||
-        m_activeSceneLights.legacyCount != 0 ||
-        !m_activeSceneLights.shadowProjection.empty() ||
-        !m_activeSceneLights.shadowProjectionTransform.empty() ||
-        m_activeSceneLights.directionalShadowAtlas != nil) {
-        return reject(PassthroughSceneFetchRejectReason::SceneLights);
-    }
-    if (effectPassGpuProfileMatches(obj, pass)) {
-        return reject(PassthroughSceneFetchRejectReason::GpuProfile);
-    }
-
-    const std::optional<MTLColorWriteMask> writeMask =
-        effectiveWriteMaskCtx(ctx, pass);
-    if (writeMask.value_or(MTLColorWriteMaskAll) != MTLColorWriteMaskAll) {
-        return reject(PassthroughSceneFetchRejectReason::WriteMask);
-    }
-    if (!m_we->isFramebufferFetchEligible(pass.shaderName, *ctx.assets)) {
-        return reject(PassthroughSceneFetchRejectReason::ShaderIneligible);
-    }
-
-    std::array<id<MTLTexture>, 16> texSlots{};
-    std::array<std::string, 16> texNames{};
-    texSlots[0] = ctx.full;
-    texNames[0] = ctx.fullRtName;
-
-    std::map<std::string, int> combos = pass.combos;
-    for (const auto& [key, value] : pass.overrideCombos) {
-        combos[key] = value;
-    }
-    applySamplerComboDefaultsCtx(ctx, pass.shaderName, texNames, combos);
-    if (!combos.contains("MASK")) {
-        const int maskSlot =
-            samplerComboSlotCtx(ctx, pass.shaderName, "MASK", 1);
-        combos["MASK"] =
-            (maskSlot >= 0 && maskSlot < 16 && texSlots[maskSlot] != nil)
-                ? 1
-                : 0;
-    }
-    if (pass.shaderName == "effects/foliagesway" &&
-        !combos.contains("MODE")) {
-        combos["MODE"] = 0;
-    }
-    if (pass.shaderName == "effects/waterwaves" &&
-        !combos.contains("TIMEOFFSET")) {
-        combos["TIMEOFFSET"] = texSlots[2] ? 1 : 0;
-    }
-    if (pass.shaderName == "effects/waterwaves" &&
-        !combos.contains("PERSPECTIVE")) {
-        combos["PERSPECTIVE"] = obj.perspective ? 1 : 0;
-    }
-
-    const float objectAlpha =
-        evalObjectAlpha(obj, ctx.timeSeconds, ctx.scriptAnimationEvents);
-    const glm::vec4 objectColor4 = evalObjectColor4(obj);
-    applyForceOpaqueAlphaComboCtx(pass, texNames, combos, objectAlpha);
-    const auto samplers = buildSamplerSlotsCtx(texNames);
-
-    const Metal::WEPipeline* preflight = m_we->get(
-        pass.shaderName, combos, *ctx.assets, ctx.full.pixelFormat,
-        static_cast<uint8_t>(pass.blending), writeMask,
-        /*framebufferFetchTexSlot=*/0,
-        /*sampleCount=*/1,
-        /*hasMotionOutput=*/false,
-        /*hasMotionCoverageOutput=*/false,
-        /*stableCombosKey=*/nullptr,
-        MTLPixelFormatInvalid);
-    if (!preflight || !preflight->ok || !preflight->pso ||
-        preflight->fragmentMayDiscard ||
-        preflight->depthPixelFormat != MTLPixelFormatInvalid ||
-        std::find(preflight->fsTextureBindings.begin(),
-                  preflight->fsTextureBindings.end(), uint8_t{0}) !=
-            preflight->fsTextureBindings.end()) {
-        return reject(PassthroughSceneFetchRejectReason::Pipeline);
-    }
-
-    using SamplerDefaultKind = Metal::WESamplerDefault::Kind;
-    const bool hasImplicitRenderTargetDefault = std::any_of(
-        preflight->parsedSamplerDefaults.begin(),
-        preflight->parsedSamplerDefaults.end(),
-        [&](const Metal::WESamplerDefault& def) {
-            return def.kind == SamplerDefaultKind::RenderTarget &&
-                   def.slot < texSlots.size() && texSlots[def.slot] == nil;
-        });
-    if (hasImplicitRenderTargetDefault) {
-        return reject(PassthroughSceneFetchRejectReason::SamplerDefault);
-    }
-
-    const bool profileThisPass = effectPassProfileEnabled();
-    const uint32_t shaderDependencyMask = profileThisPass
-        ? loadShaderRuntimeDependencyMask(pass.shaderName, *ctx.assets)
-        : ShaderRuntimeDependencyNone;
-    const auto profileStart = profileThisPass
-        ? std::chrono::steady_clock::now()
-        : std::chrono::steady_clock::time_point{};
-
-    // Force the existing scene encoder to restore fullscreen state even if
-    // the previous draw left a narrower viewport/scissor or different PSO.
-    ctx.sceneBindings.reset();
-    const bool didDraw = drawWEFullscreenIntoEncoder(
-        ctx.sceneEnc, *ctx.assets, *ctx.scene, pass, ctx.full,
-        texSlots, &texNames, samplers, combos,
-        std::optional<uint8_t>(static_cast<uint8_t>(pass.blending)),
-        objectAlpha, objectColor4,
-        std::nullopt, std::nullopt, std::nullopt,
-        std::nullopt, std::nullopt, std::nullopt,
-        WEQuadSpace::Pass, std::nullopt, ctx.timeSeconds,
-        &ctx.sceneBindings, writeMask,
-        /*framebufferFetchTexSlot=*/0,
-        1.0f, std::nullopt, std::nullopt, 1.0f,
-        preflight,
-        /*hasMotionOutput=*/false,
-        /*motionDeltaTime=*/0.0f,
-        nil, std::nullopt);
-    if (!didDraw) {
-        return reject(PassthroughSceneFetchRejectReason::Draw);
-    }
-
-    if (profileThisPass) {
-        const auto profileEnd = std::chrono::steady_clock::now();
-        const uint64_t cpuNs =
-            (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                profileEnd - profileStart).count();
-        recordEffectPassProfile(
-            obj, pass, selectedIndex, *ctx.scene,
-            ctx.fullRtName, (int)ctx.full.width, (int)ctx.full.height,
-            texSlots, texNames, ctx.full, ctx.full,
-            nullptr,
-            /*explicitTarget=*/false,
-            /*distortionTarget=*/false,
-            /*fileMask=*/false,
-            /*fbFetch=*/true,
-            /*fallback=*/false,
-            shaderDependencyMask, cpuNs);
-    }
-
-    ctx.fullKnownEmpty = false;
-    ctx.writtenRTs.insert((__bridge const void*)ctx.full);
-    invalidateFullPingPongSyncCtx(ctx);
-    ctx.modelSceneEncoder = nil;
-    ctx.modelSceneEncoderDraws = 0;
-    ctx.encoderBoundaryStats.noteFramebufferFetchOpportunity();
-    ctx.encoderBoundaryStats.noteFramebufferFetchApplied();
-    ctx.encoderBoundaryStats.notePassthroughSceneFetchApplied();
-    return true;
-}
-
-std::optional<SceneRenderer::MaskBoundaryCompositeSource>
-SceneRenderer::renderPassthroughSceneEffectsCtx(
-    RenderFrameContext& ctx,
-    const SceneObject& obj,
-    std::optional<size_t> skipEffectPassIndex,
-    bool deferTerminalMaskReconstruction) {
-    auto& scene = *ctx.scene;
-    auto& assets = *ctx.assets;
-    auto& cmd = ctx.cmd;
-    const float timeSeconds = ctx.timeSeconds;
-    auto& frameStats = ctx.frameStats;
-    const bool signpostProfile = Metal::signpostProfileEnabled();
-    auto& full = ctx.full;
-    auto& fullRtName = ctx.fullRtName;
-    auto& fullPrimary = ctx.fullPrimary;
-    auto& fullSecondary = ctx.fullSecondary;
-    auto& fullKnownEmpty = ctx.fullKnownEmpty;
-    auto& writtenRTs = ctx.writtenRTs;
-        if (!obj.passthrough || obj.effectPasses.empty() || !m_we) return std::nullopt;
-        if (!ctx.transformResolver->resolveObjectVisible(obj)) return std::nullopt;
-        if (!full) return std::nullopt;
-
-        static const std::string kDumpPassthroughRtFilter = []() {
-            const char* s = ::getenv("SCENE_DUMP_OBJECT_RT");
-            return std::string(s ? s : "");
-        }();
-        const bool dumpPassthroughRt = [&]() {
-            if (const auto frame = envInt("SCENE_DUMP_OBJECT_RT_FRAME")) {
-                if (*frame < 0 || ctx.frameIndex != (uint64_t)*frame) return false;
-            }
-            if (kDumpPassthroughRtFilter.empty()) return false;
-            if (kDumpPassthroughRtFilter == "1" || kDumpPassthroughRtFilter == "all" ||
-                kDumpPassthroughRtFilter == "*") {
-                return true;
-            }
-            if (kDumpPassthroughRtFilter == std::to_string(obj.id)) return true;
-            return obj.name.find(kDumpPassthroughRtFilter) != std::string::npos;
-        }();
-        int dumpPassthroughRtIndex = 0;
-
-        auto hasVisibleComposeImageChildren = [&]() {
-            for (const auto& child : scene.objects) {
-                if (child.composeLayerOwner < 0 ||
-                    child.composeLayerOwner >= (int)scene.objects.size()) {
-                    continue;
-                }
-                if (scene.objects[child.composeLayerOwner].id != obj.id) continue;
-                if (ctx.transformResolver->resolveObjectVisible(child)) return true;
-            }
-            return false;
-        };
-
-        if (obj.copybackgroundSpecified && !obj.copybackground &&
-            !hasVisibleComposeImageChildren() &&
-            !passesUseImageLayerCompositeDependency(obj.effectPasses)) {
-            // Explicit no-background compose layers only affect their own captured
-            // content.  Treating an empty local layer as a full-scene post pass
-            // turns local opacity/mask effects into a screen-wide matte.  A
-            // childless owner that samples _rt_imageLayerComposite_* is still
-            // self-contained: those textures are the captured content.
-            return std::nullopt;
-        }
-
-        Metal::OptionalSignpostScope spPassthroughEffects(signpostProfile,
-                                                          "image.passthrough_effects");
-
-        flushPendingColorBlendBatchCtx(ctx);
-        if (!dumpPassthroughRt &&
-            tryRenderSinglePassPassthroughFetchCtx(
-                ctx, obj, skipEffectPassIndex,
-                deferTerminalMaskReconstruction)) {
-            return std::nullopt;
-        }
-        endSceneEncoderCtx(ctx, EncoderBreakReason::ReadAfterWrite);
-
-        id<MTLTexture> currentScene = full;
-        std::string currentSceneName = fullRtName;
-        if (currentSceneName.empty()) {
-            currentSceneName = (currentScene == fullSecondary) ? "_rt_FullFrameBuffer_Copy" : "_rt_FullFrameBuffer";
-        }
-
-        // Real exported precise blur is a two-pass graph rather than the
-        // homogeneous masked group handled by renderImageObjectImpl: the
-        // horizontal pass writes _rt_FullCompoBuffer1 without a mask, then the
-        // vertical pass reads that target plus `previous` and performs the
-        // final same-UV opacity-mask mix.  Passthrough/compose owners use this
-        // dedicated fail-closed plan so that graph can run in a reduced local
-        // pair and restore coverage once at the owner's full resolution.
-        struct PassthroughMaskBoundaryPlan {
-            bool active = false;
-            size_t firstPass = 0;
-            size_t lastPass = 0;
-            int maskSlot = -1;
-            std::string shaderName;
-            std::string maskName;
-            std::string intermediateTarget;
-            id<MTLTexture> fileMask = nil;
-            id<MTLTexture> lowA = nil;
-            id<MTLTexture> lowB = nil;
-            std::string lowAName;
-            std::string lowBName;
-            float scale = 0.5f;
-            std::string rejectReason = "disabled";
-        } maskBoundaryPlan;
-        const bool kMaskBoundaryReconstruct =
-            !forceMetalFXEffectRtScale(ctx.resolution) &&
-            (ctx.maskBoundaryReconstructionEnabled ||
-             envFlag("SCENE_EFFECT_MASK_BOUNDARY_RECONSTRUCT", false));
-        static const bool kMaskBoundaryReconstructTrace =
-            envFlag("SCENE_EFFECT_MASK_BOUNDARY_TRACE", false);
-        const float kMaskBoundaryReconstructScale = [&]() {
-            const char* s = ::getenv("SCENE_EFFECT_MASK_BOUNDARY_SCALE");
-            if (!s || !*s) return ctx.maskBoundaryReconstructionScale;
-            char* end = nullptr;
-            const float v = std::strtof(s, &end);
-            if (end == s || !std::isfinite(v)) {
-                return ctx.maskBoundaryReconstructionScale;
-            }
-            return std::clamp(v, 0.25f, 0.75f);
-        }();
-        maskBoundaryPlan.scale = kMaskBoundaryReconstructScale;
-
-        if (kMaskBoundaryReconstruct) {
-            std::vector<size_t> visiblePasses;
-            for (size_t i = 0; i < obj.effectPasses.size(); ++i) {
-                const ScenePass& candidate = obj.effectPasses[i];
-                if (!scenePassEffectVisible(candidate) || candidate.type == PassType::Swap) continue;
-                visiblePasses.push_back(i);
-            }
-
-            bool eligible = !skipEffectPassIndex.has_value() &&
-                            fullPrimary != nil && fullSecondary != nil &&
-                            !ctx.shaderMotionOutputEnabled &&
-                            visiblePasses.size() == 2;
-            if (skipEffectPassIndex.has_value()) {
-                maskBoundaryPlan.rejectReason = "deferred_pass";
-            } else if (fullPrimary == nil || fullSecondary == nil) {
-                maskBoundaryPlan.rejectReason = "missing_full_ping";
-            } else if (ctx.shaderMotionOutputEnabled) {
-                maskBoundaryPlan.rejectReason = "shader_motion_output";
-            } else if (visiblePasses.size() != 2) {
-                maskBoundaryPlan.rejectReason = "visible_pass_shape";
-            } else {
-                maskBoundaryPlan.rejectReason = "structure";
-            }
-            if (eligible) {
-                const ScenePass& first = obj.effectPasses[visiblePasses[0]];
-                const ScenePass& last = obj.effectPasses[visiblePasses[1]];
-                const auto sameEffectInstance = [&]() {
-                    return first.effectInstanceId.has_value() &&
-                           last.effectInstanceId.has_value() &&
-                           first.effectInstanceId == last.effectInstanceId;
-                };
-                eligible = first.type == PassType::Material &&
-                           last.type == PassType::Material &&
-                           first.source == std::nullopt &&
-                           last.source == std::nullopt &&
-                           first.target.has_value() &&
-                           *first.target == "_rt_FullCompoBuffer1" &&
-                           !last.target.has_value() &&
-                           first.shaderName == last.shaderName &&
-                           // Family identity alone is insufficient: the rest of
-                           // this predicate certifies the exact terminal-mask
-                           // two-pass export before the reduced route is armed.
-                           isPreciseBlurShaderName(last.shaderName) &&
-                           sameEffectInstance() &&
-                           !passComboEnabled(first, "VERTICAL") &&
-                           passComboEnabled(last, "VERTICAL") &&
-                           passComboEnabled(last, "ENABLEMASK") &&
-                           passComboValue(first, "BLURALPHA", 1) != 0 &&
-                           passComboValue(last, "BLURALPHA", 1) != 0 &&
-                           first.blending == WallpaperEngine::Data::Model::BlendingMode_Normal &&
-                           last.blending == WallpaperEngine::Data::Model::BlendingMode_Normal &&
-                           !m_we->isFramebufferFetchEligible(first.shaderName, assets) &&
-                           !m_we->isFramebufferFetchEligible(last.shaderName, assets);
-                if (!eligible) {
-                    maskBoundaryPlan.rejectReason = "terminal_semantics";
-                } else {
-                    const auto bind0 = last.binds.find(0);
-                    const auto bind1 = last.binds.find(1);
-                    eligible = bind0 != last.binds.end() && bind0->second == *first.target &&
-                               bind1 != last.binds.end() && bind1->second == "previous";
-                    if (!eligible) maskBoundaryPlan.rejectReason = "terminal_bindings";
-                }
-
-                if (eligible) {
-                    const int maskSlot = samplerComboSlotCtx(ctx, last.shaderName, "MASK", -1);
-                    std::map<int, std::string> samplerModes;
-                    if (auto it = s_imageObjSamplerModes.find(last.shaderName);
-                        it != s_imageObjSamplerModes.end()) {
-                        samplerModes = it->second;
-                    } else {
-                        try {
-                            samplerModes = parseSamplerModes(assets.fragmentShader(last.shaderName));
-                        } catch (...) {}
-                        try {
-                            const auto vertexModes = parseSamplerModes(assets.vertexShader(last.shaderName));
-                            samplerModes.insert(vertexModes.begin(), vertexModes.end());
-                        } catch (...) {}
-                        s_imageObjSamplerModes.emplace(last.shaderName, samplerModes);
-                    }
-                    std::string maskName;
-                    for (const auto& tb : last.textures) {
-                        if (tb.index == maskSlot) {
-                            maskName = effectiveTextureBindingName(
-                                tb, ctx.scene ? &ctx.scene->properties : nullptr);
-                        }
-                    }
-                    if (const auto it = last.binds.find(maskSlot); it != last.binds.end()) {
-                        maskName = it->second;
-                    }
-                    const auto explicitlyDisabled = [](const auto& combos) {
-                        const auto it = combos.find("MASK");
-                        return it != combos.end() && it->second == 0;
-                    };
-                    const auto modeIt = samplerModes.find(maskSlot);
-                    std::string firstMaskName;
-                    for (const auto& tb : first.textures) {
-                        if (tb.index == maskSlot) {
-                            firstMaskName = effectiveTextureBindingName(
-                                tb, ctx.scene ? &ctx.scene->properties : nullptr);
-                        }
-                    }
-                    if (const auto it = first.binds.find(maskSlot); it != first.binds.end()) {
-                        firstMaskName = it->second;
-                    }
-                    eligible = maskSlot >= 0 && maskSlot < 16 &&
-                               modeIt != samplerModes.end() && modeIt->second == "opacitymask" &&
-                               firstMaskName.empty() &&
-                               !passComboEnabled(first, "MASK") &&
-                               !passComboEnabled(first, "ENABLEMASK") &&
-                               !maskName.empty() && maskName != "previous" && !isRtName(maskName) &&
-                               !explicitlyDisabled(last.combos) &&
-                               !explicitlyDisabled(last.overrideCombos);
-                    if (!eligible) {
-                        maskBoundaryPlan.rejectReason = "mask_contract";
-                    } else {
-                        maskBoundaryPlan.firstPass = visiblePasses[0];
-                        maskBoundaryPlan.lastPass = visiblePasses[1];
-                        maskBoundaryPlan.maskSlot = maskSlot;
-                        maskBoundaryPlan.shaderName = last.shaderName;
-                        maskBoundaryPlan.maskName = maskName;
-                        maskBoundaryPlan.intermediateTarget = *first.target;
-                    }
-                }
-
-                if (eligible) {
-                    for (const size_t passIndex : visiblePasses) {
-                        const ScenePass& candidate = obj.effectPasses[passIndex];
-                        std::map<std::string, int> preflightCombos = candidate.combos;
-                        for (const auto& [key, value] : candidate.overrideCombos) {
-                            preflightCombos[key] = value;
-                        }
-                        preflightCombos["MASK"] = 0;
-                        const Metal::WEPipeline* preflight =
-                            m_we->get(candidate.shaderName, preflightCombos, assets,
-                                      full.pixelFormat, (uint8_t)candidate.blending);
-                        if (!preflight || !preflight->ok || !preflight->pso) {
-                            eligible = false;
-                            maskBoundaryPlan.rejectReason = "mask_off_preflight";
-                            break;
-                        }
-                    }
-                }
-
-                if (eligible) {
-                    maskBoundaryPlan.fileMask =
-                        m_textures.tryLoadTexture(maskBoundaryPlan.maskName, assets);
-                    eligible = maskBoundaryPlan.fileMask != nil;
-                    if (!eligible) maskBoundaryPlan.rejectReason = "mask_load";
-                }
-
-                if (eligible) {
-                    const int fullW = std::max(1, (int)currentScene.width);
-                    const int fullH = std::max(1, (int)currentScene.height);
-                    const int lowW = std::max(
-                        1, (int)std::lround((float)fullW * maskBoundaryPlan.scale));
-                    const int lowH = std::max(
-                        1, (int)std::lround((float)fullH * maskBoundaryPlan.scale));
-                    const std::string prefix =
-                        "_rt_maskBoundaryPassthrough_" + std::to_string(obj.id) + "_" +
-                        std::to_string(first.effectInstanceId.value_or((int)visiblePasses[0]));
-                    maskBoundaryPlan.lowAName = prefix + "_a";
-                    maskBoundaryPlan.lowBName = prefix + "_b";
-                    scene.rts.create(maskBoundaryPlan.lowAName);
-                    scene.rts.create(maskBoundaryPlan.lowBName);
-                    m_rts.setFixedSize(maskBoundaryPlan.lowAName, lowW, lowH);
-                    m_rts.setFixedSize(maskBoundaryPlan.lowBName, lowW, lowH);
-                    m_rts.setAuthoredSize(maskBoundaryPlan.lowAName, fullW, fullH);
-                    m_rts.setAuthoredSize(maskBoundaryPlan.lowBName, fullW, fullH);
-                    maskBoundaryPlan.lowA = m_rts.getTexture(maskBoundaryPlan.lowAName);
-                    maskBoundaryPlan.lowB = m_rts.getTexture(maskBoundaryPlan.lowBName);
-                    eligible = maskBoundaryPlan.lowA != nil && maskBoundaryPlan.lowB != nil;
-                    if (!eligible) maskBoundaryPlan.rejectReason = "low_rt_allocation";
-                }
-            }
-            maskBoundaryPlan.active = eligible;
-            if (eligible) maskBoundaryPlan.rejectReason = "none";
-        }
-
-        if (kMaskBoundaryReconstructTrace &&
-            (maskBoundaryPlan.active ||
-             std::any_of(obj.effectPasses.begin(), obj.effectPasses.end(), [](const ScenePass& pass) {
-                 return isPreciseBlurShaderName(pass.shaderName);
-             }))) {
-            sLog.out("[MaskBoundaryReconstructPassthrough] obj=", obj.id,
-                     " name=", obj.name,
-                     " active=", maskBoundaryPlan.active ? 1 : 0,
-                     " reason=", maskBoundaryPlan.rejectReason,
-                     " first=", maskBoundaryPlan.firstPass,
-                     " last=", maskBoundaryPlan.lastPass,
-                     " shader=", maskBoundaryPlan.shaderName,
-                     " mask=", maskBoundaryPlan.maskName,
-                     " scale=", maskBoundaryPlan.scale,
-                     " low=", maskBoundaryPlan.lowA ? (int)maskBoundaryPlan.lowA.width : 0,
-                     "x", maskBoundaryPlan.lowA ? (int)maskBoundaryPlan.lowA.height : 0,
-                     " full=", currentScene ? (int)currentScene.width : 0,
-                     "x", currentScene ? (int)currentScene.height : 0);
-        }
-
-        const float objectAlpha = evalObjectAlpha(obj, timeSeconds, ctx.scriptAnimationEvents);
-        const glm::vec4 objectColor4 = evalObjectColor4(obj);
-
-        auto resolveMaskBoundaryAlias = [&](const std::string& name) -> std::string {
-            if (maskBoundaryPlan.active && name == maskBoundaryPlan.intermediateTarget) {
-                return maskBoundaryPlan.lowAName;
-            }
-            return name;
-        };
-
-        auto sampleableCurrentScene = [&]() -> id<MTLTexture> {
-            return sampleableSceneTextureCtx(ctx, currentScene, currentSceneName);
-        };
-        auto bindSceneTexture = [&](const std::string& name) -> id<MTLTexture> {
-            if (name == "previous" ||
-                name == "_rt_FullFrameBuffer" ||
-                name == "_rt_FullFrameBuffer_Copy") {
-                return sampleableCurrentScene();
-            }
-            return resolveTextureBinding(m_rts, m_textures, assets, name, timeSeconds, std::string());
-        };
-        auto temporalMotionTargetForSceneDst = [&](id<MTLTexture> dst) -> id<MTLTexture> {
-            id<MTLTexture> motion = ctx.temporalMotionTexture;
-            if (!ctx.shaderMotionOutputEnabled || !dst || !motion) return nil;
-            if (dst.width != motion.width ||
-                dst.height != motion.height ||
-                dst.sampleCount != motion.sampleCount ||
-                motion.pixelFormat != MTLPixelFormatRG16Float) {
-                return nil;
-            }
-            return motion;
-        };
-	        auto snapshotSceneMotionForPassthrough = [&](id<MTLTexture> motionDst,
-	                                                     size_t effectPassIndex) -> id<MTLTexture> {
-	            if (!motionDst || motionDst != ctx.temporalMotionTexture) return nil;
-	            clearTemporalMotionTextureIfNeededCtx(ctx, @"shaderMotionPassthroughPreClear");
-	            const std::string snapshotName =
-	                "_rt_shaderMotionSceneSnapshot_passthrough_" +
-                std::to_string(obj.id) + "_" + std::to_string(effectPassIndex & 1u);
-            id<MTLTexture> snapshot =
-                snapshotShaderMotionTexture(cmd,
-                                            m_device,
-                                            m_shaderMotionLocalTextures,
-                                            ctx.temporalMotionTexture,
-                                            snapshotName,
-                                            frameStats,
-                                            @"shaderMotionPassthroughSnapshot");
-            if (snapshot && envFlag("SCENE_SHADER_MOTION_TRACE", false)) {
-                static std::unordered_set<std::string> s_loggedPassthroughMotionSnapshot;
-                const std::string key =
-                    std::to_string(obj.id) + ":" +
-                    std::to_string((int)snapshot.width) + "x" +
-                    std::to_string((int)snapshot.height);
-                if (s_loggedPassthroughMotionSnapshot.insert(key).second) {
-                    sLog.out("[WE-Motion] passthrough_motion_snapshot owner=",
-                             obj.id,
-                             " name=", obj.name,
-                             " size=", (int)snapshot.width, "x", (int)snapshot.height);
-                }
-            }
-	            return snapshot;
-        };
-
-        std::optional<MaskBoundaryCompositeSource> deferredMaskComposite;
-        for (size_t effectPassIndex = 0; effectPassIndex < obj.effectPasses.size(); ++effectPassIndex) {
-            const auto& pass = obj.effectPasses[effectPassIndex];
-            if (skipEffectPassIndex.has_value() && effectPassIndex == *skipEffectPassIndex) continue;
-            if (!scenePassEffectVisible(pass)) continue;
-            if (pass.type == PassType::Swap) continue;
-            if (pass.shaderName.empty()) continue;
-
-            id<MTLTexture> currentSceneSampleable = sampleableCurrentScene();
-            if (!currentSceneSampleable) continue;
-
-            std::array<id<MTLTexture>, 16> texSlots = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-            std::array<std::string, 16> texNames = {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""};
-            if (pass.source.has_value()) {
-                if (*pass.source == "previous" ||
-                    *pass.source == "_rt_FullFrameBuffer" ||
-                    *pass.source == "_rt_FullFrameBuffer_Copy") {
-                    texSlots[0] = currentSceneSampleable;
-                    texNames[0] = currentSceneName;
-                } else {
-                    const std::string sourceName = resolveMaskBoundaryAlias(*pass.source);
-                    texSlots[0] = m_rts.getTexture(sourceName);
-                    texNames[0] = sourceName;
-                }
-            } else {
-                texSlots[0] = currentSceneSampleable;
-                texNames[0] = currentSceneName;
-            }
-            if (!texSlots[0]) continue;
-
-            for (const auto& tb : pass.textures) {
-                if (tb.index < 0 || tb.index >= 16) continue;
-                if (tb.index == 0) continue;
-                const std::string tbName = effectiveTextureBindingName(tb, ctx.scene ? &ctx.scene->properties : nullptr);
-                if (tbName == "previous" ||
-                    tbName == "_rt_FullFrameBuffer" ||
-                    tbName == "_rt_FullFrameBuffer_Copy") {
-                    texSlots[tb.index] = currentSceneSampleable;
-                    texNames[tb.index] = currentSceneName;
-                    continue;
-                }
-                const std::string resolvedName = resolveMaskBoundaryAlias(tbName);
-                const auto tex = bindSceneTexture(resolvedName);
-                if (tex) texSlots[tb.index] = tex;
-                texNames[tb.index] = resolvedName;
-            }
-            for (const auto& [slot, name] : pass.binds) {
-                if (slot < 0 || slot >= 16) continue;
-                if (name == "previous" ||
-                    name == "_rt_FullFrameBuffer" ||
-                    name == "_rt_FullFrameBuffer_Copy") {
-                    texSlots[slot] = currentSceneSampleable;
-                    texNames[slot] = currentSceneName;
-                    continue;
-                }
-                const std::string resolvedName = resolveMaskBoundaryAlias(name);
-                const auto tex = bindSceneTexture(resolvedName);
-                if (tex) texSlots[slot] = tex;
-                texNames[slot] = resolvedName;
-            }
-            applyLegacyMaskRemapCtx(ctx, pass.shaderName, texSlots, texNames);
-
-            id<MTLTexture> dst = nil;
-            std::string dstName;
-            bool dstKnownEmpty = true;
-            if (pass.target.has_value()) {
-                dst = m_rts.getTexture(*pass.target);
-                dstName = *pass.target;
-                dstKnownEmpty = !writtenRTs.contains((__bridge const void*)dst);
-            } else if (currentScene == fullPrimary) {
-                dst = fullSecondary;
-                dstName = "_rt_FullFrameBuffer_Copy";
-            } else {
-                dst = fullPrimary;
-                dstName = "_rt_FullFrameBuffer";
-            }
-            const bool maskBoundaryPass =
-                maskBoundaryPlan.active &&
-                effectPassIndex >= maskBoundaryPlan.firstPass &&
-                effectPassIndex <= maskBoundaryPlan.lastPass;
-            if (maskBoundaryPass) {
-                if (effectPassIndex == maskBoundaryPlan.firstPass) {
-                    dst = maskBoundaryPlan.lowA;
-                    dstName = maskBoundaryPlan.lowAName;
-                } else {
-                    dst = maskBoundaryPlan.lowB;
-                    dstName = maskBoundaryPlan.lowBName;
-                }
-                dstKnownEmpty = true;
-            }
-            if (!dst) continue;
-
-            id<MTLTexture> passthroughResolveDst = nil;
-            if (dst.sampleCount > 1) {
-                passthroughResolveDst = m_rts.getResolveTexture(dstName);
-                if (!passthroughResolveDst ||
-                    passthroughResolveDst.sampleCount != 1 ||
-                    passthroughResolveDst.width != dst.width ||
-                    passthroughResolveDst.height != dst.height ||
-                    passthroughResolveDst.pixelFormat != dst.pixelFormat) {
-                    continue;
-                }
-            }
-
-            std::map<std::string, int> combos = pass.combos;
-            for (const auto& [k, v] : pass.overrideCombos) combos[k] = v;
-            applySamplerComboDefaultsCtx(ctx, pass.shaderName, texNames, combos);
-            if (!combos.contains("MASK")) {
-                const int maskSlot = samplerComboSlotCtx(ctx, pass.shaderName, "MASK", 1);
-                combos["MASK"] = (maskSlot >= 0 && maskSlot < 16 && texSlots[maskSlot] != nil) ? 1 : 0;
-            }
-            if (pass.shaderName == "effects/foliagesway" && !combos.contains("MODE")) combos["MODE"] = 0;
-            if (pass.shaderName == "effects/waterwaves" && !combos.contains("TIMEOFFSET")) combos["TIMEOFFSET"] = (texSlots[2] != nil) ? 1 : 0;
-            if (pass.shaderName == "effects/waterwaves" && !combos.contains("PERSPECTIVE")) combos["PERSPECTIVE"] = obj.perspective ? 1 : 0;
-            applyForceOpaqueAlphaComboCtx(pass, texNames, combos, objectAlpha);
-            if (maskBoundaryPass) {
-                combos["MASK"] = 0;
-            }
-
-            const auto samplers = buildSamplerSlotsCtx(texNames);
-            id<MTLTexture> motionDst = temporalMotionTargetForSceneDst(dst);
-            id<MTLTexture> previousMotion =
-                snapshotSceneMotionForPassthrough(motionDst, effectPassIndex);
-            const bool profileThisPass = effectPassProfileEnabled();
-            const uint32_t shaderDependencyMask = profileThisPass
-                ? loadShaderRuntimeDependencyMask(pass.shaderName, assets)
-                : ShaderRuntimeDependencyNone;
-            const auto profileStart = profileThisPass
-                ? std::chrono::steady_clock::now()
-                : std::chrono::steady_clock::time_point{};
-            const bool didDraw = drawWEFullscreen(
-                cmd, assets, scene, pass, dst,
-                texSlots, &texNames, samplers, combos,
-                std::optional<uint8_t>((uint8_t)pass.blending),
-                objectAlpha, objectColor4,
-                std::nullopt, std::nullopt, std::nullopt,
-                std::nullopt, std::nullopt, std::nullopt,
-                WEQuadSpace::Pass, std::nullopt,
-                pass.target.has_value() && !dstKnownEmpty,
-                dstKnownEmpty,
-                timeSeconds,
-                &ctx.encoderBoundaryStats, StandaloneEncoderSource::Passthrough,
-                std::nullopt,
-                effectiveWriteMaskCtx(ctx, pass),
-                passthroughResolveDst,
-                motionDst,
-                ctx.dtSeconds,
-                previousMotion,
-                nil,
-                nullptr,
-                false,
-                std::nullopt,
-                &obj,
-                &dstName);
-
-	            if (!didDraw) continue;
-	            if (profileThisPass) {
-                    const auto profileEnd = std::chrono::steady_clock::now();
-                    const uint64_t cpuNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        profileEnd - profileStart).count();
-                    bool fileMask = false;
-                    for (const auto& name : texNames) {
-                        fileMask = fileMask || name.rfind("masks/", 0) == 0;
-                    }
-                    recordEffectPassProfile(obj,
-                                            pass,
-                                            effectPassIndex,
-                                            scene,
-                                            dstName,
-                                            (int)dst.width,
-                                            (int)dst.height,
-                                            texSlots,
-                                            texNames,
-                                            currentSceneSampleable,
-                                            dst,
-                                            nullptr,
-                                            pass.target.has_value(),
-                                            false,
-                                            fileMask,
-                                            false,
-                                            false,
-                                            shaderDependencyMask,
-                                            cpuNs);
-                }
-	            if (motionDst == ctx.temporalMotionTexture) {
-	                ctx.temporalMotionTextureNeedsClear = false;
-	            }
-	            frameStats.renderEncoders++;
-            frameStats.effectEncoders++;
-            ctx.encoderBoundaryStats.noteLegacyStandalone(
-                StandaloneEncoderSource::Passthrough);
-            writtenRTs.insert((__bridge const void*)dst);
-
-            if (dumpPassthroughRt) {
-                std::ostringstream stage;
-                stage << "passthrough" << effectPassIndex << "_" << pass.shaderName;
-                dumpObjectRtTextureCtx(ctx, obj, dumpPassthroughRt, dumpPassthroughRtIndex,
-                                       dst, stage.str());
-            }
-
-            if (maskBoundaryPass && effectPassIndex == maskBoundaryPlan.lastPass) {
-                vector_float2 maskUvMax{1.0f, 1.0f};
-                if (const auto tr = m_textures.texResolution(maskBoundaryPlan.maskName)) {
-                    if (tr->texWidth > 0.0f) {
-                        maskUvMax.x = std::clamp(
-                            tr->realWidth / tr->texWidth, 0.0f, 1.0f);
-                    }
-                    if (tr->texHeight > 0.0f) {
-                        maskUvMax.y = std::clamp(
-                            tr->realHeight / tr->texHeight, 0.0f, 1.0f);
-                    }
-                }
-
-                if (deferTerminalMaskReconstruction &&
-                    currentScene && dst && maskBoundaryPlan.fileMask) {
-                    deferredMaskComposite = MaskBoundaryCompositeSource{
-                        currentSceneSampleable, dst, maskBoundaryPlan.fileMask, maskUvMax};
-                    if (kMaskBoundaryReconstructTrace) {
-                        sLog.out("[MaskBoundaryReconstructPassthrough] defer_to_flush obj=",
-                                 obj.id,
-                                 " pass=", effectPassIndex,
-                                 " low=", (int)dst.width, "x", (int)dst.height,
-                                 " full=", (int)currentScene.width, "x",
-                                 (int)currentScene.height,
-                                 " mask=", maskBoundaryPlan.maskName);
-                    }
-                    continue;
-                }
-
-                id<MTLTexture> reconstructDst =
-                    (currentScene == fullPrimary) ? fullSecondary : fullPrimary;
-                const std::string reconstructDstName =
-                    (reconstructDst == fullSecondary)
-                        ? "_rt_FullFrameBuffer_Copy"
-                        : "_rt_FullFrameBuffer";
-                if (reconstructDst && reconstructDst != currentScene &&
-                    maskBoundaryPlan.fileMask) {
-                    std::array<id<MTLTexture>, 16> reconstructSlots = {
-                        currentSceneSampleable, dst, maskBoundaryPlan.fileMask,
-                        nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-                    };
-                    const FragmentUniforms reconstructUniforms{
-                        timeSeconds,
-                        vector_float2{(float)reconstructDst.width,
-                                      (float)reconstructDst.height},
-                        0.0f,
-                        vector_float2{1.0f, 1.0f},
-                        vector_float2{0.0f, 0.0f}
-                    };
-                    FragmentUniforms paddedMaskUniforms = reconstructUniforms;
-                    paddedMaskUniforms.bloomParams0.z = maskUvMax.x;
-                    paddedMaskUniforms.bloomParams0.w = maskUvMax.y;
-                    const bool reconstructed = drawFullscreen(
-                        cmd, reconstructDst, reconstructSlots,
-                        Metal::ShaderKind::MaskedEffectReconstruct, 0,
-                        Metal::BlendMode::Disabled, paddedMaskUniforms,
-                        std::nullopt, false, true,
-                        std::optional<MTLClearColor>(
-                            MTLClearColorMake(0.0, 0.0, 0.0, 0.0)),
-                        "maskedEffectBoundaryReconstructPassthrough",
-                        &ctx.encoderBoundaryStats,
-                        StandaloneEncoderSource::Mask);
-                    if (reconstructed) {
-                        frameStats.renderEncoders++;
-                        frameStats.effectEncoders++;
-                        ctx.encoderBoundaryStats.noteLegacyStandalone(
-                            StandaloneEncoderSource::Mask);
-                        writtenRTs.insert((__bridge const void*)reconstructDst);
-                        currentScene = reconstructDst;
-                        currentSceneName = reconstructDstName;
-                        full = reconstructDst;
-                        fullRtName = reconstructDstName;
-                        fullKnownEmpty = false;
-                        invalidateFullPingPongSyncCtx(ctx);
-                        if (kMaskBoundaryReconstructTrace) {
-                            sLog.out("[MaskBoundaryReconstructPassthrough] draw obj=", obj.id,
-                                     " pass=", effectPassIndex,
-                                     " low=", (int)dst.width, "x", (int)dst.height,
-                                     " full=", (int)reconstructDst.width, "x",
-                                     (int)reconstructDst.height,
-                                     " mask=", maskBoundaryPlan.maskName);
-                        }
-                        if (dumpPassthroughRt) {
-                            dumpObjectRtTextureCtx(
-                                ctx, obj, dumpPassthroughRt, dumpPassthroughRtIndex,
-                                reconstructDst, "mask_boundary_reconstruct");
-                        }
-                    } else {
-                        sLog.error("[MaskBoundaryReconstructPassthrough] draw failed obj=",
-                                   obj.id, " pass=", effectPassIndex);
-                    }
-                } else {
-                    sLog.error("[MaskBoundaryReconstructPassthrough] missing reconstruction resource obj=",
-                               obj.id, " pass=", effectPassIndex);
-                }
-            } else if (!maskBoundaryPass && !pass.target.has_value()) {
-                currentScene = dst;
-                currentSceneName = dstName;
-                full = dst;
-                fullRtName = dstName;
-                fullKnownEmpty = false;
-                invalidateFullPingPongSyncCtx(ctx);
-            }
-        }
-        return deferredMaskComposite;
-}
-
-bool SceneRenderer::renderPassthroughOwnerEffectsCtx(RenderFrameContext& ctx, const SceneObject& obj) {
-    if (!obj.passthrough || obj.effectPasses.empty() || !m_we) return false;
-
-    auto& scene = *ctx.scene;
-    auto& assets = *ctx.assets;
-    auto& cmd = ctx.cmd;
-    const float timeSeconds = ctx.timeSeconds;
-    auto& frameStats = ctx.frameStats;
-    auto& writtenRTs = ctx.writtenRTs;
-
-    auto resolveObjectVisible = [&](const SceneObject& o) -> bool {
-        return ctx.transformResolver->resolveObjectVisible(o);
-    };
-    if (!resolveObjectVisible(obj)) return false;
-    if (!ctx.full) return false;
-
-    static const std::string kDumpPassthroughRtFilter = []() {
-        const char* s = ::getenv("SCENE_DUMP_OBJECT_RT");
-        return std::string(s ? s : "");
-    }();
-    const bool dumpPassthroughRt = [&]() {
-        if (const auto frame = envInt("SCENE_DUMP_OBJECT_RT_FRAME")) {
-            if (*frame < 0 || ctx.frameIndex != (uint64_t)*frame) return false;
-        }
-        if (kDumpPassthroughRtFilter.empty()) return false;
-        if (kDumpPassthroughRtFilter == "1" || kDumpPassthroughRtFilter == "all" ||
-            kDumpPassthroughRtFilter == "*") {
-            return true;
-        }
-        if (kDumpPassthroughRtFilter == std::to_string(obj.id)) return true;
-        return obj.name.find(kDumpPassthroughRtFilter) != std::string::npos;
-    }();
-    int dumpPassthroughRtIndex = 0;
-    auto dumpPassthroughRtTexture = [&](id<MTLTexture> tex, const std::string& stage) {
-        if (!dumpPassthroughRt || !tex) return;
-        endSceneEncoderCtx(ctx, EncoderBreakReason::Debug);
-        std::ostringstream label;
-        label << "obj" << obj.id << "_" << dumpPassthroughRtIndex++ << "_" << stage;
-        scheduleObjectRtDump(cmd, tex, label.str());
-    };
-
-    auto applySamplerComboDefaults = [&](const std::string& shaderName,
-                                         const std::array<std::string, 16>& names,
-                                         std::map<std::string, int>& combos) {
-        if (shaderName.empty()) return;
-        auto it = s_imageObjComboSlots1.find(shaderName);
-        if (it == s_imageObjComboSlots1.end()) {
-            try {
-                const std::string fsSrc = assets.fragmentShader(shaderName);
-                it = s_imageObjComboSlots1.emplace(shaderName, parseSamplerComboSlots(fsSrc)).first;
-            } catch (...) {
-                it = s_imageObjComboSlots1.emplace(shaderName, std::map<std::string, int>{}).first;
-            }
-        }
-        for (const auto& [combo, slot] : it->second) {
-            if (slot < 0 || slot >= 16) continue;
-            combos.try_emplace(combo, names[slot].empty() ? 0 : 1);
-        }
-    };
-    auto samplerComboSlot = [&](const std::string& shaderName, const std::string& combo, int fallbackSlot) {
-        return samplerComboSlotCtx(ctx, shaderName, combo, fallbackSlot);
-    };
-    auto applyLegacyMaskRemap = [&](const std::string& shaderName,
-                                    std::array<id<MTLTexture>, 16>& texSlots,
-                                    std::array<std::string, 16>& texNames) {
-        applyLegacyMaskRemapCtx(ctx, shaderName, texSlots, texNames);
-    };
-    auto applyForceOpaqueAlphaCombo = [&](const ScenePass& pass,
-                                          const std::array<std::string, 16>& names,
-                                          std::map<std::string, int>& combos,
-                                          float alphaForOpaque = 1.0f) {
-        applyForceOpaqueAlphaComboCtx(pass, names, combos, alphaForOpaque);
-    };
-    auto effectiveWriteMask = [&](const ScenePass& pass, bool /*isLastPass*/) -> std::optional<MTLColorWriteMask> {
-        return effectiveWriteMaskCtx(ctx, pass);
-    };
-    auto hasVisibleComposeImageChildren = [&]() {
-        for (const auto& child : scene.objects) {
-            if (child.composeLayerOwner < 0 ||
-                child.composeLayerOwner >= (int)scene.objects.size()) {
-                continue;
-            }
-            if (scene.objects[child.composeLayerOwner].id != obj.id) continue;
-            if (resolveObjectVisible(child)) return true;
-        }
-        return false;
-    };
-
-    if (obj.copybackgroundSpecified && !obj.copybackground &&
-        !hasVisibleComposeImageChildren() &&
-        !passesUseImageLayerCompositeDependency(obj.effectPasses)) {
-        return false;
-    }
-
-    flushPendingColorBlendBatchCtx(ctx);
-    endSceneEncoderCtx(ctx, EncoderBreakReason::ComposeBoundary);
-
-    id<MTLTexture> currentSceneTarget = ctx.full;
-    std::string currentSceneName = ctx.fullRtName;
-    if (currentSceneName.empty()) {
-        currentSceneName = (currentSceneTarget == ctx.fullSecondary) ? "_rt_FullFrameBuffer_Copy" : "_rt_FullFrameBuffer";
-    }
-    id<MTLTexture> currentSceneSample = sampleableSceneTextureCtx(ctx, currentSceneTarget, currentSceneName);
-    if (!currentSceneSample) {
-        sLog.out("[ComposeGroupFBO] owner_effect_skip id=", obj.id,
-                 " reason=unsampleable_scene_source rt=", currentSceneName);
-        return false;
-    }
-
-    const float objectAlpha = evalObjectAlpha(obj, timeSeconds, ctx.scriptAnimationEvents);
-    const glm::vec4 objectColor4 = evalObjectColor4(obj);
-
-    auto bindSceneTexture = [&](const std::string& name) -> id<MTLTexture> {
-        if (isSceneTextureName(name)) {
-            return currentSceneSample;
-        }
-        return resolveTextureBinding(m_rts, m_textures, assets, name, timeSeconds, std::string());
-    };
-    auto resolveSceneTarget = [&](id<MTLTexture> dst, const std::string& dstName) -> id<MTLTexture> {
-        if (!dst || dst.sampleCount <= 1) return nil;
-        if (dst == ctx.fullPrimary || dstName == "_rt_FullFrameBuffer") {
-            return m_rts.getResolveTexture("_rt_FullFrameBuffer");
-        }
-        if (dst == ctx.fullSecondary || dstName == "_rt_FullFrameBuffer_Copy") {
-            return m_rts.getResolveTexture("_rt_FullFrameBuffer_Copy");
-        }
-        return nil;
-    };
-    auto temporalMotionTargetForSceneDst = [&](id<MTLTexture> dst) -> id<MTLTexture> {
-        id<MTLTexture> motion = ctx.temporalMotionTexture;
-        if (!ctx.shaderMotionOutputEnabled || !dst || !motion) return nil;
-        if (dst.width != motion.width ||
-            dst.height != motion.height ||
-            dst.sampleCount != motion.sampleCount ||
-            motion.pixelFormat != MTLPixelFormatRG16Float) {
-            return nil;
-        }
-        return motion;
-    };
-	    auto snapshotSceneMotionForPassthrough = [&](id<MTLTexture> motionDst,
-	                                                 size_t effectPassIndex) -> id<MTLTexture> {
-	        if (!motionDst || motionDst != ctx.temporalMotionTexture) return nil;
-	        clearTemporalMotionTextureIfNeededCtx(ctx, @"shaderMotionPassthroughPreClear");
-	        const std::string snapshotName =
-	            "_rt_shaderMotionSceneSnapshot_owner_" +
-            std::to_string(obj.id) + "_" + std::to_string(effectPassIndex & 1u);
-        id<MTLTexture> snapshot =
-            snapshotShaderMotionTexture(cmd,
-                                        m_device,
-                                        m_shaderMotionLocalTextures,
-                                        ctx.temporalMotionTexture,
-                                        snapshotName,
-                                        frameStats,
-                                        @"shaderMotionPassthroughSnapshot");
-        if (snapshot && envFlag("SCENE_SHADER_MOTION_TRACE", false)) {
-            static std::unordered_set<std::string> s_loggedPassthroughMotionSnapshot;
-            const std::string key =
-                std::to_string(obj.id) + ":" +
-                std::to_string((int)snapshot.width) + "x" +
-                std::to_string((int)snapshot.height);
-            if (s_loggedPassthroughMotionSnapshot.insert(key).second) {
-                sLog.out("[WE-Motion] passthrough_motion_snapshot owner=",
-                         obj.id,
-                         " name=", obj.name,
-                         " size=", (int)snapshot.width, "x", (int)snapshot.height);
-            }
-        }
-        return snapshot;
-    };
-
-    bool drewAny = false;
-    for (size_t effectPassIndex = 0; effectPassIndex < obj.effectPasses.size(); ++effectPassIndex) {
-        const auto& pass = obj.effectPasses[effectPassIndex];
-        if (!scenePassEffectVisible(pass)) continue;
-        if (pass.type == PassType::Swap) continue;
-        if (pass.shaderName.empty()) continue;
-
-        std::array<id<MTLTexture>, 16> texSlots = {};
-        std::array<std::string, 16> texNames = {};
-        if (pass.source.has_value()) {
-            if (isSceneTextureName(*pass.source)) {
-                texSlots[0] = currentSceneSample;
-                texNames[0] = currentSceneName;
-            } else {
-                texSlots[0] = m_rts.getTexture(*pass.source);
-                texNames[0] = *pass.source;
-            }
-        } else {
-            texSlots[0] = currentSceneSample;
-            texNames[0] = currentSceneName;
-        }
-        if (!texSlots[0]) continue;
-
-        for (const auto& tb : pass.textures) {
-            if (tb.index < 0 || tb.index >= 16) continue;
-            if (tb.index == 0) continue;
-            const std::string tbName = effectiveTextureBindingName(tb, ctx.scene ? &ctx.scene->properties : nullptr);
-            if (isSceneTextureName(tbName)) {
-                texSlots[tb.index] = currentSceneSample;
-                texNames[tb.index] = currentSceneName;
-                continue;
-            }
-            const auto tex = bindSceneTexture(tbName);
-            if (tex) texSlots[tb.index] = tex;
-            texNames[tb.index] = tbName;
-        }
-        for (const auto& [slot, name] : pass.binds) {
-            if (slot < 0 || slot >= 16) continue;
-            if (isSceneTextureName(name)) {
-                texSlots[slot] = currentSceneSample;
-                texNames[slot] = currentSceneName;
-                continue;
-            }
-            const auto tex = bindSceneTexture(name);
-            if (tex) texSlots[slot] = tex;
-            texNames[slot] = name;
-        }
-        applyLegacyMaskRemap(pass.shaderName, texSlots, texNames);
-
-        id<MTLTexture> dst = nil;
-        std::string dstName;
-        bool dstKnownEmpty = true;
-        if (pass.target.has_value()) {
-            dst = m_rts.getTexture(*pass.target);
-            dstName = *pass.target;
-            dstKnownEmpty = !writtenRTs.contains((__bridge const void*)dst);
-        } else if (currentSceneTarget == ctx.fullPrimary) {
-            dst = ctx.fullSecondary;
-            dstName = "_rt_FullFrameBuffer_Copy";
-        } else {
-            dst = ctx.fullPrimary;
-            dstName = "_rt_FullFrameBuffer";
-        }
-        if (!dst) continue;
-
-        std::map<std::string, int> combos = pass.combos;
-        for (const auto& [k, v] : pass.overrideCombos) combos[k] = v;
-        applySamplerComboDefaults(pass.shaderName, texNames, combos);
-        if (!combos.contains("MASK")) {
-            const int maskSlot = samplerComboSlot(pass.shaderName, "MASK", 1);
-            combos["MASK"] = (maskSlot >= 0 && maskSlot < 16 && texSlots[maskSlot] != nil) ? 1 : 0;
-        }
-        if (pass.shaderName == "effects/foliagesway" && !combos.contains("MODE")) combos["MODE"] = 0;
-        if (pass.shaderName == "effects/waterwaves" && !combos.contains("TIMEOFFSET")) combos["TIMEOFFSET"] = (texSlots[2] != nil) ? 1 : 0;
-        if (pass.shaderName == "effects/waterwaves" && !combos.contains("PERSPECTIVE")) combos["PERSPECTIVE"] = obj.perspective ? 1 : 0;
-        applyForceOpaqueAlphaCombo(pass, texNames, combos);
-
-        const auto samplers = buildSamplerSlotsCtx(texNames);
-        id<MTLTexture> resolveDst = resolveSceneTarget(dst, dstName);
-        id<MTLTexture> motionDst = temporalMotionTargetForSceneDst(dst);
-        id<MTLTexture> previousMotion =
-            snapshotSceneMotionForPassthrough(motionDst, effectPassIndex);
-        const bool profileThisPass = effectPassProfileEnabled();
-        const uint32_t shaderDependencyMask = profileThisPass
-            ? loadShaderRuntimeDependencyMask(pass.shaderName, assets)
-            : ShaderRuntimeDependencyNone;
-        const auto profileStart = profileThisPass
-            ? std::chrono::steady_clock::now()
-            : std::chrono::steady_clock::time_point{};
-        const bool didDraw = drawWEFullscreen(
-            cmd, assets, scene, pass, dst,
-            texSlots, &texNames, samplers, combos,
-            std::optional<uint8_t>((uint8_t)pass.blending),
-            objectAlpha, objectColor4,
-            std::nullopt, std::nullopt, std::nullopt,
-            std::nullopt, std::nullopt, std::nullopt,
-            WEQuadSpace::Pass, std::nullopt,
-            pass.target.has_value() && !dstKnownEmpty,
-            dstKnownEmpty,
-            timeSeconds,
-            &ctx.encoderBoundaryStats, StandaloneEncoderSource::Passthrough,
-            std::nullopt,
-            effectiveWriteMask(pass, effectPassIndex + 1 == obj.effectPasses.size()),
-            resolveDst,
-            motionDst,
-            ctx.dtSeconds,
-            previousMotion,
-            nil,
-            nullptr,
-            false,
-            std::nullopt,
-            &obj,
-            &dstName);
-
-	        if (!didDraw) continue;
-	        if (profileThisPass) {
-                const auto profileEnd = std::chrono::steady_clock::now();
-                const uint64_t cpuNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    profileEnd - profileStart).count();
-                bool fileMask = false;
-                for (const auto& name : texNames) {
-                    fileMask = fileMask || name.rfind("masks/", 0) == 0;
-                }
-                recordEffectPassProfile(obj,
-                                        pass,
-                                        effectPassIndex,
-                                        scene,
-                                        dstName,
-                                        (int)dst.width,
-                                        (int)dst.height,
-                                        texSlots,
-                                        texNames,
-                                        currentSceneSample,
-                                        dst,
-                                        nullptr,
-                                        pass.target.has_value(),
-                                        false,
-                                        fileMask,
-                                        false,
-                                        false,
-                                        shaderDependencyMask,
-                                        cpuNs);
-            }
-	        if (motionDst == ctx.temporalMotionTexture) {
-	            ctx.temporalMotionTextureNeedsClear = false;
-	        }
-	        drewAny = true;
-	        frameStats.renderEncoders++;
-        frameStats.effectEncoders++;
-        ctx.encoderBoundaryStats.noteLegacyStandalone(
-            StandaloneEncoderSource::Passthrough);
-        writtenRTs.insert((__bridge const void*)dst);
-        if (dumpPassthroughRt) {
-            std::ostringstream stage;
-            stage << "passthrough" << effectPassIndex << "_" << pass.shaderName;
-            dumpPassthroughRtTexture(dst, stage.str());
-        }
-
-        if (!pass.target.has_value()) {
-            currentSceneTarget = dst;
-            currentSceneName = dstName;
-            currentSceneSample = sampleableSceneTextureCtx(ctx, currentSceneTarget, currentSceneName);
-            if (!currentSceneSample) {
-                sLog.out("[ComposeGroupFBO] owner_effect_stop id=", obj.id,
-                         " reason=unsampleable_scene_output rt=", currentSceneName);
-                return drewAny;
-            }
-            ctx.full = dst;
-            ctx.fullRtName = dstName;
-            ctx.fullKnownEmpty = false;
-            invalidateFullPingPongSyncCtx(ctx);
-        }
-    }
-    return drewAny;
-}
-
-// AutoSway subrect-canvas remaps for a single effect pass. Hoisted verbatim from
-// the renderImageObjectImpl [&] lambdas (captured geometry → explicit params).
-std::optional<vector_float2> SceneRenderer::autoSwayPositionScaleForPassCtx(
-    const ScenePass& pass, bool usesSubrectCanvas,
-    const glm::vec2& croppedSize, const glm::vec2& effectCanvasSize) {
-    if (!isAutoSwayShaderName(pass.shaderName) ||
-        !usesSubrectCanvas ||
-        croppedSize.x <= 0.0f || croppedSize.y <= 0.0f ||
-        effectCanvasSize.x <= 0.0f || effectCanvasSize.y <= 0.0f) {
-        return std::nullopt;
-    }
-    return vector_float2{
-        croppedSize.x / effectCanvasSize.x,
-        croppedSize.y / effectCanvasSize.y
-    };
-}
-std::optional<vector_float2> SceneRenderer::autoSwayPositionOffsetForPassCtx(
-    const ScenePass& pass, bool usesSubrectCanvas, const glm::vec2& effectCanvasSize,
-    const glm::vec2& visibleOffsetInLogical, const glm::vec2& effectGuardPadPx) {
-    if (!isAutoSwayShaderName(pass.shaderName) ||
-        !usesSubrectCanvas ||
-        effectCanvasSize.x <= 0.0f || effectCanvasSize.y <= 0.0f) {
-        return std::nullopt;
-    }
-    const glm::vec2 visibleOffset = visibleOffsetInLogical + effectGuardPadPx;
-    return vector_float2{
-        visibleOffset.x / effectCanvasSize.x,
-        visibleOffset.y / effectCanvasSize.y
-    };
-}
-float SceneRenderer::autoSwayScalarScaleForPassCtx(
-    const ScenePass& pass, bool usesSubrectCanvas,
-    const glm::vec2& croppedSize, const glm::vec2& effectCanvasSize) {
-    if (!isAutoSwayShaderName(pass.shaderName) ||
-        !usesSubrectCanvas ||
-        croppedSize.y <= 0.0f ||
-        effectCanvasSize.y <= 0.0f) {
-        return 1.0f;
-    }
-    return std::clamp(croppedSize.y / effectCanvasSize.y, 0.05f, 1.0f);
-}
-// AutoSway remap debug logger (env-gated; behavior-neutral). Hoisted from the
-// renderImageObjectImpl [&] lambda; the 3 autoSway wrapper calls become direct
-// *Ctx calls (the wrappers just forwarded to these).
-void SceneRenderer::logAutoSwayRemapForPassCtx(
-    const ScenePass& pass, const SceneObject& obj, bool usesSubrectCanvas,
-    const glm::vec2& croppedSize, const glm::vec2& effectCanvasSize,
-    const glm::vec2& visibleOffsetInLogical, const glm::vec2& effectGuardPadPx) {
-    static const bool kAutoSwayRemapDebug =
-        envFlag("SCENE_AUTOSWAY_REMAP_DEBUG", false);
-    static const bool kTextureSpaceStrengthDebug =
-        envFlag("SCENE_TEXTURE_SPACE_STRENGTH_DEBUG", false);
-    if (!kAutoSwayRemapDebug && !kTextureSpaceStrengthDebug) {
-        return;
-    }
-    const auto posScale = autoSwayPositionScaleForPassCtx(pass, usesSubrectCanvas, croppedSize, effectCanvasSize);
-    const auto posOffset = autoSwayPositionOffsetForPassCtx(pass, usesSubrectCanvas, effectCanvasSize,
-                                                            visibleOffsetInLogical, effectGuardPadPx);
-    if (!posScale.has_value() || !posOffset.has_value()) return;
-
-    static std::unordered_set<std::string> s_loggedAutoSwayRemap;
-    const std::string logKey =
-        std::to_string(obj.id) + ":" + std::to_string(pass.effectInstanceId.value_or(-1)) +
-        ":" + pass.shaderName;
-    if (s_loggedAutoSwayRemap.insert(logKey).second) {
-        sLog.out("[AutoSwayRemap] obj=", obj.id,
-                 " name=", obj.name,
-                 " shader=", pass.shaderName,
-                 " cropped=", croppedSize.x, "x", croppedSize.y,
-                 " effectCanvas=", effectCanvasSize.x, "x", effectCanvasSize.y,
-                 " visibleOffset=", (visibleOffsetInLogical + effectGuardPadPx).x,
-                 ",", (visibleOffsetInLogical + effectGuardPadPx).y,
-                 " positionScale=", posScale->x, ",", posScale->y,
-                 " positionOffset=", posOffset->x, ",", posOffset->y,
-                 " scalarScale=", autoSwayScalarScaleForPassCtx(pass, usesSubrectCanvas, croppedSize, effectCanvasSize));
-    }
-}
-
-float SceneRenderer::textureSpaceStrengthScaleForPassCtx(
-    const ScenePass& pass, const SceneObject& obj, bool usesSubrectCanvas,
-    const glm::vec2& croppedSize, const glm::vec2& effectCanvasSize) {
-        const bool isWaterwaves = pass.shaderName == "effects/waterwaves";
-        const bool isShake = pass.shaderName == "effects/shake";
-        if ((!isWaterwaves && !isShake) ||
-            !usesSubrectCanvas ||
-            croppedSize.x <= 0.0f || croppedSize.y <= 0.0f ||
-            effectCanvasSize.x <= 0.0f || effectCanvasSize.y <= 0.0f) {
-            return 1.0f;
-        }
-
-        float direction = 0.0f;
-        float currentPixels = 0.0f;
-        float authoredPixels = 0.0f;
-        if (isWaterwaves) {
-            direction = readPassFloatConstant(pass, "direction", 0.0f);
-            const float offsetX = std::cos(direction);
-            const float offsetY = std::sin(direction);
-            currentPixels = std::hypot(offsetX * effectCanvasSize.x,
-                                       offsetY * effectCanvasSize.y);
-            authoredPixels = std::hypot(offsetX * croppedSize.x,
-                                        offsetY * croppedSize.y);
-        } else {
-            currentPixels = std::hypot(effectCanvasSize.x, effectCanvasSize.y);
-            authoredPixels = std::hypot(croppedSize.x, croppedSize.y);
-        }
-        if (currentPixels <= 0.001f ||
-            authoredPixels <= 0.001f ||
-            authoredPixels >= currentPixels - 0.25f) {
-            return 1.0f;
-        }
-
-        const float strengthScale = std::clamp(std::sqrt(authoredPixels / currentPixels), 0.05f, 1.0f);
-        static std::unordered_set<std::string> s_loggedTextureSpaceStrengthScale;
-        static const bool kTextureSpaceStrengthDebug =
-            envFlag("SCENE_TEXTURE_SPACE_STRENGTH_DEBUG", false);
-        static const bool kWaterwavesStrengthDebug =
-            envFlag("SCENE_WATERWAVES_STRENGTH_DEBUG", false);
-        static const bool kShakeStrengthDebug =
-            envFlag("SCENE_SHAKE_STRENGTH_DEBUG", false);
-        const bool debugStrengthScale =
-            kTextureSpaceStrengthDebug ||
-            (isWaterwaves && kWaterwavesStrengthDebug) ||
-            (isShake && kShakeStrengthDebug);
-        if (debugStrengthScale) {
-            const std::string logKey =
-                std::to_string(obj.id) + ":" + std::to_string(pass.effectInstanceId.value_or(-1)) +
-                ":" + pass.shaderName + ":" + std::to_string(direction);
-            if (s_loggedTextureSpaceStrengthScale.insert(logKey).second) {
-                if (isWaterwaves) {
-                    sLog.out("[TextureSpaceStrengthScale] obj=", obj.id,
-                             " name=", obj.name,
-                             " shader=", pass.shaderName,
-                             " cropped=", croppedSize.x, "x", croppedSize.y,
-                             " effectCanvas=", effectCanvasSize.x, "x", effectCanvasSize.y,
-                             " authoredPixels=", authoredPixels,
-                             " currentPixels=", currentPixels,
-                             " direction=", direction,
-                             " scale=", strengthScale);
-                } else {
-                    sLog.out("[TextureSpaceStrengthScale] obj=", obj.id,
-                             " name=", obj.name,
-                             " shader=", pass.shaderName,
-                             " cropped=", croppedSize.x, "x", croppedSize.y,
-                             " effectCanvas=", effectCanvasSize.x, "x", effectCanvasSize.y,
-                             " authoredPixels=", authoredPixels,
-                             " currentPixels=", currentPixels,
-                             " scale=", strengthScale);
-                }
-            }
-        }
-        return strengthScale;
-}
-
-// Lazily allocate the text-effect ping-pong RT pair. Hoisted verbatim from the
-// renderImageObjectImpl [&] lambda; ping handles now live on the cursor.
-bool SceneRenderer::ensureTextEffectPingTargetsCtx(RenderFrameContext& ctx, const SceneObject& obj,
-                                                   ImageObjectRenderCursor& cur) {
-    auto& scene = *ctx.scene;
-    auto& current = cur.current;
-    auto& textEffectPingTexA = cur.textEffectPingTexA;
-    auto& textEffectPingTexB = cur.textEffectPingTexB;
-    auto& nextTextEffectPing = cur.nextTextEffectPing;
-    if (textEffectPingTexA && textEffectPingTexB) return true;
-    if (!current) return false;
-    const int localW = std::max(1, (int)current.width);
-    const int localH = std::max(1, (int)current.height);
-    int logicalW = localW;
-    int logicalH = localH;
-    if (const auto authored = m_rts.authoredSizeFor(current)) {
-        logicalW = std::max(1, authored->first);
-        logicalH = std::max(1, authored->second);
-    }
-    const std::string textPingA = "_rt_textEffectPing_" + std::to_string(obj.id) + "_a";
-    const std::string textPingB = "_rt_textEffectPing_" + std::to_string(obj.id) + "_b";
-    scene.rts.create(textPingA);
-    scene.rts.create(textPingB);
-    const RenderTargetExtent extent{
-        .physical = {localW, localH},
-        .logical = {logicalW, logicalH},
-        .domain = (localW < logicalW || localH < logicalH)
-            ? RenderResolutionDomain::ObjectInternal
-            : RenderResolutionDomain::AuthoredExact,
-        .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-        .resolutionEpoch = ctx.resolution.epoch,
-    };
-    m_rts.configureExtent(textPingA, extent);
-    m_rts.configureExtent(textPingB, extent);
-    textEffectPingTexA = m_rts.getTexture(textPingA);
-    textEffectPingTexB = m_rts.getTexture(textPingB);
-    nextTextEffectPing = textEffectPingTexA;
-    return textEffectPingTexA && textEffectPingTexB;
-}
-std::string SceneRenderer::textEffectPingNameForCtx(const SceneObject& obj, id<MTLTexture> tex,
-                                                    ImageObjectRenderCursor& cur) {
-    auto& textEffectPingTexA = cur.textEffectPingTexA;
-    if (tex == textEffectPingTexA) return "_rt_textEffectPing_" + std::to_string(obj.id) + "_a";
-    return "_rt_textEffectPing_" + std::to_string(obj.id) + "_b";
-}
-// Lazily allocate the distort ping-pong RT pair. Hoisted verbatim from the
-// renderImageObjectImpl [&] lambda; distort ping handles now live on the cursor.
-bool SceneRenderer::ensureDistortPingTargetsCtx(RenderFrameContext& ctx,
-                                                ImageObjectRenderCursor& cur,
-                                                float distortionScaleX,
-                                                float distortionScaleY,
-                                                int objW, int objH,
-                                                const std::string& distortPingA,
-                                                const std::string& distortPingB,
-                                                bool resolutionPolicyRequested,
-                                                bool maskedObject) {
-    auto& distortTexA = cur.distortTexA;
-    auto& distortTexB = cur.distortTexB;
-    auto& nextDistortPing = cur.nextDistortPing;
-    if (distortionScaleX >= 0.999f && distortionScaleY >= 0.999f) return false;
-    if (distortTexA && distortTexB) return true;
-    const int distortW = std::max(1, (int)std::ceil((float)objW * distortionScaleX));
-    const int distortH = std::max(1, (int)std::ceil((float)objH * distortionScaleY));
-    const RenderTargetExtent extent{
-        .physical = {distortW, distortH},
-        .logical = {objW, objH},
-        .domain = RenderResolutionDomain::ObjectInternal,
-        .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-        .resolutionEpoch = ctx.resolution.epoch,
-    };
-    m_rts.configureExtent(distortPingA, extent);
-    m_rts.configureExtent(distortPingB, extent);
-    distortTexA = m_rts.getTexture(distortPingA);
-    distortTexB = m_rts.getTexture(distortPingB);
-    nextDistortPing = distortTexA;
-    if (resolutionPolicyRequested && distortTexA && distortTexB) {
-        ctx.frameStats.objectInternalRtPairs++;
-        ctx.frameStats.objectInternalRtSides += 2;
-        ctx.frameStats.objectInternalLogicalPixels +=
-            (long long)objW * (long long)objH * 2;
-        ctx.frameStats.objectInternalPhysicalPixels +=
-            (long long)distortW * (long long)distortH * 2;
-        if (distortW < objW || distortH < objH) {
-            ctx.frameStats.objectInternalRtScaledPairs++;
-            ctx.frameStats.objectInternalRtScaledSides += 2;
-        }
-        if (maskedObject) {
-            ctx.frameStats.objectInternalRtMaskedPairs++;
-            ctx.frameStats.objectInternalRtMaskedSides += 2;
-        }
-    }
-    return distortTexA && distortTexB;
-}
 
 // Resolve a localized effect-target name through the per-object alias map.
 // Hoisted verbatim from the renderImageObjectImpl [&] lambda (captured the map).
@@ -4104,1624 +731,9 @@ void SceneRenderer::traceEffectPassCtx(const SceneObject& obj, bool effectPassTr
              extra.empty() ? std::string() : (" " + extra));
 }
 
-// Shader-motion local-RT helpers. Hoisted from the renderImageObjectImpl [&]
-// lambdas; captured bools become params, frameStats/assets re-alias from ctx.
-id<MTLTexture> SceneRenderer::localMotionTextureForColorTargetCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, bool localShaderMotionRtEnabled,
-    bool composeLocalShaderMotionEnabled, const std::string& colorRtName,
-    id<MTLTexture> colorTarget) {
-    auto& frameStats = ctx.frameStats;
-    frameStats.shaderMotionLocalMotionRtRequests++;
-    if (!localShaderMotionRtEnabled || colorRtName.empty() || !colorTarget) {
-        return nil;
-    }
-    if (colorTarget.sampleCount != 1) return nil;
-    const std::string motionName = "_rt_shaderMotion_" + colorRtName;
-    id<MTLTexture> motionTexture =
-        ensureShaderMotionLocalTexture(m_device,
-                                       m_shaderMotionLocalTextures,
-                                       motionName,
-                                       colorTarget.width,
-                                       colorTarget.height);
-    if (motionTexture && envFlag("SCENE_SHADER_MOTION_TRACE", false)) {
-        static std::unordered_set<std::string> s_loggedLocalMotionRT;
-        const std::string key =
-            std::to_string(obj.id) + ":" +
-            (composeLocalShaderMotionEnabled ? "compose:" : "temporal:") +
-            motionName + ":" +
-            std::to_string((int)motionTexture.width) + "x" +
-            std::to_string((int)motionTexture.height);
-        if (s_loggedLocalMotionRT.insert(key).second) {
-            sLog.out("[WE-Motion] local_motion_rt obj=", obj.id,
-                     " name=", obj.name,
-                     " target=", composeLocalShaderMotionEnabled ? "compose" : "temporal",
-                     " rt=", motionName,
-                     " size=", (int)motionTexture.width, "x", (int)motionTexture.height);
-        }
-    }
-    if (motionTexture) {
-        frameStats.shaderMotionLocalMotionRtUses++;
-    }
-    return motionTexture;
-}
-id<MTLTexture> SceneRenderer::localMotionCoverageTextureForColorTargetCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, bool localShaderMotionRtEnabled,
-    bool composeLocalShaderMotionEnabled, bool temporalCoverageRtDisabled,
-    const std::string& colorRtName, id<MTLTexture> colorTarget) {
-    auto& frameStats = ctx.frameStats;
-    frameStats.shaderMotionLocalCoverageRtRequests++;
-    if (temporalCoverageRtDisabled) return nil;
-    if (!localShaderMotionRtEnabled || colorRtName.empty() || !colorTarget) {
-        return nil;
-    }
-    if (colorTarget.sampleCount != 1) return nil;
-    const std::string coverageName = "_rt_shaderMotionCoverage_" + colorRtName;
-    id<MTLTexture> coverageTexture =
-        ensureShaderMotionCoverageTexture(m_device,
-                                          m_shaderMotionLocalTextures,
-                                          coverageName,
-                                          colorTarget.width,
-                                          colorTarget.height);
-    if (coverageTexture && envFlag("SCENE_SHADER_MOTION_TRACE", false)) {
-        static std::unordered_set<std::string> s_loggedLocalMotionCoverageRT;
-        const std::string key =
-            std::to_string(obj.id) + ":" +
-            (composeLocalShaderMotionEnabled ? "compose:" : "temporal:") +
-            coverageName + ":" +
-            std::to_string((int)coverageTexture.width) + "x" +
-            std::to_string((int)coverageTexture.height);
-        if (s_loggedLocalMotionCoverageRT.insert(key).second) {
-            sLog.out("[WE-Motion] local_motion_coverage_rt obj=", obj.id,
-                     " name=", obj.name,
-                     " target=", composeLocalShaderMotionEnabled ? "compose" : "temporal",
-                     " rt=", coverageName,
-                     " size=", (int)coverageTexture.width, "x", (int)coverageTexture.height);
-        }
-    }
-    if (coverageTexture) {
-        frameStats.shaderMotionLocalCoverageRtUses++;
-    }
-    return coverageTexture;
-}
-const Metal::WEPipeline* SceneRenderer::preflightMotionPipelineCtx(
-    RenderFrameContext& ctx, bool localShaderMotionRtEnabled, bool temporalCoverageRtDisabled,
-    const std::string& shaderName, const std::map<std::string, int>& preflightCombos,
-    id<MTLTexture> colorTarget, uint8_t blendMode, std::optional<MTLColorWriteMask> writeMask,
-    int8_t framebufferFetchTexSlot, uint8_t sampleCount, bool requestCoverage,
-    const char* stage, bool requireCoverage) {
-    auto& assets = *ctx.assets;
-    auto& frameStats = ctx.frameStats;
-    if (!localShaderMotionRtEnabled || !m_we || shaderName.empty() || !colorTarget) {
-        return nullptr;
-    }
-    if (colorTarget.sampleCount != 1 || sampleCount != 1) return nullptr;
-    frameStats.shaderMotionPreflights++;
-    const Metal::WEPipeline* motionPreflight =
-        m_we->get(shaderName,
-                  preflightCombos,
-                  assets,
-                  colorTarget.pixelFormat,
-                  blendMode,
-                  writeMask,
-                  framebufferFetchTexSlot,
-                  sampleCount,
-                  true,
-                  false);
-    const bool coverageRequested = requestCoverage && !temporalCoverageRtDisabled;
-    if (motionPreflight &&
-        motionPreflight->ok &&
-        motionPreflight->pso &&
-        motionPreflight->writesMotionOutput &&
-        (motionPreflight->motionOutputPrefersReactiveMask || requireCoverage) &&
-        coverageRequested) {
-        const Metal::WEPipeline* coveragePreflight =
-            m_we->get(shaderName,
-                      preflightCombos,
-                      assets,
-                      colorTarget.pixelFormat,
-                      blendMode,
-                      writeMask,
-                      framebufferFetchTexSlot,
-                      sampleCount,
-                      true,
-                      true);
-        if (coveragePreflight &&
-            coveragePreflight->ok &&
-            coveragePreflight->pso &&
-            coveragePreflight->writesMotionOutput) {
-            motionPreflight = coveragePreflight;
-        }
-    }
-    if (motionPreflight &&
-        motionPreflight->ok &&
-        motionPreflight->pso &&
-        motionPreflight->writesMotionOutput &&
-        (!requireCoverage || motionPreflight->writesMotionCoverageOutput)) {
-        frameStats.shaderMotionPreflightHits++;
-        return motionPreflight;
-    }
-    if (requireCoverage && motionPreflight && motionPreflight->ok &&
-        motionPreflight->pso && motionPreflight->writesMotionOutput &&
-        !motionPreflight->writesMotionCoverageOutput) {
-        ctx.shaderMotionUnsupportedTemporalThisFrame = true;
-        frameStats.shaderMotionUnsupportedResets++;
-        const std::string logKey = shaderName + ":coverage:" + (stage ? stage : "");
-        static std::unordered_set<std::string> s_loggedMissingMotionCoverage;
-        if (envFlag("SCENE_SHADER_MOTION_TRACE", false) &&
-            s_loggedMissingMotionCoverage.insert(logKey).second) {
-            sLog.out("[WE-Motion] temporal_reset_unsupported shader=", shaderName,
-                     " stage=", stage ? stage : "unknown",
-                     " reason=missing_geometry_coverage");
-        }
-        return nullptr;
-    }
-    if (motionPreflight && motionPreflight->ok &&
-        motionPreflight->temporalUnsafeWithoutMotion) {
-        ctx.shaderMotionUnsupportedTemporalThisFrame = true;
-        frameStats.shaderMotionUnsupportedResets++;
-        static std::unordered_set<std::string> s_loggedTemporalUnsafeMotion;
-        const std::string logKey = shaderName + ":" + (stage ? stage : "");
-        if (envFlag("SCENE_SHADER_MOTION_TRACE", false) &&
-            s_loggedTemporalUnsafeMotion.insert(logKey).second) {
-            sLog.out("[WE-Motion] temporal_reset_unsupported shader=", shaderName,
-                     " stage=", stage ? stage : "unknown");
-        }
-    }
-    return nullptr;
-}
 
-// Does a later main effect pass write non-reactive shader motion? Hoisted verbatim
-// from the renderImageObjectImpl [&] lambda (captured obj + deferredFinalSceneEffectIndex).
-bool SceneRenderer::nextMainEffectPassWritesNonReactiveMotionCtx(
-    const SceneObject& obj, const std::optional<size_t>& deferredFinalSceneEffectIndex,
-    size_t effectPassIndex) {
-    for (size_t i = effectPassIndex + 1; i < obj.effectPasses.size(); ++i) {
-        if (deferredFinalSceneEffectIndex.has_value() &&
-            i == *deferredFinalSceneEffectIndex) {
-            return false;
-        }
-        const ScenePass& laterPass = obj.effectPasses[i];
-        if (!scenePassEffectVisible(laterPass)) continue;
-        if (laterPass.type == PassType::Swap) return false;
-        if (laterPass.target.has_value() || laterPass.source.has_value()) return false;
-        return passLikelyWritesNonReactiveShaderMotion(laterPass, obj.perspective);
-    }
-    return false;
-}
 
-// Shine-effect viewport-guard geometry cluster. Hoisted from the
-// renderImageObjectImpl [&] lambdas; inter-lambda calls become direct *Ctx calls.
-float SceneRenderer::shineGaussianRadiusPxCtx(const ScenePass& pass) {
-    const int kernel = passComboValue(pass, "KERNEL", 0);
-    const float kernelRadius =
-        (kernel == 1) ? 3.0f :
-        (kernel == 2) ? 1.0f :
-                        5.2062902f;
-    const glm::vec2 scale = readPassVec2Constant(pass, "scale", glm::vec2(1.0f));
-    return kernelRadius * std::max(std::abs(scale.x), std::abs(scale.y));
-}
-float SceneRenderer::shineRayLengthForPassChainCtx(const SceneObject& obj, const ScenePass& pass) {
-    float rayLength = readPassFloatConstant(pass, "raylength", -1.0f);
-    if (rayLength >= 0.0f) {
-        return std::clamp(rayLength, 0.0f, 1.0f);
-    }
-    for (const auto& chainPass : obj.effectPasses) {
-        if (!scenePassEffectVisible(chainPass)) continue;
-        if (chainPass.shaderName != "effects/shine_cast") {
-            continue;
-        }
-        rayLength = readPassFloatConstant(chainPass, "raylength", -1.0f);
-        if (rayLength >= 0.0f) {
-            return std::clamp(rayLength, 0.0f, 1.0f);
-        }
-    }
-    return 0.1f;
-}
-float SceneRenderer::shineRayRadiusPxCtx(const SceneObject& obj, const ScenePass& pass, id<MTLTexture> dstRef) {
-    if (!dstRef) return 0.0f;
-    const float rayLength = shineRayLengthForPassChainCtx(obj, pass);
-    // shine_cast builds a 0.5-length direction in isotropic pixel space.
-    // After the shader's aspect correction, max source dependency is
-    // approximately 0.5 * textureWidth * rayLength pixels.
-    return 0.5f * (float)dstRef.width * rayLength;
-}
-std::optional<float> SceneRenderer::shineViewportEffectGuardForPassCtx(
-    const SceneObject& obj, const ScenePass& pass, id<MTLTexture> dstRef) {
-    static const bool kViewportShineScissor =
-        envFlag("SCENE_VIEWPORT_SHINE_SCISSOR", true);
-    if (!kViewportShineScissor || !dstRef) {
-        return std::nullopt;
-    }
-    constexpr float kShineEdgePadPx = 16.0f;
 
-    if (pass.shaderName == "effects/shine_downsample2") {
-        const float rayGuard = shineRayRadiusPxCtx(obj, pass, dstRef);
-        const float blurGuard = shineGaussianRadiusPxCtx(pass);
-        return rayGuard + (2.0f * blurGuard) + kShineEdgePadPx;
-    }
-    if (pass.shaderName == "effects/shine_cast") {
-        const float rayGuard = shineRayRadiusPxCtx(obj, pass, dstRef);
-        const float blurGuard = shineGaussianRadiusPxCtx(pass);
-        return rayGuard + (2.0f * blurGuard) + kShineEdgePadPx;
-    }
-    if (pass.shaderName == "effects/shine_gaussian") {
-        const float rayGuard = shineRayRadiusPxCtx(obj, pass, dstRef);
-        const float blurGuard = shineGaussianRadiusPxCtx(pass);
-        return passComboEnabled(pass, "VERTICAL")
-            ? (rayGuard + kShineEdgePadPx)
-            : (rayGuard + blurGuard + kShineEdgePadPx);
-    }
-    return std::nullopt;
-}
-
-// Stable RT name for an object's resolution-aligned mask. Hoisted verbatim from
-// the renderImageObjectImpl [&] lambda (captured geometry → params).
-std::string SceneRenderer::alignedMaskNameForObjectCtx(
-    const std::string& maskName, id<MTLTexture> dstRef, bool usesSubrectCanvas,
-    const glm::vec2& croppedSize, const glm::vec2& visibleOffsetInLogical,
-    const glm::vec2& effectGuardPadPx) {
-    const size_t hash = std::hash<std::string>{}(maskName);
-    std::string base = std::string("_rt_alignedMask_") + std::to_string(hash) + "_" +
-                       std::to_string((int)dstRef.width) + "x" + std::to_string((int)dstRef.height);
-    if (usesSubrectCanvas) {
-        base += std::string("_sub_") +
-                std::to_string((int)std::lround(visibleOffsetInLogical.x + effectGuardPadPx.x)) + "x" +
-                std::to_string((int)std::lround(visibleOffsetInLogical.y + effectGuardPadPx.y)) + "_" +
-                std::to_string((int)std::lround(croppedSize.x)) + "x" +
-                std::to_string((int)std::lround(croppedSize.y)) + "_pad_" +
-                std::to_string((int)std::lround(effectGuardPadPx.x)) + "x" +
-                std::to_string((int)std::lround(effectGuardPadPx.y));
-    }
-    return base;
-}
-
-// Effect-mask debug overlay (env-gated SCENE_DEBUG_EFFECT_MASK_GREEN; behavior-
-// neutral). Hoisted from the renderImageObjectImpl [&] lambda; samplerComboSlot
-// becomes a direct samplerComboSlotCtx call.
-void SceneRenderer::drawEffectMaskDebugOverlayCtx(
-    RenderFrameContext& ctx, bool debugEffectMaskGreen, id<MTLTexture> dstRef,
-    const ScenePass& pass, const std::array<id<MTLTexture>, 16>& slots,
-    const std::map<std::string, int>* combos, std::optional<MTLScissorRect> scissor) {
-    auto& cmd = ctx.cmd;
-    const float timeSeconds = ctx.timeSeconds;
-    if (!debugEffectMaskGreen || !dstRef) return;
-
-    const int maskSlot = samplerComboSlotCtx(ctx, pass.shaderName, "MASK", -1);
-    if (maskSlot < 0 || maskSlot >= 16) return;
-
-    if (combos) {
-        if (auto it = combos->find("MASK"); it != combos->end() && it->second == 0) {
-            return;
-        }
-    }
-
-    id<MTLTexture> maskTex = slots[maskSlot];
-    if (!maskTex || maskTex == m_textures.blackTexture()) return;
-
-    std::array<id<MTLTexture>, 16> debugSlots = slots;
-    debugSlots[0] = nil;
-    debugSlots[1] = maskTex;
-    const FragmentUniforms du{timeSeconds, vector_float2{(float)dstRef.width, (float)dstRef.height}, sceneMaskFlipYDefaultOn(),
-                              vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-    drawFullscreen(cmd, dstRef, debugSlots, Metal::ShaderKind::DebugMaskGreen, 0,
-                   Metal::BlendMode::Translucent, du, scissor,
-                   true, false, std::nullopt, "effectMaskDebug",
-                   &ctx.encoderBoundaryStats, StandaloneEncoderSource::Debug);
-}
-
-// Mask-scissor cluster (subrect-canvas effect placement). Hoisted from the
-// renderImageObjectImpl [&] lambdas; inter-lambda calls become direct *Ctx calls
-// and the captured geometry + static env flags become explicit params.
-glm::vec2 SceneRenderer::authoredTargetSizeForDstCtx(id<MTLTexture> dstRef) {
-    if (!dstRef) return glm::vec2(0.0f);
-    if (auto authored = m_rts.authoredSizeFor(dstRef)) {
-        return glm::vec2((float)authored->first, (float)authored->second);
-    }
-    return glm::vec2((float)dstRef.width, (float)dstRef.height);
-}
-bool SceneRenderer::dstUsesSubrectMaskPlacementCtx(id<MTLTexture> dstRef, bool usesSubrectCanvas,
-                                                   const glm::vec2& effectCanvasSize) {
-    const glm::vec2 authoredSize = authoredTargetSizeForDstCtx(dstRef);
-    return usesSubrectCanvas &&
-           dstRef &&
-           std::abs(authoredSize.x - effectCanvasSize.x) < 2.0f &&
-           std::abs(authoredSize.y - effectCanvasSize.y) < 2.0f;
-}
-std::optional<MTLScissorRect> SceneRenderer::subrectEffectScissorForDstCtx(
-    id<MTLTexture> dstRef, bool kSubrectEffectScissor, bool usesSubrectCanvas,
-    const glm::vec2& croppedSize, const glm::vec2& effectCanvasSize,
-    const glm::vec2& visibleOffsetInLogical, const glm::vec2& effectGuardPadPx,
-    float kSubrectEffectScissorPadPx) {
-    if (!kSubrectEffectScissor ||
-        !dstUsesSubrectMaskPlacementCtx(dstRef, usesSubrectCanvas, effectCanvasSize) ||
-        croppedSize.x <= 0.0f ||
-        croppedSize.y <= 0.0f) {
-        return std::nullopt;
-    }
-
-    const double dstW = (double)dstRef.width;
-    const double dstH = (double)dstRef.height;
-    const glm::vec2 authoredSize = authoredTargetSizeForDstCtx(dstRef);
-    const double authoredW = std::max(1.0, (double)authoredSize.x);
-    const double authoredH = std::max(1.0, (double)authoredSize.y);
-    const double sx = dstW / authoredW;
-    const double sy = dstH / authoredH;
-    const double pad = (double)kSubrectEffectScissorPadPx;
-    const double left = ((double)(visibleOffsetInLogical.x + effectGuardPadPx.x) - pad) * sx;
-    const double top = ((double)(visibleOffsetInLogical.y + effectGuardPadPx.y) - pad) * sy;
-    const double right = ((double)(visibleOffsetInLogical.x + effectGuardPadPx.x + croppedSize.x) + pad) * sx;
-    const double bottom = ((double)(visibleOffsetInLogical.y + effectGuardPadPx.y + croppedSize.y) + pad) * sy;
-    const auto clampDouble = [](double v, double lo, double hi) {
-        return std::max(lo, std::min(v, hi));
-    };
-
-    const NSUInteger x0 = (NSUInteger)clampDouble(std::floor(left), 0.0, dstW);
-    const NSUInteger y0 = (NSUInteger)clampDouble(std::floor(top), 0.0, dstH);
-    const NSUInteger x1 = (NSUInteger)clampDouble(std::ceil(right), 0.0, dstW);
-    const NSUInteger y1 = (NSUInteger)clampDouble(std::ceil(bottom), 0.0, dstH);
-    if (x1 <= x0 || y1 <= y0) return std::nullopt;
-    if (x0 == 0 && y0 == 0 && x1 == dstRef.width && y1 == dstRef.height) {
-        return std::nullopt;
-    }
-    return MTLScissorRect{x0, y0, x1 - x0, y1 - y0};
-}
-void SceneRenderer::applyMaskScissorForBindingCtx(
-    const std::string& maskName, id<MTLTexture> fileMask, id<MTLTexture> boundMask,
-    id<MTLTexture> dstRef, std::optional<MTLScissorRect>& outScissor,
-    bool enableMaskScissor, bool usesSubrectCanvas, const glm::vec2& effectCanvasSize) {
-    static std::unordered_set<std::string> s_loggedScissors;
-    if (!enableMaskScissor || !dstRef || !fileMask || !boundMask || outScissor.has_value()) return;
-    if (boundMask != fileMask && dstUsesSubrectMaskPlacementCtx(dstRef, usesSubrectCanvas, effectCanvasSize)) return;
-
-    if (auto bb = m_textures.maskBounds(maskName)) {
-        outScissor = scissorFromMaskBounds(*bb, dstRef);
-        const std::string logKey =
-            maskName + "@" + std::to_string((int)dstRef.width) + "x" + std::to_string((int)dstRef.height);
-        if (outScissor.has_value() && s_loggedScissors.insert(logKey).second) {
-            sLog.out("[INFO] mask scissor enabled name=", maskName,
-                     " mask=", bb->texWidth, "x", bb->texHeight,
-                     " bbox=", bb->minX, ",", bb->minY, "-", bb->maxX, ",", bb->maxY,
-                     " scissor=", outScissor->x, ",", outScissor->y, " ", outScissor->width, "x", outScissor->height,
-                     " aligned=", (boundMask != fileMask) ? 1 : 0);
-        }
-    }
-}
-
-// Per-dst viewport effect-scissor guard (scales the base guard by the dst's
-// resolution ratio). Hoisted verbatim from the renderImageObjectImpl [&] lambda.
-float SceneRenderer::viewportEffectGuardForDstCtx(RenderFrameContext& ctx, id<MTLTexture> dstRef) {
-    const auto& compSize = ctx.compSize;
-    if (!dstRef || compSize.x <= 0.0f || compSize.y <= 0.0f) {
-        return ctx.viewportEffectScissorGuardPx;
-    }
-    const float sx = (float)dstRef.width / compSize.x;
-    const float sy = (float)dstRef.height / compSize.y;
-    const float scale = std::clamp(std::max(sx, sy), 0.01f, 1.0f);
-    return ctx.viewportEffectScissorGuardPx * scale;
-}
-
-// Base RT-scale lookup for an effect target name. Hoisted verbatim from the
-// renderImageObjectImpl [&] lambda (captured only `scene`).
-float SceneRenderer::effectTargetBaseScaleForNameCtx(RenderFrameContext& ctx, const std::string& name) {
-    auto& scene = *ctx.scene;
-    if (auto spec = scene.rts.getSpec(name)) {
-        return std::clamp(spec->scale, 0.01f, 1.0f);
-    }
-    if (name == "_rt_4FrameBuffer") return 0.25f;
-    if (name == "_rt_8FrameBuffer" || name == "_rt_Bloom") return 0.125f;
-    return 1.0f;
-}
-
-// Resolution-aligned mask RT for an effect/material mask binding (renders the
-// file mask into a dst-sized RT, with subrect-canvas placement when needed).
-// Hoisted verbatim from the renderImageObjectImpl [&] lambda: ctx state + the
-// effectEnc* cursor + the 3 thin wrappers it calls are re-established at the top.
-id<MTLTexture> SceneRenderer::alignedMaskTextureForObjectCtx(
-    RenderFrameContext& ctx, ImageObjectRenderCursor& cur,
-    std::unordered_set<std::string>& generatedAlignedMasks,
-    bool usesSubrectCanvas, const glm::vec2& croppedSize, const glm::vec2& effectCanvasSize,
-    const glm::vec2& visibleOffsetInLogical, const glm::vec2& effectGuardPadPx,
-    const std::string& maskName, id<MTLTexture> fileMask, id<MTLTexture> dstRef,
-    std::string* outAlignedName) {
-    auto& scene = *ctx.scene;
-    auto& cmd = ctx.cmd;
-    auto& assets = *ctx.assets;
-    const float timeSeconds = ctx.timeSeconds;
-    auto& effectEnc = cur.effectEnc;
-    auto& effectEncDst = cur.effectEncDst;
-    auto& effectEncMotionDst = cur.effectEncMotionDst;
-    auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
-    auto& effectBindings = cur.effectBindings;
-    auto endEffectEncoder = [&](EncoderBreakReason reason) {
-        if (!effectEnc) return;
-        [effectEnc endEncoding];
-        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
-    };
-    auto endSceneEncoder = [&]() {
-        endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
-    };
-    auto buildSamplerSlots = [&](const std::array<std::string, 16>& names) {
-        return buildSamplerSlotsCtx(names);
-    };
-    auto alignedMaskNameForObject = [&](const std::string& maskName, id<MTLTexture> dstRef) {
-        return alignedMaskNameForObjectCtx(maskName, dstRef, usesSubrectCanvas, croppedSize,
-                                           visibleOffsetInLogical, effectGuardPadPx);
-    };
-        if (!m_we || !fileMask || !dstRef) return fileMask;
-        if (fileMask.width == dstRef.width && fileMask.height == dstRef.height) return fileMask;
-
-        const std::string rtName = alignedMaskNameForObject(maskName, dstRef);
-        if (outAlignedName) {
-            *outAlignedName = rtName;
-        }
-        const bool readyAlignedMask = m_readyAlignedMasks.contains(rtName);
-        if (!readyAlignedMask) {
-            ::SceneRuntime::RenderTargetRegistry::RenderTargetSpec maskSpec;
-            // Select from the parsed container format, never from the asset
-            // name.  Aligned masks preserve exactly the channels consumed by
-            // the downstream shader: scalar R8 masks remain R8, while RG88
-            // flow/direction maps retain both channels.
-            static const bool kNarrowAlignedMaskRT = envFlag("SCENE_NARROW_ALIGNED_MASK_RT", true);
-            if (kNarrowAlignedMaskRT) {
-                if (const auto format = m_textures.texFormat(maskName)) {
-                    if (*format == WallpaperEngine::Data::Assets::TextureFormat_R8) {
-                        maskSpec.pixelFormat = ::SceneRuntime::RenderTargetPixelFormat::R8Unorm;
-                    } else if (*format == WallpaperEngine::Data::Assets::TextureFormat_RG88) {
-                        maskSpec.pixelFormat = ::SceneRuntime::RenderTargetPixelFormat::RG8Unorm;
-                    }
-                }
-            }
-            maskSpec.lifetimeClass = ::SceneRuntime::RenderTargetLifetimeClass::Scene;
-            maskSpec.clearSemantics = ::SceneRuntime::RenderTargetClearSemantics::ClearTransparent;
-            scene.rts.create(rtName, maskSpec);
-            int logicalW = (int)dstRef.width;
-            int logicalH = (int)dstRef.height;
-            if (const auto authored = m_rts.authoredSizeFor(dstRef)) {
-                logicalW = std::max(1, authored->first);
-                logicalH = std::max(1, authored->second);
-            }
-            m_rts.configureExtent(
-                rtName,
-                RenderTargetExtent{
-                    .physical = {(int)dstRef.width, (int)dstRef.height},
-                    .logical = {logicalW, logicalH},
-                    .domain = RenderResolutionDomain::MaskCoverage,
-                    .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                    .resolutionEpoch = ctx.resolution.epoch,
-                });
-        }
-        id<MTLTexture> alignedMask = m_rts.getTexture(rtName);
-        if (!alignedMask) return fileMask;
-
-        if (!readyAlignedMask && !generatedAlignedMasks.contains(rtName)) {
-            if (effectEnc) {
-                endEffectEncoder(EncoderBreakReason::MaskBoundary);
-	                effectEnc = nil;
-	                effectEncDst = nil;
-	                effectEncMotionDst = nil;
-	                effectEncMotionCoverageDst = nil;
-	                effectBindings.reset();
-            }
-            // Also end sceneEnc — Phase 3b may leave it open.
-            endSceneEncoder();
-
-            ScenePass copyPass;
-            copyPass.shaderName = "genericimage2";
-            copyPass.type = PassType::Material;
-            copyPass.blending = WallpaperEngine::Data::Model::BlendingMode_Normal;
-
-            std::array<id<MTLTexture>, 16> maskSlots = {fileMask, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-            std::array<std::string, 16> maskNames = {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""};
-            maskNames[0] = maskName;
-            const auto samplers = buildSamplerSlots(maskNames);
-            const std::map<std::string, int> combos;
-            const glm::vec4 neutralColor4(1.0f, 1.0f, 1.0f, 1.0f);
-
-            // The source mask may have power-of-2 padding (textureWidth > width).
-            // Compute the UV range that covers only the real content.
-            float uvMaxU = 1.0f, uvMaxV = 1.0f;
-            if (auto tr = m_textures.texResolution(maskName)) {
-                if (tr->texWidth > 0.0f)  uvMaxU = std::min(1.0f, tr->realWidth / tr->texWidth);
-                if (tr->texHeight > 0.0f) uvMaxV = std::min(1.0f, tr->realHeight / tr->texHeight);
-            }
-
-            // Build custom vertices that:
-            // (a) sample only the real content area of the source (UV 0..uvMax)
-            // (b) for autosize+cropoffset/guarded objects, place into the content subrect
-            //     with neutral clear for the surrounding padding
-            std::array<WEQuadVertex, 6> copyVerts;
-            // Detect whether dstRef is a subrect-canvas-sized per-object RT
-            // (autosize/guard placement) or an objSize/content-sized RT
-            // (e.g. the puppet albedo RT).  The subrect placement is only
-            // correct when the mask is being placed within that canvas.
-            const bool dstIsSubrectCanvas =
-                usesSubrectCanvas &&
-                std::abs((float)dstRef.width - effectCanvasSize.x) < 2.0f &&
-                std::abs((float)dstRef.height - effectCanvasSize.y) < 2.0f;
-            if (dstIsSubrectCanvas) {
-                const float safeW = std::max(effectCanvasSize.x, 1.0f);
-                const float safeH = std::max(effectCanvasSize.y, 1.0f);
-                const float leftPx = visibleOffsetInLogical.x + effectGuardPadPx.x;
-                const float topPx = visibleOffsetInLogical.y + effectGuardPadPx.y;
-                const float rightPx = leftPx + croppedSize.x;
-                const float bottomPx = topPx + croppedSize.y;
-                const float cl = -1.0f + (2.0f * leftPx / safeW);
-                const float cr = -1.0f + (2.0f * rightPx / safeW);
-                const float ct = 1.0f - (2.0f * topPx / safeH);
-                const float cb = 1.0f - (2.0f * bottomPx / safeH);
-                copyVerts = {
-                    makeWEQuadVertex(glm::vec3(cl, ct, 0.0f), 0.0f, 0.0f),
-                    makeWEQuadVertex(glm::vec3(cl, cb, 0.0f), 0.0f, uvMaxV),
-                    makeWEQuadVertex(glm::vec3(cr, ct, 0.0f), uvMaxU, 0.0f),
-                    makeWEQuadVertex(glm::vec3(cr, ct, 0.0f), uvMaxU, 0.0f),
-                    makeWEQuadVertex(glm::vec3(cl, cb, 0.0f), 0.0f, uvMaxV),
-                    makeWEQuadVertex(glm::vec3(cr, cb, 0.0f), uvMaxU, uvMaxV),
-                };
-            } else {
-                copyVerts = {
-                    makeWEQuadVertex(glm::vec3(-1.0f,  1.0f, 0.0f), 0.0f, 0.0f),
-                    makeWEQuadVertex(glm::vec3(-1.0f, -1.0f, 0.0f), 0.0f, uvMaxV),
-                    makeWEQuadVertex(glm::vec3( 1.0f,  1.0f, 0.0f), uvMaxU, 0.0f),
-                    makeWEQuadVertex(glm::vec3( 1.0f,  1.0f, 0.0f), uvMaxU, 0.0f),
-                    makeWEQuadVertex(glm::vec3(-1.0f, -1.0f, 0.0f), 0.0f, uvMaxV),
-                    makeWEQuadVertex(glm::vec3( 1.0f, -1.0f, 0.0f), uvMaxU, uvMaxV),
-                };
-            }
-            const std::optional<MTLClearColor> maskClearColor =
-                dstIsSubrectCanvas
-                    ? std::optional<MTLClearColor>(MTLClearColorMake(0.498, 0.498, 0.498, 0.0))
-                    : std::nullopt;
-            const bool didAlignMask = drawWEFullscreen(cmd, assets, scene, copyPass, alignedMask, maskSlots, &maskNames, samplers, combos,
-                                                       std::optional<uint8_t>((uint8_t)WallpaperEngine::Data::Model::BlendingMode_Normal),
-                                                       1.0f, neutralColor4,
-                                                       std::nullopt, std::nullopt, std::nullopt, std::nullopt,
-                                                       std::nullopt, std::nullopt,
-                                                       WEQuadSpace::Copy, copyVerts, false, true, timeSeconds,
-                                                       &ctx.encoderBoundaryStats, StandaloneEncoderSource::Mask,
-                                                       maskClearColor, std::nullopt);
-            if (!didAlignMask) {
-                return fileMask;
-            }
-            generatedAlignedMasks.insert(rtName);
-            m_readyAlignedMasks.insert(rtName);
-        }
-
-        return m_readyAlignedMasks.contains(rtName) ? alignedMask : fileMask;
-}
-
-void SceneRenderer::renderPuppetAlbedoRouteCtx(RenderFrameContext& ctx, const SceneObject& obj,
-                                               ImageObjectRenderCursor& cur,
-                                               PuppetRenderState& pstate,
-                                               bool usePuppetFinalSkinning,
-                                               const glm::vec2& objSize,
-                                               const glm::vec2& puppetAlbedoPad,
-                                               const std::string& baseTextureName) {
-    // Per-object render-state aliases (cursor + puppet field-groups).
-    auto& current = cur.current;
-    auto& currentRtName = cur.currentRtName;
-    auto& baseTexture = pstate.baseTexture;
-    auto& puppetAlbedoMotionRT = pstate.puppetAlbedoMotionRT;
-    auto& puppetAlbedoRendered = pstate.puppetAlbedoRendered;
-    auto& puppetSkinning = pstate.puppetSkinning;
-
-    // Re-aliased frame-context state used by the moved body.
-    auto& scene = *ctx.scene;
-    auto& assets = *ctx.assets;
-    auto& cmd = ctx.cmd;
-    auto& frameStats = ctx.frameStats;
-    auto& writtenRTs = ctx.writtenRTs;
-    auto& pendingColorBlendBatch = ctx.pendingColorBlendBatch;
-    const auto& nearZ = ctx.nearZ;
-    const auto& farZ = ctx.farZ;
-    const float timeSeconds = ctx.timeSeconds;
-    const bool signpostProfile = Metal::signpostProfileEnabled();
-
-    // Thin wrapper lambdas the moved body calls (mirror renderImageObjectImpl).
-    auto endSceneEncoder = [&]() {
-        endSceneEncoderCtx(ctx, EncoderBreakReason::SubsystemBoundary);
-    };
-    auto flushPendingColorBlendBatch = [&]() { flushPendingColorBlendBatchCtx(ctx); };
-    auto buildSamplerSlots = [&](const std::array<std::string, 16>& names) {
-        return buildSamplerSlotsCtx(names);
-    };
-    auto applyPuppetCombos = [&](std::map<std::string, int>& combos) {
-        applyPuppetCombosCtx(puppetSkinning, combos);
-    };
-
-    if (puppetSkinning.has_value() && !usePuppetFinalSkinning && m_we && baseTexture) {
-        Metal::OptionalSignpostScope spPuppetAlbedo(signpostProfile, "image.puppet_albedo");
-        // End any active scene encoder before creating the albedo RT encoder.
-        if (!pendingColorBlendBatch.empty()) flushPendingColorBlendBatch();
-        endSceneEncoder();
-
-        const std::string albedoRtName = "_rt_imageLayerAlbedo_" + std::to_string(obj.id);
-
-        // The raw animation extent can be unreliable when the .mdl stores
-        // keyframes in a different coord space than the bone rest (observed:
-        // fantasy SHIP reads ~1876 px, far exceeding the 87x78 texture).  The
-        // shared helper clamps the pad to half the source extent and mirrors
-        // the same basis into the final display quad above.
-        const glm::vec2 puppetPad = puppetAlbedoPad;
-        const int albedoW = std::max(1, (int)std::lround(objSize.x + 2.0f * puppetPad.x));
-        const int albedoH = std::max(1, (int)std::lround(objSize.y + 2.0f * puppetPad.y));
-        const float halfW = objSize.x * 0.5f + puppetPad.x;
-        const float halfH = objSize.y * 0.5f + puppetPad.y;
-        const PixelExtent albedoPhysical =
-            forceScaledEffectExtent(ctx.resolution, albedoW, albedoH);
-        scene.rts.create(albedoRtName);
-        m_rts.configureExtent(
-            albedoRtName,
-            RenderTargetExtent{
-                .physical = albedoPhysical,
-                .logical = {albedoW, albedoH},
-                .domain = (albedoPhysical.width < albedoW ||
-                           albedoPhysical.height < albedoH)
-                    ? RenderResolutionDomain::ObjectInternal
-                    : RenderResolutionDomain::AuthoredExact,
-                .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                .resolutionEpoch = ctx.resolution.epoch,
-            });
-        // NOTE: we DO NOT enable MSAA on the puppet albedo RT.  Empirical
-        // testing shows the puppet mesh subdivision is too fine: most
-        // pixels are covered by thin triangles that touch only 1-2 of 4
-        // MSAA samples.  Resolve averages these partial-coverage samples
-        // with the (0,0,0,0) clear color, producing a uniformly dim /
-        // washed-out albedo (e.g. at 4x MSAA a fully-opaque leaf pixel
-        // resolves to alpha=0.25 because only 1 of 4 samples was
-        // covered).  For MSAA to work here we'd need the material shader
-        // to output premultiplied alpha and a matching blend state —
-        // deferred as future work.  The RenderTargetPool MSAA machinery
-        // is in place; this call site just doesn't opt in.
-        id<MTLTexture> albedoRT = m_rts.getTexture(albedoRtName);
-        id<MTLTexture> albedoResolveRT = albedoRT;
-        const bool albedoIsMSAA = false;
-
-        if (albedoRT) {
-            glm::mat4 albedoProj = glm::ortho(-halfW, halfW, -halfH, halfH, nearZ, farZ);
-            glm::mat4 albedoDepthClip(1.0f);
-            albedoDepthClip[2][2] = 0.5f;
-            albedoDepthClip[3][2] = 0.5f;
-            const glm::mat4 albedoMvp = albedoDepthClip * albedoProj;
-
-            ScenePass albedoPass;
-            albedoPass.shaderName = !obj.materialPasses.empty() && !obj.materialPasses[0].shaderName.empty()
-                ? obj.materialPasses[0].shaderName : "genericimage2";
-            albedoPass.type = PassType::Material;
-            albedoPass.blending = WallpaperEngine::Data::Model::BlendingMode_Normal;
-
-            std::array<id<MTLTexture>, 16> albedoTexSlots = {};
-            std::array<std::string, 16> albedoTexNames = {};
-            albedoTexSlots[0] = baseTexture;
-            albedoTexNames[0] = baseTextureName;
-
-            std::map<std::string, int> albedoCombos;
-            applyPuppetCombos(albedoCombos);
-            // Enable PUPPET_ALBEDO_ALPHATEST for the puppet albedo pass only
-            // on block-compressed textures.
-            // Many puppet base textures are DXT5-compressed (Long Island
-            // 0-树.tex is format=4 DXT5), whose decompression produces
-            // semi-transparent "halo" alpha (~0.5-0.7) in interior
-            // regions the artist intended to be fully transparent.  When
-            // overlapping mesh triangles write these halos into the
-            // albedo RT via Normal alpha blending, the RT accumulates
-            // alpha to ~0.8-0.9; during final composite that accumulated
-            // alpha darkens the sky visible through the canopy gaps.
-            //
-            // ALPHATOCOVERAGE (the shader's built-in sharpening +
-            // discard<0.5 path) doesn't help here: the halos are a flat
-            // ~0.57 region (fwidth ≈ 0) which the sharpening formula
-            // promotes to fully opaque.  A hard cutoff above the DXT5
-            // halo plateau is what's actually needed.
-            //
-            // Do not apply it to uncompressed/ImageIO-decoded character art:
-            // hard thresholding those soft edges causes temporal shimmer on
-            // animated puppets.
-            static const bool kDisableAlphaTest = []() {
-                const char* s = ::getenv("SCENE_PUPPET_DISABLE_ALPHATEST");
-                return s && s[0] == '1' && s[1] == '\0';
-            }();
-            static const bool kForceAlphaTest = []() {
-                const char* s = ::getenv("SCENE_PUPPET_FORCE_ALPHATEST");
-                return s && s[0] == '1' && s[1] == '\0';
-            }();
-            const auto isCompressedAlphaTexture = [](int fmt) {
-                return fmt == 4 ||  // TextureFormat_DXT5
-                       fmt == 6 ||  // TextureFormat_DXT3
-                       fmt == 7 ||  // TextureFormat_DXT1
-                       fmt == 12;   // TextureFormat_BC7
-            };
-            bool shouldAlphaTest = kForceAlphaTest;
-            if (!shouldAlphaTest) {
-                if (const auto fmt = m_textures.texFormat(baseTextureName)) {
-                    shouldAlphaTest = isCompressedAlphaTexture(*fmt);
-                }
-            }
-            if (!kDisableAlphaTest && shouldAlphaTest) {
-                albedoCombos["PUPPET_ALBEDO_ALPHATEST"] = 1;
-            }
-            const auto albedoSamplers = buildSamplerSlots(albedoTexNames);
-
-            const bool puppetAlbedoMotionEnabled =
-                ctx.shaderMotionOutputEnabled &&
-                ctx.temporalMotionTexture != nil &&
-                envFlag("SCENE_SHADER_MOTION_LOCAL_RTS", true) &&
-                albedoRT.sampleCount == 1;
-            id<MTLTexture> albedoMotionRT = nil;
-            if (puppetAlbedoMotionEnabled) {
-                const std::string motionRtName = "_rt_shaderMotion_" + albedoRtName;
-                albedoMotionRT = ensureShaderMotionLocalTexture(m_device,
-                                                                m_shaderMotionLocalTextures,
-                                                                motionRtName,
-                                                                albedoRT.width,
-                                                                albedoRT.height);
-                if (albedoMotionRT) {
-                    const Metal::WEPipeline* motionPreflight =
-                        m_we->get(albedoPass.shaderName,
-                                  albedoCombos,
-                                  assets,
-                                  albedoRT.pixelFormat,
-                                  (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Normal,
-                                  std::nullopt,
-                                  -1,
-                                  1,
-                                  true);
-                    const bool motionWrites =
-                        motionPreflight &&
-                        motionPreflight->ok &&
-                        motionPreflight->pso &&
-                        motionPreflight->writesMotionOutput;
-                    if (!motionWrites) {
-                        albedoMotionRT = nil;
-                    }
-                }
-            }
-
-            m_activePuppetSkinning = &*puppetSkinning;
-            if (puppetSkinTraceObjectId() >= 0 && obj.id == puppetSkinTraceObjectId()) {
-                sLog.out("[PuppetSkinTrace] frame=", ctx.frameIndex,
-                         " obj=", obj.id, " route=albedo");
-            }
-            const bool didRender = drawWEFullscreen(
-                cmd, assets, scene, albedoPass, albedoRT,
-                albedoTexSlots, &albedoTexNames, albedoSamplers, albedoCombos,
-                std::optional<uint8_t>((uint8_t)WallpaperEngine::Data::Model::BlendingMode_Normal),
-                1.0f, glm::vec4(1.0f),
-                glm::mat4(1.0f),       // model = identity
-                std::nullopt,           // viewProj
-                albedoMvp,              // MVP
-                std::nullopt,           // scissor
-                std::nullopt,           // uvScale
-                std::nullopt,           // uvOffset
-                WEQuadSpace::Scene,     // ignored when SKINNING active
-                std::nullopt,           // customVertices (puppet mesh via skinning)
-                false,                  // preserveDestination
-                true,                   // destinationKnownEmpty
-                timeSeconds,
-                &ctx.encoderBoundaryStats,
-                StandaloneEncoderSource::Puppet,
-                MTLClearColorMake(0.0, 0.0, 0.0, 0.0),
-                std::nullopt,
-                // MSAA resolve target (nil when single-sample): the
-                // render pass will resolve the multisample content into
-                // this texture, which downstream effect passes sample
-                // via baseTexture.
-                albedoIsMSAA ? albedoResolveRT : nil,
-                albedoMotionRT,
-                ctx.dtSeconds);
-            m_activePuppetSkinning = nullptr;
-
-            if (didRender) {
-                // SCENE_DUMP_ALBEDO=<obj.id> — one-shot dump of the puppet
-                // albedo RT as PNG.  Lets us see exactly what the mesh+UV
-                // path wrote into the RT, independent of the downstream
-                // material/effect composite.  Uses a shared-storage MTLTexture
-                // (which our RT pool creates) so getBytes is available.
-                static const int kDumpAlbedoObjId = []() {
-                    const char* s = ::getenv("SCENE_DUMP_ALBEDO");
-                    if (!s || !s[0]) return -1;
-                    try { return std::stoi(std::string(s)); } catch (...) { return -1; }
-                }();
-                static std::unordered_set<int> s_dumpedAlbedo;
-                // Always dump the RESOLVE texture (single-sample) —
-                // blit can't copy from a multisample texture.
-                id<MTLTexture> dumpSrc = albedoIsMSAA ? albedoResolveRT : albedoRT;
-                if (kDumpAlbedoObjId >= 0 && obj.id == kDumpAlbedoObjId &&
-                    dumpSrc && s_dumpedAlbedo.insert(obj.id).second) {
-                    const NSUInteger w = dumpSrc.width;
-                    const NSUInteger h = dumpSrc.height;
-                    if (w > 0 && h > 0) {
-                        MTLTextureDescriptor* sdesc = [MTLTextureDescriptor
-                            texture2DDescriptorWithPixelFormat:dumpSrc.pixelFormat
-                                                         width:w
-                                                        height:h
-                                                     mipmapped:NO];
-                        sdesc.storageMode = MTLStorageModeShared;
-                        sdesc.usage = MTLTextureUsageShaderRead;
-                        id<MTLTexture> staging = [dumpSrc.device newTextureWithDescriptor:sdesc];
-                        id<MTLBlitCommandEncoder> be = [cmd blitCommandEncoder];
-                        [be copyFromTexture:dumpSrc sourceSlice:0 sourceLevel:0
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(w, h, 1)
-                                   toTexture:staging destinationSlice:0
-                            destinationLevel:0
-                           destinationOrigin:MTLOriginMake(0, 0, 0)];
-                        [be endEncoding];
-                        const int dumpObjId = obj.id;
-                        [cmd addCompletedHandler:^(id<MTLCommandBuffer> _) {
-                            const NSUInteger bpr = w * 4;
-                            NSMutableData* buf = [NSMutableData dataWithLength:bpr * h];
-                            [staging getBytes:buf.mutableBytes bytesPerRow:bpr
-                                   fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
-                            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                            CGBitmapInfo info = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
-                            CGContextRef ctx = CGBitmapContextCreate(buf.mutableBytes, w, h, 8, bpr, cs, info);
-                            CGColorSpaceRelease(cs);
-                            if (!ctx) return;
-                            CGImageRef img = CGBitmapContextCreateImage(ctx);
-                            CGContextRelease(ctx);
-                            if (!img) return;
-                            NSString* outPath = [NSString stringWithFormat:@"/tmp/scene_albedo_%d.png", dumpObjId];
-                            NSURL* url = [NSURL fileURLWithPath:outPath];
-                            CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
-                                (__bridge CFURLRef)url, kUTTypePNG, 1, NULL);
-                            if (dst) {
-                                CGImageDestinationAddImage(dst, img, NULL);
-                                CGImageDestinationFinalize(dst);
-                                CFRelease(dst);
-                                NSLog(@"[DumpAlbedo] wrote %@ (%lux%lu)",
-                                      outPath, (unsigned long)w, (unsigned long)h);
-                            }
-                            CGImageRelease(img);
-                        }];
-                    }
-                }
-                // Downstream material/effect passes read the albedo RT
-                // as a sampled texture, so when MSAA is on we must hand
-                // them the RESOLVED single-sample texture rather than
-                // the multisample target (the latter is not sampleable
-                // in Metal).  albedoResolveRT aliases albedoRT when MSAA
-                // is off.
-                id<MTLTexture> sampleableAlbedo = albedoIsMSAA ? albedoResolveRT : albedoRT;
-                current = sampleableAlbedo;
-                currentRtName = albedoRtName;
-                baseTexture = sampleableAlbedo;
-                // Keep the original baseTextureName so that downstream
-                // g_Texture0Resolution still reports the correct
-                // real-vs-padded dimensions for the content.
-                writtenRTs.insert((__bridge const void*)sampleableAlbedo);
-                puppetAlbedoMotionRT = albedoMotionRT;
-                // Clear puppetSkinning so subsequent material/effect passes
-                // don't attempt to skin again — the albedo RT already contains
-                // the deformed content.
-                puppetSkinning.reset();
-                puppetAlbedoRendered = true;
-                frameStats.renderEncoders++;
-                ctx.encoderBoundaryStats.noteLegacyStandalone(
-                    StandaloneEncoderSource::Puppet);
-            }
-        }
-    }
-}
-
-// Effect-pass loop sub-phase: refine this pass's scissor (subrect-canvas + viewport-
-// effect). Hoisted verbatim from the effect loop; the trace statics move in, the 3
-// scissor helpers re-create as thin wrappers over their *Ctx forms, geometry via geom.
-void SceneRenderer::applyEffectPassScissorsCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, const EffectPassGeometry& geom,
-    const ScenePass& pass, size_t effectPassIndex, id<MTLTexture> dst,
-    const std::string& dstName, bool useAspectFit, bool kSubrectEffectScissor,
-    float kSubrectEffectScissorPadPx, std::optional<MTLScissorRect>& passScissor,
-    bool& passUsesSubrectScissor, bool& passUsesViewportScissor) {
-    const auto& usesSubrectCanvas = geom.usesSubrectCanvas;
-    const auto& croppedSize = geom.croppedSize;
-    const auto& effectCanvasSize = geom.effectCanvasSize;
-    const auto& visibleOffsetInLogical = geom.visibleOffsetInLogical;
-    const auto& effectGuardPadPx = geom.effectGuardPadPx;
-    auto subrectEffectScissorForDst = [&](id<MTLTexture> dstRef) {
-        return subrectEffectScissorForDstCtx(dstRef, kSubrectEffectScissor, usesSubrectCanvas,
-                                             croppedSize, effectCanvasSize, visibleOffsetInLogical,
-                                             effectGuardPadPx, kSubrectEffectScissorPadPx);
-    };
-    auto viewportEffectGuardForDst = [&](id<MTLTexture> dstRef) {
-        return viewportEffectGuardForDstCtx(ctx, dstRef);
-    };
-    auto shineViewportEffectGuardForPass = [&](const ScenePass& p, id<MTLTexture> dstRef) {
-        return shineViewportEffectGuardForPassCtx(obj, p, dstRef);
-    };
-    static const bool kSubrectEffectScissorTrace =
-        envFlag("SCENE_EFFECT_SUBRECT_SCISSOR_TRACE", false);
-    static std::unordered_set<std::string> s_loggedSubrectEffectScissors;
-    static const bool kViewportEffectScissorTrace =
-        envFlag("SCENE_VIEWPORT_EFFECT_SCISSOR_TRACE", false);
-    static std::unordered_set<std::string> s_loggedViewportEffectScissors;
-        if (auto subrectScissor = subrectEffectScissorForDst(dst)) {
-            passScissor = passScissor.has_value()
-                ? intersectScissorRects(*passScissor, *subrectScissor)
-                : subrectScissor;
-            passUsesSubrectScissor = passScissor.has_value();
-            if (passUsesSubrectScissor && kSubrectEffectScissorTrace) {
-                const std::string logKey =
-                    std::to_string(obj.id) + ":" +
-                    std::to_string(pass.effectInstanceId.value_or((int)effectPassIndex)) + ":" +
-                    pass.shaderName + ":" + dstName + "@" +
-                    std::to_string((int)dst.width) + "x" + std::to_string((int)dst.height);
-                if (s_loggedSubrectEffectScissors.insert(logKey).second) {
-                    sLog.out("[EffectSubrectScissor] obj=", obj.id,
-                             " name=", obj.name,
-                             " shader=", pass.shaderName,
-                             " dst=", dstName,
-                             " size=", (int)dst.width, "x", (int)dst.height,
-                             " visibleOffset=", visibleOffsetInLogical.x + effectGuardPadPx.x,
-                             ",", visibleOffsetInLogical.y + effectGuardPadPx.y,
-                             " cropped=", croppedSize.x, "x", croppedSize.y,
-                             " pad=", kSubrectEffectScissorPadPx,
-                             " scissor=", passScissor->x, ",", passScissor->y,
-                             " ", passScissor->width, "x", passScissor->height);
-                }
-            }
-        }
-        std::optional<float> viewportEffectGuardPx;
-        const bool viewportEffectScissorTarget = [&]() {
-            if (isShineViewportScissorShader(pass.shaderName)) {
-                if (!pass.target.has_value() || !isViewportScaledEffectTargetName(dstName)) {
-                    return false;
-                }
-                viewportEffectGuardPx = shineViewportEffectGuardForPass(pass, dst);
-                return viewportEffectGuardPx.has_value();
-            }
-            if (!viewportScissorSafeForEffectShader(pass.shaderName)) {
-                return false;
-            }
-            if (!(useAspectFit ||
-                  (pass.target.has_value() && isViewportScaledEffectTargetName(dstName)))) {
-                return false;
-            }
-            viewportEffectGuardPx = viewportEffectGuardForDst(dst);
-            return true;
-        }();
-        // Text layers are authored in the 16:9 ortho canvas but their glyphs/
-        // effects (blur, shine) ARE the visible text composite — clipping them
-        // to the viewport-visible UV sub-rect crops the text left/right on
-        // non-16:9 displays (e.g. "SATURDAY" -> "ATURDA").  Exempt text from
-        // the viewport-effect-scissor; it still scissors to its own text-region
-        // bounds (passScissor), just not to the cropped viewport window.
-        if (viewportEffectScissorTarget &&
-            ctx.viewportEffectScissorEnabled &&
-            ctx.viewportCropActive &&
-            !obj.textLayer &&
-            !ctx.activeComposeLayer.has_value() &&
-            dst) {
-            const float viewportGuardPx = viewportEffectGuardPx.value_or(viewportEffectGuardForDst(dst));
-            if (auto viewportScissor = scissorFromUvRect(ctx.viewportVisibleUvRect,
-                                                         dst,
-                                                         viewportGuardPx)) {
-                if (passScissor.has_value()) {
-                    if (auto clipped = intersectScissorRects(*passScissor, *viewportScissor)) {
-                        passScissor = clipped;
-                        passUsesViewportScissor = true;
-                    }
-                } else {
-                    passScissor = viewportScissor;
-                    passUsesViewportScissor = true;
-                }
-                if (passUsesViewportScissor && kViewportEffectScissorTrace) {
-                    const std::string logKey =
-                        std::to_string(obj.id) + ":" +
-                        std::to_string(pass.effectInstanceId.value_or((int)effectPassIndex)) + ":" +
-                        pass.shaderName + ":" + dstName + "@" +
-                        std::to_string((int)dst.width) + "x" + std::to_string((int)dst.height);
-                    if (s_loggedViewportEffectScissors.insert(logKey).second) {
-                        sLog.out("[ViewportEffectScissor] obj=", obj.id,
-                                 " name=", obj.name,
-                                 " shader=", pass.shaderName,
-                                 " dst=", dstName,
-                                 " size=", (int)dst.width, "x", (int)dst.height,
-                                 " uv=", ctx.viewportVisibleUvRect.x, ",",
-                                 ctx.viewportVisibleUvRect.y, "-",
-                                 ctx.viewportVisibleUvRect.z, ",",
-                                 ctx.viewportVisibleUvRect.w,
-                                 " guard=", viewportGuardPx,
-                                 " scissor=", passScissor->x, ",", passScissor->y,
-                                 " ", passScissor->width, "x", passScissor->height);
-                    }
-                }
-            }
-        }
-}
-
-// Effect-pass loop sub-phase: precise-blur local-RT destination override (env-gated).
-// Hoisted verbatim from the effect loop; the 3 kPreciseBlur* statics move in.
-void SceneRenderer::maybeApplyPreciseBlurLocalRTCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, ImageObjectRenderCursor& cur,
-    const ScenePass& pass, size_t effectPassIndex,
-    std::unordered_map<std::string, std::string>& localizedEffectTargetAliases,
-    std::string& dstName) {
-    auto& scene = *ctx.scene;
-    const auto& compSize = ctx.compSize;
-    auto& current = cur.current;
-    auto& textEffectLocalRTActive = cur.textEffectLocalRTActive;
-    static const bool kPreciseBlurLocalRT =
-    envFlag("SCENE_BLUR_PRECISE_LOCAL_RT", true);
-    static const bool kPreciseBlurLocalRTAuthoredFull =
-    envFlag("SCENE_BLUR_PRECISE_LOCAL_RT_AUTHORED_FULL", true);
-    static const bool kPreciseBlurLocalRTTrace =
-    envFlag("SCENE_BLUR_PRECISE_LOCAL_RT_TRACE", false);
-        if (kPreciseBlurLocalRT &&
-            pass.target.has_value() &&
-            *pass.target == "_rt_FullCompoBuffer1" &&
-            isPreciseBlurShaderName(pass.shaderName) &&
-            !passComboEnabled(pass, "VERTICAL") &&
-            current != nil) {
-            const int localW = std::max(1, (int)current.width);
-            const int localH = std::max(1, (int)current.height);
-            int authoredW = std::max(1, (int)std::lround(compSize.x));
-            int authoredH = std::max(1, (int)std::lround(compSize.y));
-            if (textEffectLocalRTActive) {
-                authoredW = localW;
-                authoredH = localH;
-                if (const auto authored = m_rts.authoredSizeFor(current)) {
-                    authoredW = std::max(1, authored->first);
-                    authoredH = std::max(1, authored->second);
-                }
-            }
-            const std::string localName =
-                "_rt_localBlurPrecise_" + std::to_string(obj.id) + "_" +
-                std::to_string(pass.effectInstanceId.value_or((int)effectPassIndex));
-            scene.rts.create(localName);
-            const PixelExtent logicalExtent = kPreciseBlurLocalRTAuthoredFull
-                ? PixelExtent{authoredW, authoredH}
-                : PixelExtent{localW, localH};
-            m_rts.configureExtent(
-                localName,
-                RenderTargetExtent{
-                    .physical = {localW, localH},
-                    .logical = logicalExtent,
-                    .domain = (localW < logicalExtent.width ||
-                               localH < logicalExtent.height)
-                        ? RenderResolutionDomain::ObjectInternal
-                        : RenderResolutionDomain::AuthoredExact,
-                    .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                    .resolutionEpoch = ctx.resolution.epoch,
-                });
-            localizedEffectTargetAliases[localEffectAliasKey(pass, *pass.target)] = localName;
-            dstName = localName;
-            if (kPreciseBlurLocalRTTrace) {
-                static std::unordered_set<std::string> s_loggedPreciseBlurLocalRT;
-                const std::string logKey = std::to_string(obj.id) + ":" + dstName;
-                if (s_loggedPreciseBlurLocalRT.insert(logKey).second) {
-                    sLog.out("[PreciseBlurLocalRT] obj=", obj.id,
-                             " name=", obj.name,
-                             " target=", *pass.target,
-                             " local=", dstName,
-                             " size=", localW, "x", localH,
-                             " authored=", authoredW, "x", authoredH);
-                }
-            }
-        }
-}
-
-// Effect-pass loop sub-phase: shine local-RT destination override (env-gated).
-// Hoisted verbatim from the effect loop; kShineLocalRT{,Trace} statics move in,
-// effectTargetBaseScaleForName re-creates as a thin wrapper.
-void SceneRenderer::maybeApplyShineLocalRTCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, ImageObjectRenderCursor& cur,
-    const ScenePass& pass, size_t effectPassIndex, float shineRTScale,
-    std::unordered_map<std::string, std::string>& localizedEffectTargetAliases,
-    std::string& dstName) {
-    auto& scene = *ctx.scene;
-    const auto& compSize = ctx.compSize;
-    auto& current = cur.current;
-    auto& textEffectLocalRTActive = cur.textEffectLocalRTActive;
-    auto effectTargetBaseScaleForName = [&](const std::string& name) {
-        return effectTargetBaseScaleForNameCtx(ctx, name);
-    };
-    static const bool kShineLocalRT =
-    envFlag("SCENE_SHINE_LOCAL_RT", true);
-        static const bool kShineLocalRTTrace =
-    envFlag("SCENE_SHINE_LOCAL_RT_TRACE", false);
-        const bool textShineLocalRT =
-            textEffectLocalRTActive &&
-            obj.textLayer &&
-            current != nil;
-        const bool objectShineLocalRT =
-            !textShineLocalRT &&
-            current != nil &&
-            ((int)current.width != std::max(1, (int)std::lround(compSize.x)) ||
-             (int)current.height != std::max(1, (int)std::lround(compSize.y)));
-        if (kShineLocalRT &&
-            (shineRTScale < 0.999f || textShineLocalRT || objectShineLocalRT) &&
-            pass.target.has_value() &&
-            isShineViewportScissorShader(pass.shaderName) &&
-            isShineLocalRtTargetName(*pass.target)) {
-            const float baseScale = effectTargetBaseScaleForName(*pass.target);
-            const float sourceW = current != nil ? (float)current.width : compSize.x;
-            const float sourceH = current != nil ? (float)current.height : compSize.y;
-            float logicalSourceW = sourceW;
-            float logicalSourceH = sourceH;
-            if (current != nil) {
-                if (const auto authored = m_rts.authoredSizeFor(current)) {
-                    logicalSourceW = (float)std::max(1, authored->first);
-                    logicalSourceH = (float)std::max(1, authored->second);
-                }
-            }
-            const auto scaleToPixels = [&](float value) -> int {
-                if (textShineLocalRT) {
-                    return std::max(1, (int)std::lround(value));
-                }
-                return std::max(1, (int)std::floor(value + 0.0001f));
-            };
-            const int authoredW = scaleToPixels(logicalSourceW * baseScale);
-            const int authoredH = scaleToPixels(logicalSourceH * baseScale);
-            const float qualityScale = textShineLocalRT ? 1.0f : shineRTScale;
-            const int localW = scaleToPixels(sourceW * baseScale * qualityScale);
-            const int localH = scaleToPixels(sourceH * baseScale * qualityScale);
-            const std::string localName = textShineLocalRT
-                ? ("_rt_localTextShine_" + std::to_string(obj.id) + "_" +
-                   std::to_string(pass.effectInstanceId.value_or((int)effectPassIndex)) +
-                   "_" + *pass.target)
-                : ("_rt_localShine_" + *pass.target);
-            scene.rts.create(localName);
-            m_rts.configureExtent(
-                localName,
-                RenderTargetExtent{
-                    .physical = {localW, localH},
-                    .logical = {authoredW, authoredH},
-                    .domain = (localW < authoredW || localH < authoredH)
-                        ? RenderResolutionDomain::ObjectInternal
-                        : RenderResolutionDomain::AuthoredExact,
-                    .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                    .resolutionEpoch = ctx.resolution.epoch,
-                });
-            localizedEffectTargetAliases[localEffectAliasKey(pass, *pass.target)] = localName;
-            dstName = localName;
-            if (kShineLocalRTTrace) {
-                static std::unordered_set<std::string> s_loggedShineLocalRT;
-                const std::string logKey = std::to_string(obj.id) + ":" +
-                                           std::to_string(pass.effectInstanceId.value_or(-1)) + ":" +
-                                           *pass.target;
-                if (s_loggedShineLocalRT.insert(logKey).second) {
-                    sLog.out("[ShineLocalRT] obj=", obj.id,
-                             " name=", obj.name,
-                             " shader=", pass.shaderName,
-                             " target=", *pass.target,
-                             " local=", localName,
-                             " size=", localW, "x", localH,
-                             " source=", (int)sourceW, "x", (int)sourceH,
-                             " authored=", authoredW, "x", authoredH,
-                             " scale=", shineRTScale);
-                }
-            }
-        }
-}
-
-// Effect-pass loop sub-phase: text-effect local-RT destination override (gated by
-// the cursor's textEffectLocalRTActive). Hoisted verbatim from the effect loop.
-void SceneRenderer::maybeApplyTextEffectLocalRTCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, ImageObjectRenderCursor& cur,
-    const ScenePass& pass, size_t effectPassIndex,
-    std::unordered_map<std::string, std::string>& localizedEffectTargetAliases,
-    std::string& dstName) {
-    auto& scene = *ctx.scene;
-    auto& current = cur.current;
-    auto& textEffectLocalRTActive = cur.textEffectLocalRTActive;
-        if (textEffectLocalRTActive &&
-            pass.target.has_value() &&
-            *pass.target == "_rt_FullCompoBuffer1" &&
-            current != nil) {
-            const int localW = std::max(1, (int)current.width);
-            const int localH = std::max(1, (int)current.height);
-            int logicalW = localW;
-            int logicalH = localH;
-            if (const auto authored = m_rts.authoredSizeFor(current)) {
-                logicalW = std::max(1, authored->first);
-                logicalH = std::max(1, authored->second);
-            }
-            const std::string localName =
-                "_rt_localTextTarget_" + std::to_string(obj.id) + "_" +
-                std::to_string(pass.effectInstanceId.value_or((int)effectPassIndex)) +
-                "_" + std::to_string(effectPassIndex);
-            scene.rts.create(localName);
-            m_rts.configureExtent(
-                localName,
-                RenderTargetExtent{
-                    .physical = {localW, localH},
-                    .logical = {logicalW, logicalH},
-                    .domain = (localW < logicalW || localH < logicalH)
-                        ? RenderResolutionDomain::ObjectInternal
-                        : RenderResolutionDomain::AuthoredExact,
-                    .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                    .resolutionEpoch = ctx.resolution.epoch,
-                });
-            localizedEffectTargetAliases[localEffectAliasKey(pass, *pass.target)] = localName;
-            localizedEffectTargetAliases[localEffectAliasFallbackKey(*pass.target)] = localName;
-            dstName = localName;
-        }
-}
-
-// Effect-pass loop sub-phase: non-WE (Metal-native) fallback effect draw — the copy-
-// scissored path + the reused-effectEnc path. Hoisted verbatim from the effect loop;
-// effectEnc* re-alias from cur, ctx state (cmd/frameStats/writtenRTs) from ctx.
-void SceneRenderer::drawEffectPassFallbackCtx(
-    RenderFrameContext& ctx, ImageObjectRenderCursor& cur, bool useCopyScissoredEffectPass,
-    Metal::ShaderKind kind, id<MTLTexture> dst, const std::array<id<MTLTexture>, 16>& texSlots,
-    Metal::ComboMask mask, const FragmentUniforms& u, bool isFirstDrawPass, uint8_t effectiveBlend,
-    const std::optional<MTLScissorRect>& passScissor,
-    const std::optional<MTLScissorRect>& effectDrawScissor) {
-    auto& cmd = ctx.cmd;
-    auto& frameStats = ctx.frameStats;
-    auto& writtenRTs = ctx.writtenRTs;
-    auto& effectEnc = cur.effectEnc;
-    auto& effectEncDst = cur.effectEncDst;
-    auto& effectEncMotionDst = cur.effectEncMotionDst;
-    auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
-    auto& effectBindings = cur.effectBindings;
-    auto endEffectEncoder = [&](EncoderBreakReason reason) {
-        if (!effectEnc) return;
-        [effectEnc endEncoding];
-        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
-    };
-        if (useCopyScissoredEffectPass && kind != Metal::ShaderKind::Copy) {
-            if (effectEnc) {
-                endEffectEncoder(EncoderBreakReason::ScissorPreserve);
-	                effectEnc = nil;
-	                effectEncDst = nil;
-	                effectEncMotionDst = nil;
-	                effectEncMotionCoverageDst = nil;
-	            }
-            std::array<id<MTLTexture>, 16> copySlots = {texSlots[0], nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-
-            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            rp.colorAttachments[0].texture = dst;
-            rp.colorAttachments[0].loadAction = colorLoadActionForDraw(
-                false, false, true, true);
-            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-            endSceneEncoderCtx(ctx, EncoderBreakReason::ObjectLocalPasses);
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
-            enc.label = @"effectScissorEnc";
-            frameStats.renderEncoders++;
-            frameStats.effectEncoders++;
-            ctx.encoderBoundaryStats.noteLegacyStandalone(
-                StandaloneEncoderSource::EffectScissor);
-            if (enc) {
-                ctx.encoderBoundaryStats.noteStandaloneOpen(
-                    StandaloneEncoderSource::EffectScissor);
-            }
-            EncoderBindings scissorBindings;
-            scissorBindings.reset();
-            drawFullscreenIntoEncoder(enc, dst, copySlots, Metal::ShaderKind::Copy, 0, Metal::BlendMode::Disabled, u, std::nullopt, &scissorBindings);
-            const auto bm = (isFirstDrawPass && effectiveBlend == WallpaperEngine::Data::Model::BlendingMode_Normal)
-                                ? WallpaperEngine::Data::Model::BlendingMode_Normal
-                                : effectiveBlend;
-            Metal::BlendMode blend = Metal::BlendMode::Disabled;
-            if (bm == WallpaperEngine::Data::Model::BlendingMode_Translucent) blend = Metal::BlendMode::Translucent;
-            else if (bm == WallpaperEngine::Data::Model::BlendingMode_Additive) blend = Metal::BlendMode::Additive;
-            else if (bm == WallpaperEngine::Data::Model::BlendingMode_Normal) blend = Metal::BlendMode::Normal;
-            drawFullscreenIntoEncoder(enc, dst, texSlots, kind, mask, blend, u, passScissor, &scissorBindings);
-            [enc endEncoding];
-            if (enc) {
-                ctx.encoderBoundaryStats.noteStandaloneClose(
-                    StandaloneEncoderSource::EffectScissor);
-            }
-        } else {
-            const auto bm = (isFirstDrawPass && effectiveBlend == WallpaperEngine::Data::Model::BlendingMode_Normal)
-                                ? WallpaperEngine::Data::Model::BlendingMode_Normal
-                                : effectiveBlend;
-            Metal::BlendMode blend = Metal::BlendMode::Disabled;
-            if (bm == WallpaperEngine::Data::Model::BlendingMode_Translucent) blend = Metal::BlendMode::Translucent;
-            else if (bm == WallpaperEngine::Data::Model::BlendingMode_Additive) blend = Metal::BlendMode::Additive;
-            else if (bm == WallpaperEngine::Data::Model::BlendingMode_Normal) blend = Metal::BlendMode::Normal;
-	            if (!effectEnc ||
-	                effectEncDst != dst ||
-	                effectEncMotionDst != nil ||
-	                effectEncMotionCoverageDst != nil) {
-	                if (effectEnc) {
-                        const EncoderBreakReason reason = effectEncDst != dst
-                            ? EncoderBreakReason::ColorAttachment
-                            : EncoderBreakReason::MrtAttachments;
-                        endEffectEncoder(reason);
-                    }
-	                effectEncDst = dst;
-	                effectEncMotionDst = nil;
-	                effectEncMotionCoverageDst = nil;
-                const bool dstWritten = writtenRTs.contains((__bridge const void*)dst);
-                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                rp.colorAttachments[0].texture = dst;
-                const bool needsBlendLoad = (blend == Metal::BlendMode::Translucent) ||
-                                            (blend == Metal::BlendMode::Additive);
-                const bool fullOverwriteNoDiscard =
-                    scissorCoversTarget(effectDrawScissor, dst.width, dst.height) &&
-                    kind != Metal::ShaderKind::Particles;
-                rp.colorAttachments[0].loadAction = colorLoadActionForDraw(
-                    dstWritten, needsBlendLoad, !dstWritten, fullOverwriteNoDiscard);
-                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-                endSceneEncoderCtx(ctx, EncoderBreakReason::ObjectLocalPasses);
-                effectEnc = [cmd renderCommandEncoderWithDescriptor:rp];
-                effectEnc.label = @"effectEnc";
-                effectBindings.reset();
-                frameStats.renderEncoders++;
-                frameStats.effectEncoders++;
-                if (effectEnc) {
-                    ctx.encoderBoundaryStats.noteOpen(TrackedEncoderKind::Effect);
-                }
-            }
-            drawFullscreenIntoEncoder(effectEnc, dst, texSlots, kind, mask, blend, u, effectDrawScissor, &effectBindings);
-        }
-}
-
-// Effect-pass loop sub-phase: post-draw finalize — debug-mask overlay + writtenRTs +
-// the working-cursor advance (current/currentMotion reset + ping toggle + drawPassIndex++).
-// Hoisted verbatim from the effect loop; cur& carries the cursor, toggles re-create.
-void SceneRenderer::finalizeEffectPassDrawCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, ImageObjectRenderCursor& cur,
-    const ScenePass& pass, id<MTLTexture> dst, const std::string& dstName,
-    const std::array<id<MTLTexture>, 16>& texSlots,
-    const std::optional<MTLScissorRect>& passScissor, bool distortionEligible,
-    bool useTextEffectLocalPingForPass,
-    bool framebufferFetchInPlace,
-    const MainPingWritePlan* mainPingWritePlan,
-    bool debugEffectMaskGreen) {
-    auto& writtenRTs = ctx.writtenRTs;
-    auto& current = cur.current;
-    auto& currentRtName = cur.currentRtName;
-    auto& currentMotion = cur.currentMotion;
-    auto& currentMotionCoverage = cur.currentMotionCoverage;
-    auto& currentMotionPrefersReactiveMask = cur.currentMotionPrefersReactiveMask;
-    auto& effectEnc = cur.effectEnc;
-    auto& effectEncDst = cur.effectEncDst;
-    auto& effectEncMotionDst = cur.effectEncMotionDst;
-    auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
-    auto& effectBindings = cur.effectBindings;
-    auto endEffectEncoder = [&](EncoderBreakReason reason) {
-        if (!effectEnc) return;
-        [effectEnc endEncoding];
-        ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect, reason);
-    };
-    auto& nextDistortPing = cur.nextDistortPing;
-    auto& distortTexA = cur.distortTexA;
-    auto& distortTexB = cur.distortTexB;
-    auto& nextTextEffectPing = cur.nextTextEffectPing;
-    auto& textEffectPingTexA = cur.textEffectPingTexA;
-    auto& textEffectPingTexB = cur.textEffectPingTexB;
-    auto& drawPassIndex = cur.drawPassIndex;
-    auto drawEffectMaskDebugOverlay = [&](id<MTLTexture> dstRef, const ScenePass& p,
-                                          const std::array<id<MTLTexture>, 16>& slots,
-                                          const std::map<std::string, int>* combos,
-                                          std::optional<MTLScissorRect> scissor) {
-        drawEffectMaskDebugOverlayCtx(ctx, debugEffectMaskGreen, dstRef, p, slots, combos, scissor);
-    };
-    auto toggleNextTextEffectPing = [&]() { nextTextEffectPing = (nextTextEffectPing == textEffectPingTexA) ? textEffectPingTexB : textEffectPingTexA; };
-    auto toggleNextDistortPing = [&]() { nextDistortPing = (nextDistortPing == distortTexA) ? distortTexB : distortTexA; };
-        if (debugEffectMaskGreen && effectEnc) {
-            endEffectEncoder(EncoderBreakReason::Debug);
-	            effectEnc = nil;
-	            effectEncDst = nil;
-	            effectEncMotionDst = nil;
-	            effectEncMotionCoverageDst = nil;
-	            effectBindings.reset();
-        }
-        drawEffectMaskDebugOverlay(dst, pass, texSlots, nullptr, passScissor);
-
-        writtenRTs.insert((__bridge const void*)dst);
-        // Explicit-target passes write to scratch RTs (e.g. godrays' _rt_HalfCompoBuffer{1,2});
-        // they must not update `current`/`currentRtName` because "previous" in later
-        // passes means the main image-layer ping-pong state, not the last scratch output.
-        if (!pass.target.has_value()) {
-            current = dst;
-		            currentRtName = dstName;
-		            currentMotion = nil;
-	            currentMotionCoverage = nil;
-	            currentMotionPrefersReactiveMask = false;
-            if (!framebufferFetchInPlace) {
-                if (distortionEligible) toggleNextDistortPing();
-                else if (useTextEffectLocalPingForPass) toggleNextTextEffectPing();
-                else if (mainPingWritePlan &&
-                         !cur.mainPing.commitImplicitWrite(*mainPingWritePlan)) {
-                    sLog.error("[MainPingCursor] invalid fallback commit obj=", obj.id,
-                               " shader=", pass.shaderName);
-                }
-            }
-        }
-        drawPassIndex++;
-}
-
-// Effect-pass loop sub-phase: resolve pass.source/textures/binds into texSlots/texNames
-// (+ file-mask alignment, on-demand mask gen, passUsesFileMask). MEDIA-adjacent: the
-// resolveTextureBinding calls resolve $media bindings — body is VERBATIM so that path is
-// byte-identical (the mediaTextureContext arg is debug-only). // LIVE-VALIDATION PENDING.
-void SceneRenderer::resolveEffectPassBindingsCtx(
-    RenderFrameContext& ctx, const SceneObject& obj, ImageObjectRenderCursor& cur,
-    const EffectPassGeometry& geom, const ScenePass& pass, id<MTLTexture> dst,
-    id<MTLTexture> maskSource, bool enableMaskScissor,
-    std::unordered_map<std::string, std::string>& localizedEffectTargetAliases,
-    std::unordered_set<std::string>& generatedMasks,
-    std::unordered_set<std::string>& generatedAlignedMasks,
-    std::array<id<MTLTexture>, 16>& texSlots, std::array<std::string, 16>& texNames,
-    bool& passUsesFileMask, std::optional<MTLScissorRect>& passScissor) {
-    auto& scene = *ctx.scene; (void)scene;
-    auto& assets = *ctx.assets;
-    auto& cmd = ctx.cmd;
-    auto& frameStats = ctx.frameStats;
-    const float timeSeconds = ctx.timeSeconds;
-    auto& current = cur.current;
-    auto& effectEnc = cur.effectEnc;
-    auto& effectEncDst = cur.effectEncDst;
-    auto& effectEncMotionDst = cur.effectEncMotionDst;
-    auto& effectEncMotionCoverageDst = cur.effectEncMotionCoverageDst;
-    auto& effectBindings = cur.effectBindings;
-    auto prepareMaskGeneratorEncoder = [&]() {
-        if (effectEnc) {
-            [effectEnc endEncoding];
-            ctx.encoderBoundaryStats.noteClose(TrackedEncoderKind::Effect,
-                                               EncoderBreakReason::MaskBoundary);
-            effectEnc = nil;
-            effectEncDst = nil;
-            effectEncMotionDst = nil;
-            effectEncMotionCoverageDst = nil;
-            effectBindings.reset();
-        }
-        endSceneEncoderCtx(ctx, EncoderBreakReason::MaskBoundary);
-    };
-    static const bool kMediaDebug = envFlag("SCENE_MEDIA_DEBUG", false);
-    auto mediaTextureContext = [&](const char* stage, const ScenePass& p, int slot) -> std::string {
-        if (!kMediaDebug) return std::string();
-        std::ostringstream os;
-        os << "obj=" << obj.id << " name=" << obj.name
-           << " stage=" << stage
-           << " shader=" << p.shaderName
-           << " slot=" << slot;
-        if (p.effectInstanceId) os << " eff=" << *p.effectInstanceId;
-        if (p.effectName) os << " effectName=" << *p.effectName;
-        return os.str();
-    };
-    auto resolveLocalizedEffectTarget = [&](const ScenePass& p, const std::string& targetName) {
-        return resolveLocalizedEffectTargetCtx(p, targetName, localizedEffectTargetAliases);
-    };
-    auto alignedMaskTextureForObject = [&](const std::string& maskName, id<MTLTexture> fileMask,
-                                           id<MTLTexture> dstRef, std::string* outAlignedName = nullptr) {
-        return alignedMaskTextureForObjectCtx(ctx, cur, generatedAlignedMasks, geom.usesSubrectCanvas,
-                                              geom.croppedSize, geom.effectCanvasSize, geom.visibleOffsetInLogical,
-                                              geom.effectGuardPadPx, maskName, fileMask, dstRef, outAlignedName);
-    };
-    auto applyMaskScissorForBinding = [&](const std::string& maskName, id<MTLTexture> fileMask,
-                                          id<MTLTexture> boundMask, id<MTLTexture> dstRef,
-                                          std::optional<MTLScissorRect>& outScissor) {
-        applyMaskScissorForBindingCtx(maskName, fileMask, boundMask, dstRef, outScissor,
-                                      enableMaskScissor, geom.usesSubrectCanvas, geom.effectCanvasSize);
-    };
-        if (pass.source.has_value()) {
-            const std::string sourceName = resolveLocalizedEffectTarget(pass, *pass.source);
-            texSlots[0] = m_rts.getTexture(sourceName);
-            texNames[0] = sourceName;
-        }
-
-        for (const auto& tb : pass.textures) {
-            if (tb.index < 0 || tb.index >= 16) continue;
-            const std::string tbName = effectiveTextureBindingName(tb, &scene.properties);
-            if (tb.index == 0) {
-                // Match CPass::setupTextureUniforms(): material/override
-                // texture slot 0 is the previous pass input, not an authored
-                // texture override. Binds/source may still override slot 0
-                // through their dedicated paths below.
-                continue;
-            }
-            if (tbName == "previous") {
-                texSlots[tb.index] = current;
-                texNames[tb.index] = tbName;
-                continue;
-            }
-            if (tbName.rfind("masks/", 0) == 0) {
-                passUsesFileMask = true;
-                // B：优先使用导出的真实 mask 贴图（materials/masks/*），不存在时才 runtime 生成。
-                if (id<MTLTexture> fileMask = m_textures.tryLoadTexture(tbName, assets)) {
-                    std::string alignedName;
-                    id<MTLTexture> boundMask = geom.bindsNativeFileMasks
-                        ? fileMask
-                        : alignedMaskTextureForObject(tbName, fileMask, dst, &alignedName);
-                    texSlots[tb.index] = boundMask;
-                    texNames[tb.index] = (boundMask == fileMask) ? tbName : alignedName;
-                    applyMaskScissorForBinding(tbName, fileMask, boundMask, dst, passScissor);
-                    continue;
-                }
-
-                // on-demand generate mask RT
-                const std::string key = tbName;
-                if (!generatedMasks.contains(key)) {
-                    id<MTLTexture> dstMask = m_rts.getTexture(tbName);
-                    if (!dstMask || !maskSource) {
-                        continue;
-                    }
-                    Metal::ShaderKind mk = pickMaskShaderKind();
-                    // drawFullscreen() owns a standalone render pass. Close any
-                    // reusable effect/scene pass before asking Metal for it.
-                    prepareMaskGeneratorEncoder();
-                    std::array<id<MTLTexture>, 16> mslots = {maskSource, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-                    const FragmentUniforms mu{timeSeconds, vector_float2{(float)dstMask.width, (float)dstMask.height}, sceneMaskFlipYDefaultOn(),
-                                              vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-                    const bool generated = drawFullscreen(
-                        cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled,
-                        mu, std::nullopt, false, false, std::nullopt, "maskGen",
-                        &ctx.encoderBoundaryStats, StandaloneEncoderSource::Mask);
-                    if (!generated) {
-                        continue;
-                    }
-                    generatedMasks.insert(key);
-                    frameStats.renderEncoders++;
-                    frameStats.maskEncoders++;
-                    ctx.encoderBoundaryStats.noteLegacyStandalone(
-                        StandaloneEncoderSource::Mask);
-                }
-
-                texSlots[tb.index] = m_rts.getTexture(tbName);
-                texNames[tb.index] = tbName;
-                continue;
-            }
-
-            const std::string resolvedName = resolveLocalizedEffectTarget(pass, tbName);
-            const auto t = resolveTextureBinding(m_rts, m_textures, assets, resolvedName, timeSeconds,
-                                                 effectiveTextureBindingFallbackName(tb, &scene.properties),
-                                                 mediaTextureContext("effect-texture", pass, tb.index));
-            if (t) texSlots[tb.index] = t;
-            texNames[tb.index] = resolvedName;
-        }
-        for (const auto& [slot, name] : pass.binds) {
-            if (slot < 0 || slot >= 16) continue;
-            if (name == "previous") {
-                texSlots[slot] = current;
-                texNames[slot] = name;
-                continue;
-            }
-            if (name.rfind("masks/", 0) == 0) {
-                passUsesFileMask = true;
-                if (id<MTLTexture> fileMask = m_textures.tryLoadTexture(name, assets)) {
-                    std::string alignedName;
-                    id<MTLTexture> boundMask = geom.bindsNativeFileMasks
-                        ? fileMask
-                        : alignedMaskTextureForObject(name, fileMask, dst, &alignedName);
-                    texSlots[slot] = boundMask;
-                    texNames[slot] = (boundMask == fileMask) ? name : alignedName;
-                    applyMaskScissorForBinding(name, fileMask, boundMask, dst, passScissor);
-                    continue;
-                }
-
-                const std::string key = name;
-                if (!generatedMasks.contains(key)) {
-                    id<MTLTexture> dstMask = m_rts.getTexture(name);
-                    if (!dstMask || !maskSource) {
-                        continue;
-                    }
-                    Metal::ShaderKind mk = pickMaskShaderKind();
-                    prepareMaskGeneratorEncoder();
-                    std::array<id<MTLTexture>, 16> mslots = {maskSource, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-                    const FragmentUniforms mu{timeSeconds, vector_float2{(float)dstMask.width, (float)dstMask.height}, sceneMaskFlipYDefaultOn(),
-                                              vector_float2{1.0f, 1.0f}, vector_float2{0.0f, 0.0f}};
-                    const bool generated = drawFullscreen(
-                        cmd, dstMask, mslots, mk, 0, Metal::BlendMode::Disabled,
-                        mu, std::nullopt, false, false, std::nullopt, "maskGen",
-                        &ctx.encoderBoundaryStats, StandaloneEncoderSource::Mask);
-                    if (!generated) {
-                        continue;
-                    }
-                    generatedMasks.insert(key);
-                    frameStats.renderEncoders++;
-                    frameStats.maskEncoders++;
-                    ctx.encoderBoundaryStats.noteLegacyStandalone(
-                        StandaloneEncoderSource::Mask);
-                }
-                texSlots[slot] = m_rts.getTexture(name);
-                texNames[slot] = name;
-                continue;
-            }
-
-            const std::string resolvedName = resolveLocalizedEffectTarget(pass, name);
-            const auto bound = resolveTextureBinding(m_rts, m_textures, assets, resolvedName, timeSeconds, std::string(),
-                                                     mediaTextureContext("effect-bind", pass, slot));
-            if (bound) texSlots[slot] = bound;
-            texNames[slot] = resolvedName;
-        }
-}
 
 void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                           const SceneObject& obj,
@@ -5917,19 +929,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         }
     }
     auto queueComposeSceneComposite = [&](PendingComposeSceneComposite&& pending) -> bool {
-        if (!deferComposeSceneComposites ||
-            !ctx.activeComposeLayer.has_value() ||
-            !pending.dst) {
-            return false;
-        }
-        id<MTLTexture> dst = pending.dst;
-        ctx.activeComposeLayer->pendingSceneComposites.push_back(std::move(pending));
-        ctx.frameStats.composeDeferredComposites++;
-        full = dst;
-        fullKnownEmpty = false;
-        writtenRTs.insert((__bridge const void*)dst);
-        invalidateFullPingPongSync();
-        return true;
+        return queueComposeSceneCompositeCtx(
+            ctx, deferComposeSceneComposites, std::move(pending));
     };
 
     // -- Utility lambdas (originally in render() scope) --
@@ -6025,6 +1026,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 
     // Look up the pre-evaluated strategy/geometry/transform for this image layer.
     const EvaluatedLayerNode* evalNode = evaluatedScene.findNode(obj.id);
+    if (evalNode && evalNode->strategy.neutralOpacityBypassed) {
+        frameStats.effectIdentityBypassObjects++;
+    }
     const bool isVisible = evalNode ? evalNode->flags.visible : resolveObjectVisible(obj);
     // Invisible objects contribute nothing to the final image, so skip the
     // entire (potentially slow per-object-RT) render path for them.  This
@@ -7756,33 +2760,128 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             }
         }
     }
+
+    // Ordinary image quads are already expressed in clip space and use an
+    // identity MVP in the WE draw path, so the jittered scene projection above
+    // cannot move them. Apply the Temporal raster offset directly to their
+    // preprojected vertices. The object-motion capture below subtracts this
+    // exact offset again before retaining current/previous endpoints; its
+    // guide rasterizer then reapplies only the current jitter for coverage.
+    // Consequently a static layer produces zero motion while its color and
+    // guide coverage still land on the same subpixel sample.
+    const glm::vec2 temporalJitterClip =
+        temporalJitterClipOffset(ctx.resolution);
+    if (temporalJitterClip.x != 0.0f || temporalJitterClip.y != 0.0f) {
+        for (WEQuadVertex& vertex : clipQuadVertices) {
+            const glm::vec2 jittered = temporalJitteredClipPosition(
+                {vertex.px, vertex.py}, ctx.resolution);
+            vertex.px = jittered.x;
+            vertex.py = jittered.y;
+        }
+        if (shapeQuadPointClipVertices.has_value()) {
+            *shapeQuadPointClipVertices = clipQuadVertices;
+        }
+    }
+
+    // P3 ordinary-object motion provider. Capture the renderer's actual final
+    // clip quad after keyframes, script/audio mutations, parent transforms,
+    // camera parallax, alignment, rotation, and billboard projection have all
+    // been resolved. The host advances this sparse geometry exactly once per
+    // real frame; FI-only display ticks retain it unchanged.
+    //
+    // Autosize can replace this quad later during the final composite, Puppet
+    // needs per-vertex deformation, compose children live in an owner-local
+    // target, and framebuffer-feedback content is not representable by a rigid
+    // quad. Those routes deliberately remain untracked until their dedicated
+    // providers exist rather than emitting plausible-but-wrong motion.
+    std::optional<std::size_t> objectMotionGeometryIndex;
+    id<MTLTexture> pendingObjectMotionCoverageTexture = nil;
+    std::array<WEQuadVertex, 6> pendingObjectMotionCoverageQuad{};
+    float pendingObjectMotionCoverageAlphaScale = 1.0f;
+    bool pendingObjectMotionCoverageExact = false;
+    const bool ordinaryMotionGeometryEligible =
+        !obj.fullscreen && !obj.autosize &&
+        obj.puppetController == nullptr && obj.puppetFile.empty() &&
+        !shapeQuadPointGeometry;
+    const bool currentDepthGeometryEligible =
+        ctx.objectDepthGeometryOutputEnabled &&
+        obj.puppetController == nullptr && obj.puppetFile.empty();
+    if (ctx.objectMotionGeometryOutputEnabled &&
+        ctx.objectMotionGeometries != nullptr &&
+        compositeToScene && isVisible &&
+        !ctx.activeComposeLayer.has_value() &&
+        (ordinaryMotionGeometryEligible || currentDepthGeometryEligible)) {
+        const auto passReadsSceneTarget = [](const ScenePass& pass) {
+            return passReferencesSceneTarget(pass);
+        };
+        const bool readsSceneTarget =
+            std::any_of(obj.materialPasses.begin(), obj.materialPasses.end(),
+                        passReadsSceneTarget) ||
+            std::any_of(obj.effectPasses.begin(), obj.effectPasses.end(),
+                        [&](const ScenePass& pass) {
+                            return scenePassEffectVisible(pass) &&
+                                   passReadsSceneTarget(pass);
+                        });
+        if (!readsSceneTarget) {
+            SceneObjectMotionGeometry geometry;
+            geometry.objectId = obj.id;
+            geometry.sceneIndex = obj.sceneIndex;
+            geometry.topologyToken =
+                kSceneObjectMotionStandardQuadTopology;
+            geometry.contentWidth = objSize.x;
+            geometry.contentHeight = objSize.y;
+            constexpr std::array<std::size_t, 4> kMotionCorners = {0, 1, 2, 5};
+            for (std::size_t corner = 0; corner < kMotionCorners.size(); ++corner) {
+                const WEQuadVertex& vertex = clipQuadVertices[kMotionCorners[corner]];
+                // Color coverage is raster-jittered, but motion history must
+                // retain the reference-frame endpoints. The guide pass adds
+                // the current jitter back only to its raster position while
+                // computing previous-current vectors from these unjittered
+                // corners.
+                const glm::vec2 referenceClip =
+                    temporalReferenceClipPosition(
+                        {vertex.px, vertex.py}, ctx.resolution);
+                geometry.clipCorners[corner] = {
+                    referenceClip.x,
+                    referenceClip.y,
+                };
+            }
+            // Final alpha/UV ownership is resolved later by either the direct
+            // scene path or the regular final-copy path. Start Unknown so any
+            // early return or unsupported shader remains honest in the ledger.
+            geometry.coverageTopologyToken = 0;
+            geometry.coverageSourceIndex =
+                kInvalidSceneObjectMotionCoverageSourceIndex;
+            m_objectMotionCoverageCache.erase(obj.id);
+            m_objectMotionGeometryCache.insert_or_assign(obj.id, geometry);
+            objectMotionGeometryIndex =
+                ctx.objectMotionGeometries->size();
+            ctx.objectMotionGeometries->push_back(geometry);
+        } else {
+            m_objectMotionGeometryCache.erase(obj.id);
+            m_objectMotionCoverageCache.erase(obj.id);
+            if (ctx.objectDepthGeometryOutputEnabled) {
+                // A framebuffer-feedback layer cannot expose independent
+                // current alpha. Partial depth underneath it would describe
+                // the wrong visible owner, so fail the whole depth frame.
+                ctx.invalidateObjectMotionObservation(
+                    "framebuffer-feedback-layer", obj.id);
+            }
+        }
+    } else if (ctx.objectMotionGeometryOutputEnabled &&
+               compositeToScene &&
+               !ctx.activeComposeLayer.has_value()) {
+        m_objectMotionGeometryCache.erase(obj.id);
+        m_objectMotionCoverageCache.erase(obj.id);
+    }
     id<MTLTexture> fullCompositeTarget = full ? full : fullPrimary;
     const auto intersectWithViewportScissor =
         [&](std::optional<MTLScissorRect> scissor,
             id<MTLTexture> target,
             bool enabled,
             float guardPx) -> std::optional<MTLScissorRect> {
-            if (!enabled ||
-                !ctx.viewportCropActive ||
-                ctx.activeComposeLayer.has_value() ||
-                !target) {
-                return scissor;
-            }
-            const auto viewportScissor =
-                scissorFromUvRect(ctx.viewportVisibleUvRect, target, guardPx);
-            if (!viewportScissor.has_value()) {
-                return scissor;
-            }
-            if (!scissor.has_value()) {
-                return viewportScissor;
-            }
-            if (auto clipped = intersectScissorRects(*scissor, *viewportScissor)) {
-                return clipped;
-            }
-            // Empty intersection means this object is fully outside the final
-            // crop. Keep the original scissor for now rather than treating
-            // nullopt as "draw full target"; a later cull pass can skip it.
-            return scissor;
+            return intersectWithViewportScissorCtx(
+                ctx, scissor, target, enabled, guardPx);
         };
     // The Windows OL billboard uses the full viewport scissor. Let triangle
     // coverage clip it so motion cannot strand an outdated object AABB here.
@@ -7866,6 +2965,30 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         puppetSkinning.reset();
     }
 
+    const bool puppetMotionCandidateForFrame =
+        ctx.puppetMotionProviderActive && isVisible &&
+        (obj.puppetController != nullptr || !obj.puppetFile.empty());
+    bool puppetMotionPoseReadyForFrame = false;
+    if (puppetMotionCandidateForFrame) {
+        ctx.puppetMotionCandidateObjectIds.insert(obj.id);
+        if (puppetSkinning.has_value()) {
+            const std::size_t requiredBoneFloats =
+                static_cast<std::size_t>(std::max(puppetSkinning->boneCount, 0)) *
+                16u;
+            puppetMotionPoseReadyForFrame =
+                puppetSkinning->boneCount > 0 &&
+                puppetSkinning->hasVertices() &&
+                puppetSkinning->boneMatrices.size() >= requiredBoneFloats &&
+                puppetSkinning->previousBoneMatrices.size() >=
+                    requiredBoneFloats;
+        }
+        if (puppetMotionPoseReadyForFrame) {
+            ctx.puppetMotionPoseReadyObjectIds.insert(obj.id);
+        } else {
+            ctx.puppetMotionObservationComplete = false;
+        }
+    }
+
     static const bool kPuppetFinalSkinning = envFlag("SCENE_PUPPET_FINAL_SKINNING", true);
     const bool hasCachedPuppetMesh = puppetSkinning.has_value() &&
         puppetSkinning->cachedVertices != nullptr &&
@@ -7940,6 +3063,17 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         puppetSkinning.has_value() &&
         puppetRenderPlan.valid &&
         !puppetRenderPlan.clipPasses.empty();
+    const PuppetEffectRuntimePlan* puppetEffectRuntimePlan =
+        obj.puppetEffectRuntimePlan.get();
+    const PuppetSparseEffectPlan* puppetSparseEffectPlan =
+        obj.puppetSparseEffectPlan.get();
+    bool partitionFinalPuppetDraw =
+        envFlag("SCENE_PUPPET_UV_ISLAND_PARTITION_PROOF", false) &&
+        puppetSkinning.has_value() &&
+        puppetEffectRuntimePlan != nullptr &&
+        puppetEffectRuntimePlan->topology.valid &&
+        !puppetEffectRuntimePlan->topology.orderedRuns.empty() &&
+        !puppetHasClipPasses;
     const bool puppetClipDirectSceneCandidate =
         puppetHasClipPasses &&
         compositeToScene &&
@@ -8031,274 +3165,36 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         }
 
         if (directToSceneEligible) {
-            const bool d2sTrace = envFlag("SCENE_D2S_TRACE", false);
-            auto scissorLabel = [](const std::optional<MTLScissorRect>& sc) {
-                if (!sc.has_value()) return std::string("none");
-                std::ostringstream os;
-                os << sc->x << "," << sc->y << " " << sc->width << "x" << sc->height;
-                return os.str();
+            const ImageDirectSceneInputs directSceneInputs{
+                .clipQuadVertices = clipQuadVertices,
+                .fullCompositeScissor = fullCompositeScissor,
+                .restoreAutosizeCanvas = restoreAutosizeCanvas,
+                .logicalSize = logicalSize,
+                .visibleOffsetInLogical = visibleOffsetInLogical,
+                .croppedSize = croppedSize,
+                .baseTextureUvMax = baseTextureUvMax,
+                .deferComposeSceneComposites = deferComposeSceneComposites,
+                .objectAlpha = objectAlpha,
+                .objectColor4 = objectColor4,
+                .useBaseTexturePlacement = useBaseTexturePlacement,
+                .puppetHasClipPasses = puppetHasClipPasses,
+                .puppetMesh = puppetMeshForRender,
+                .puppetRenderPlan = &puppetRenderPlan,
+                .puppetModel = puppetModel,
+                .puppetMvp = puppetMvp,
+                .objectPositionScale = objPosScale,
+                .objectPositionOffset = objPosOffset,
+                .hasCachedPuppetMesh = hasCachedPuppetMesh,
+                .dumpObjectRt = dumpObjectRt,
+                .dumpObjectRtIndex = &dumpObjectRtIndex,
+                .mediaDebugEnabled = kMediaDebug,
+                .objectMotionGeometryIndex = objectMotionGeometryIndex,
+                .baseTextureName = baseTextureName,
             };
-            if (!pendingColorBlendBatch.empty()) {
-                flushPendingColorBlendBatch();
+            if (renderImageDirectToSceneCtx(
+                    ctx, obj, cur, pstate, directSceneInputs)) {
+                return;
             }
-
-            // Phase 3a: for autosize objects, narrow the padded clipQuad
-            // to the visible content subrect so the material shader renders
-            // only the cropped texture content at its correct scene position.
-            std::array<WEQuadVertex, 6> d2sClipQuad = clipQuadVertices;
-            std::optional<MTLScissorRect> d2sScissor = fullCompositeScissor;
-            if (restoreAutosizeCanvas &&
-                logicalSize.x > 0.0f && logicalSize.y > 0.0f) {
-                const float uL = visibleOffsetInLogical.x / logicalSize.x;
-                const float vT = visibleOffsetInLogical.y / logicalSize.y;
-                const float uR = (visibleOffsetInLogical.x + croppedSize.x) / logicalSize.x;
-                const float vB = (visibleOffsetInLogical.y + croppedSize.y) / logicalSize.y;
-
-                // Bilinear interpolation: P(u,v) = (1-u)(1-v)TL + u(1-v)TR + (1-u)v·BL + uv·BR
-                const auto& TL = clipQuadVertices[0]; // uv(0,0)
-                const auto& BL = clipQuadVertices[1]; // uv(0,1)
-                const auto& TR = clipQuadVertices[2]; // uv(1,0)
-                const auto& BR = clipQuadVertices[5]; // uv(1,1)
-                auto bilerp = [&](float u, float v) -> glm::vec3 {
-                    const float a = 1.0f - u, b = 1.0f - v;
-                    return glm::vec3(
-                        a*b*TL.px + u*b*TR.px + a*v*BL.px + u*v*BR.px,
-                        a*b*TL.py + u*b*TR.py + a*v*BL.py + u*v*BR.py,
-                        a*b*TL.pz + u*b*TR.pz + a*v*BL.pz + u*v*BR.pz);
-                };
-                const glm::vec3 visTL = bilerp(uL, vT);
-                const glm::vec3 visBL = bilerp(uL, vB);
-                const glm::vec3 visTR = bilerp(uR, vT);
-                const glm::vec3 visBR = bilerp(uR, vB);
-
-                d2sClipQuad = {
-                    makeWEQuadVertex(visTL, 0.0f, 0.0f),
-                    makeWEQuadVertex(visBL, 0.0f, baseTextureUvMax.y),
-                    makeWEQuadVertex(visTR, baseTextureUvMax.x, 0.0f),
-                    makeWEQuadVertex(visTR, baseTextureUvMax.x, 0.0f),
-                    makeWEQuadVertex(visBL, 0.0f, baseTextureUvMax.y),
-                    makeWEQuadVertex(visBR, baseTextureUvMax.x, baseTextureUvMax.y),
-                };
-                d2sScissor = scissorFromClipQuad(d2sClipQuad, fullCompositeTarget);
-                d2sScissor = intersectWithViewportScissor(d2sScissor,
-                                                          fullCompositeTarget,
-                                                          ctx.viewportSceneScissorEnabled,
-                                                          ctx.viewportSceneScissorGuardPx);
-            }
-            if (puppetSkinning.has_value()) {
-                // A skinned MDLV, rather than the authored image quad, owns
-                // the final draw extent.  Preserve only the global viewport
-                // crop; a quad-derived scissor clips bones that animate or
-                // assemble atlas islands beyond the source canvas.
-                d2sScissor = intersectWithViewportScissor(
-                    std::nullopt,
-                    fullCompositeTarget,
-                    ctx.viewportSceneScissorEnabled,
-                    ctx.viewportSceneScissorGuardPx);
-            }
-            if (d2sTrace) {
-                sLog.out("[D2S] obj=", obj.id,
-                         " name=", obj.name,
-                         " sceneIndex=", obj.sceneIndex,
-                         " fullRt=", fullRtName,
-                         " scissor=", scissorLabel(d2sScissor),
-                         " deferCompose=", deferComposeSceneComposites ? 1 : 0);
-            }
-
-            const auto& pass = obj.materialPasses[0];
-
-            std::array<id<MTLTexture>, 16> texSlots = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
-            std::array<std::string, 16> texNames = {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""};
-            texSlots[0] = current;
-
-            for (const auto& tb : pass.textures) {
-                if (tb.index < 0 || tb.index >= 16) continue;
-                const std::string tbName = effectiveTextureBindingName(tb, &scene.properties);
-                if (tbName == "previous") {
-                    texSlots[tb.index] = current;
-                    texNames[tb.index] = tbName;
-                    continue;
-                }
-                const auto t = resolveTextureBinding(m_rts, m_textures, assets, tb, &scene.properties,
-                                                     timeSeconds,
-                                                     mediaTextureContext("d2s-material-texture", pass, tb.index));
-                if (t) texSlots[tb.index] = t;
-                texNames[tb.index] = tbName;
-            }
-            for (const auto& [slot, name] : pass.binds) {
-                if (slot < 0 || slot >= 16) continue;
-                if (name == "previous") {
-                    texSlots[slot] = current;
-                    texNames[slot] = name;
-                    continue;
-                }
-                const auto bound = resolveTextureBinding(m_rts, m_textures, assets, name, timeSeconds, std::string(),
-                                                         mediaTextureContext("d2s-material-bind", pass, slot));
-                if (bound) texSlots[slot] = bound;
-                texNames[slot] = name;
-            }
-
-            std::map<std::string, int> combos = pass.combos;
-            for (const auto& [k, v] : pass.overrideCombos) combos[k] = v;
-            applySamplerComboDefaults(pass.shaderName, texNames, combos);
-            if (!combos.contains("MASK")) {
-                const int maskSlot = samplerComboSlot(pass.shaderName, "MASK", 1);
-                combos["MASK"] = (maskSlot >= 0 && maskSlot < 16 && texSlots[maskSlot] != nil) ? 1 : 0;
-            }
-            applyForceOpaqueAlphaCombo(pass, texNames, combos, objectAlpha);
-            applyPuppetCombos(combos);
-            const auto samplers = buildSamplerSlots(texNames);
-
-            // Determine scene composite blend mode (mirrors the normal composite path).
-            auto blending = pass.blending;
-            std::optional<uint8_t> blendOverride;
-            if (blending == WallpaperEngine::Data::Model::BlendingMode_Additive) {
-                blendOverride = (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Additive;
-            } else if (blending == WallpaperEngine::Data::Model::BlendingMode_Normal) {
-                if (objectAlpha < 0.999f || textureHasAlpha(texSlots[0])) {
-                    blendOverride = (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent;
-                } else {
-                    blendOverride = (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Normal;
-                }
-            } else {
-                blendOverride = (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent;
-            }
-
-            const auto writeMask = effectiveWriteMask(pass, /*isLastPass*/ true);
-            const auto sceneWriteMask = writeMask.has_value() ? writeMask : composeLocalSceneWriteMask;
-            // For fullscreen objects, apply aspect-fit scaling when rendering directly to scene.
-            const bool applyPlacement = useBaseTexturePlacement && (texSlots[0] == baseTexture);
-
-            if (deferComposeSceneComposites) {
-                if (!puppetSkinning.has_value()) {
-                    PendingComposeSceneComposite pending;
-                    pending.pass = &pass;
-                    pending.dst = full;
-                    pending.texSlots = texSlots;
-                    pending.texNames = texNames;
-                    pending.samplers = samplers;
-                    pending.combos = combos;
-                    pending.blendOverride = blendOverride;
-                    pending.objectAlpha = objectAlpha;
-                    pending.objectColor4 = objectColor4;
-                    pending.scissor = d2sScissor;
-                    pending.clipQuadVertices = d2sClipQuad;
-                    pending.writeMask = sceneWriteMask;
-                    if (queueComposeSceneComposite(std::move(pending))) {
-                        if (d2sTrace) {
-                            sLog.out("[D2S] queued obj=", obj.id, " name=", obj.name);
-                        }
-                        frameStats.directToSceneObjects++;
-                        m_activePuppetSkinning = nullptr;
-                        return;
-                    }
-                }
-                flushComposeDeferredSceneCompositesCtx(ctx);
-            }
-
-            // MDLV submesh/clipping path. Wallpaper Engine does not flatten a
-            // puppet mesh into one draw: clipping metadata partitions the raw
-            // index stream, renders mask-source submeshes into an R8 screen
-            // mask, and draws the target submesh with CLIPPINGTARGET. Amiya's
-            // right eye is 381 visible-mask + 276 clipped-target + 939 ordinary
-            // indices; drawing all 1596 with the base material misplaces its
-            // internal iris/highlight layers even though the outer mesh bounds
-            // are correct.
-            if (puppetHasClipPasses && puppetMeshForRender != nullptr) {
-                PuppetClipGraphDrawRequest clipRequest;
-                clipRequest.plan = &puppetRenderPlan;
-                clipRequest.mesh = puppetMeshForRender;
-                clipRequest.skinning = &*puppetSkinning;
-                clipRequest.pass = &pass;
-                clipRequest.colorTarget = full;
-                clipRequest.textures = texSlots;
-                clipRequest.textureNames = texNames;
-                clipRequest.combos = combos;
-                clipRequest.blendOverride = blendOverride;
-                clipRequest.objectAlpha = objectAlpha;
-                clipRequest.objectColor4 = objectColor4;
-                clipRequest.modelMatrix = puppetModel;
-                clipRequest.modelViewProjMatrix = puppetMvp;
-                clipRequest.scissor = d2sScissor;
-                clipRequest.uvScale = applyPlacement
-                    ? std::optional<vector_float2>(objPosScale) : std::nullopt;
-                clipRequest.uvOffset = applyPlacement
-                    ? std::optional<vector_float2>(objPosOffset) : std::nullopt;
-                clipRequest.writeMask = sceneWriteMask;
-                clipRequest.preserveColor = !fullKnownEmpty;
-                clipRequest.colorTargetKnownEmpty = fullKnownEmpty;
-                clipRequest.clearColor = fullKnownEmpty
-                    ? std::optional<MTLClearColor>(finalSceneClear) : std::nullopt;
-                clipRequest.stage = "direct_scene";
-                clipRequest.dumpMasks = dumpObjectRt;
-                clipRequest.dumpIndex = &dumpObjectRtIndex;
-                const PuppetClipGraphDrawResult clipResult =
-                    drawPuppetClipGraphCtx(ctx, obj, clipRequest);
-                if (clipResult.colorModified) fullKnownEmpty = false;
-                if (clipResult.success) {
-                    invalidateFullPingPongSync();
-                    writtenRTs.insert((__bridge const void*)full);
-                    frameStats.directToSceneObjects++;
-                    return;
-                }
-                // A partially executed clipping graph cannot safely fall back
-                // to a flattened full-mesh draw: that would double-blend the
-                // slices already emitted and recreate the original artifacts.
-                if (clipResult.colorModified) return;
-            }
-
-            // Activate puppet skinning for draw calls in this scope.
-            m_activePuppetSkinning = puppetSkinning.has_value() ? &*puppetSkinning : nullptr;
-            if (puppetSkinTraceObjectId() >= 0 && obj.id == puppetSkinTraceObjectId()) {
-                sLog.out("[PuppetSkinTrace] frame=", ctx.frameIndex,
-                         " obj=", obj.id,
-                         " route=d2s skin=", (m_activePuppetSkinning != nullptr) ? 1 : 0,
-                         " pass=", pass.shaderName,
-                         " cachedMesh=", hasCachedPuppetMesh ? 1 : 0);
-            }
-
-            const Metal::WEPipeline* scenePreflight = nullptr;
-            id<MTLRenderCommandEncoder> enc = ensureSceneEncoder(pass, full, combos, blendOverride,
-                                                                 !fullKnownEmpty, fullKnownEmpty,
-                                                                 fullKnownEmpty ? finalSceneClear : std::nullopt,
-                                                                 sceneWriteMask,
-                                                                 &scenePreflight);
-            if (enc) {
-                // For puppet skinning: use the standard scene MVP, same as the
-                // original WE. The model matrix transforms mesh local coords
-                // through the layer hierarchy into world space, then viewProj
-                // maps to clip space.
-                const bool didDraw = drawWEFullscreenIntoEncoder(enc, assets, scene, pass, full,
-                                                                 texSlots, &texNames, samplers,
-                                                                 combos, blendOverride, objectAlpha, objectColor4,
-                                                                 puppetSkinning.has_value() ? std::optional<glm::mat4>(puppetModel) : std::nullopt,
-                                                                 std::nullopt,
-                                                                 puppetSkinning.has_value() ? std::optional<glm::mat4>(puppetMvp) : std::nullopt,
-                                                                 d2sScissor,
-                                                                 applyPlacement ? std::optional<vector_float2>(objPosScale) : std::nullopt,
-                                                                 applyPlacement ? std::optional<vector_float2>(objPosOffset) : std::nullopt,
-                                                                 WEQuadSpace::Scene, puppetSkinning.has_value() ? std::optional<std::array<WEQuadVertex, 6>>() : d2sClipQuad,
-                                                                 timeSeconds, &sceneBindings,
-                                                                 sceneWriteMask, -1,
-                                                                 1.0f, std::nullopt, std::nullopt, 1.0f,
-                                                                 scenePreflight);
-                if (didDraw) {
-                    if (d2sTrace) {
-                        sLog.out("[D2S] drew obj=", obj.id, " name=", obj.name);
-                    }
-                    if (puppetSkinTraceObjectId() >= 0 && obj.id == puppetSkinTraceObjectId()) {
-                        sLog.out("[PuppetSkinTrace] frame=", ctx.frameIndex,
-                                 " obj=", obj.id,
-                                 " route=d2s_drawn skin=", puppetSkinning.has_value() ? 1 : 0);
-                    }
-                    fullKnownEmpty = false;
-                    invalidateFullPingPongSync();
-                    writtenRTs.insert((__bridge const void*)full);
-                    frameStats.directToSceneObjects++;
-                    return;
-                }
-            }
-            // Fall through to regular path if draw failed.
         }
     }
 
@@ -9086,6 +3982,13 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         }
         return coverageTexture;
     };
+	    auto notePuppetMotionEncoded = [&](bool reachedTemporalTarget) {
+            if (puppetMotionCandidateForFrame &&
+                puppetMotionPoseReadyForFrame &&
+                reachedTemporalTarget) {
+                ctx.puppetMotionEncodedObjectIds.insert(obj.id);
+            }
+        };
 	    auto encodeLocalMotionToTemporal =
 	        [&](id<MTLTexture> localMotion,
 	            id<MTLTexture> localCoverage,
@@ -9286,6 +4189,58 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	            }
             if (!pso) return false;
 
+            bool depthOwnershipRetained = false;
+            if (ctx.objectDepthGeometryOutputEnabled &&
+                !writingComposeMotion &&
+                motionTarget == ctx.temporalMotionTexture &&
+                objectMotionGeometryIndex.has_value() &&
+                ctx.objectMotionGeometries &&
+                *objectMotionGeometryIndex <
+                    ctx.objectMotionGeometries->size()) {
+                const auto& existingGeometry =
+                    (*ctx.objectMotionGeometries)[
+                        *objectMotionGeometryIndex];
+                depthOwnershipRetained =
+                    existingGeometry.coverageTopologyToken != 0 &&
+                    existingGeometry.coverageSourceIndex !=
+                        kInvalidSceneObjectMotionCoverageSourceIndex;
+                if (useCoverageMask) {
+                    const SceneObjectMotionCoverageMode depthCoverageMode =
+                        coverageMode > 1.5f
+                            ? SceneObjectMotionCoverageMode::Red
+                            : SceneObjectMotionCoverageMode::Alpha;
+                    depthOwnershipRetained =
+                        registerObjectMotionCoverageCtx(
+                            ctx,
+                            obj.id,
+                            *objectMotionGeometryIndex,
+                            localCoverage,
+                            motionCopyVertices,
+                            1.0f,
+                            depthCoverageMode);
+                }
+            }
+            if (ctx.objectDepthGeometryOutputEnabled &&
+                !writingComposeMotion &&
+                motionTarget == ctx.temporalMotionTexture &&
+                !depthOwnershipRetained &&
+                sourceAlreadyInSceneTarget &&
+                useCoverageMask &&
+                !motionCopyDebugActive) {
+                const SceneObjectMotionCoverageMode depthCoverageMode =
+                    coverageMode > 1.5f
+                        ? SceneObjectMotionCoverageMode::Red
+                        : SceneObjectMotionCoverageMode::Alpha;
+                depthOwnershipRetained =
+                    registerStandaloneObjectDepthCoverageCtx(
+                        ctx,
+                        obj.id,
+                        obj.sceneIndex,
+                        localCoverage,
+                        motionCopyVertices,
+                        depthCoverageMode);
+            }
+
             const bool queueComposeMotionCopy =
                 deferComposeMotionCopies &&
                 writingComposeMotion &&
@@ -9298,9 +4253,9 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                PendingShaderMotionComposite pending;
 	                pending.localMotion = localMotion;
 	                pending.localCoverage = useCoverageMask ? localCoverage : nil;
-                pending.vertices = motionCopyVertices;
-                pending.scissor = motionScissor;
-                pending.params = motionParams;
+	                pending.vertices = motionCopyVertices;
+	                pending.scissor = motionScissor;
+	                pending.params = motionParams;
                 ctx.activeComposeLayer->pendingMotionComposites.push_back(std::move(pending));
                 ctx.activeComposeLayer->hasMotionOutput = true;
                 ctx.activeComposeLayer->hasMotionCoverage = true;
@@ -9328,7 +4283,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	            }
 
             const bool queueTemporalMotionCopy =
-                deferTemporalMotionCopies &&
+                (deferTemporalMotionCopies ||
+                 ctx.objectDepthGeometryOutputEnabled) &&
                 !writingComposeMotion &&
                 motionTarget == ctx.temporalMotionTexture &&
                 !sourceAlreadyInSceneTarget &&
@@ -9341,6 +4297,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 pending.vertices = motionCopyVertices;
                 pending.scissor = motionScissor;
                 pending.params = motionParams;
+                pending.depthOwnershipObjectId = obj.id;
+                pending.depthOwnershipSceneIndex = obj.sceneIndex;
+                if (puppetMotionCandidateForFrame &&
+                    puppetMotionPoseReadyForFrame) {
+                    pending.puppetObjectId = obj.id;
+                }
                 ctx.pendingTemporalMotionComposites.push_back(std::move(pending));
                 frameStats.shaderMotionTemporalQueuedComposites++;
                 if (envFlag("SCENE_SHADER_MOTION_TRACE", false)) {
@@ -9363,6 +4325,16 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                     }
                 }
                 return true;
+            }
+
+            if (ctx.objectDepthGeometryOutputEnabled &&
+                !writingComposeMotion &&
+                motionTarget == ctx.temporalMotionTexture &&
+                !depthOwnershipRetained) {
+                // This direct/debug route does not retain the exact coverage
+                // item needed by the post-scene current-depth pass.
+                ctx.invalidateObjectMotionObservation(
+                    "unretained-direct-motion", obj.id);
             }
 
 	            endSceneEncoder(EncoderBreakReason::MotionBoundary);
@@ -9479,400 +4451,174 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             if (writingComposeMotion && ctx.activeComposeLayer.has_value()) {
                 ctx.activeComposeLayer->hasMotionOutput = true;
             }
+            notePuppetMotionEncoded(
+                motionTarget == ctx.temporalMotionTexture &&
+                !writingComposeMotion);
             return true;
         };
 
-    bool materialPrepassCacheHit = false;
-    bool materialPrepassCacheCandidate = false;
-    uint64_t materialPrepassCacheHash = 0;
-    id<MTLTexture> materialPrepassCacheDst = nil;
-    std::string materialPrepassCacheDstName;
-    bool materialPrepassCacheUseStableDst = false;
-    const bool materialPrepassCacheInCompose = ctx.activeComposeLayer.has_value();
-    static const bool kMaterialPrepassCacheEnabled =
-        envFlag("SCENE_MATERIAL_PREPASS_CACHE", true);
-    static const bool kComposeMaterialPrepassCacheEnabled =
-        envFlag("SCENE_COMPOSELAYER_FBO_MATERIAL_PREPASS_CACHE", true);
-    static const bool kPreparedPassBindings =
-        envFlag("SCENE_PREPARED_PASS_BINDINGS", true);
-    static const bool kMaterialPrepassCacheTrace =
-        envFlag("SCENE_MATERIAL_PREPASS_TRACE", false);
-    static const bool kComposeMaterialPrepassCacheTrace =
-        envFlag("SCENE_COMPOSELAYER_FBO_MATERIAL_PREPASS_TRACE", false);
-    const bool materialPrepassCacheEnabled =
-        kMaterialPrepassCacheEnabled &&
-        (!materialPrepassCacheInCompose || kComposeMaterialPrepassCacheEnabled);
-    const bool materialPrepassCacheTrace =
-        kMaterialPrepassCacheTrace ||
-        (materialPrepassCacheInCompose && kComposeMaterialPrepassCacheTrace);
-    // A texture-effects Puppet applies its bones only in the final scene
-    // composite. Its source material prepass is therefore independent of the
-    // animated pose and can use the same content-hash cache as an ordinary
-    // image. Direct-scene/clipped and albedo-route Puppets remain excluded.
-    static const bool kPuppetTexturePrepassCache =
-        envFlag("SCENE_PUPPET_TEXTURE_PREPASS_CACHE", true);
-    const bool puppetTexturePrepassCacheSafe =
-        kPuppetTexturePrepassCache &&
-        obj.puppetController != nullptr &&
-        usePuppetFinalSkinning &&
-        textureSpaceEffectPuppetFinalCandidate &&
-        !puppetAlbedoRendered;
-    if (materialPrepassCacheTrace && !skipMaterialAndEffects && !obj.materialPasses.empty()) {
-        sLog.out("[MaterialPrepassCacheTrace] obj=", obj.id, " stage=precheck",
-                 " compose=", materialPrepassCacheInCompose ? 1 : 0, " enabled=", materialPrepassCacheEnabled ? 1 : 0,
-                 " matPasses=", (int)obj.materialPasses.size(), " colorBlend=", obj.colorBlendMode,
-                 " puppet=", obj.puppetController != nullptr ? 1 : 0, " text=", obj.textLayer ? 1 : 0,
-                 " alphaAnim=", obj.alphaAnimation.has_value() ? 1 : 0, " current=", current != nil ? 1 : 0,
-                 " pingA=", pingTexA != nil ? 1 : 0, " pingB=", pingTexB != nil ? 1 : 0);
+    // PUEC is a registered-candidate route. The GUI setting admits the
+    // bounded candidate without an environment capability key; headless/env
+    // activation retains the exact-plan-key gate in the executor.
+    static const bool kDisablePuppetEffects = []() {
+        const char* value = ::getenv("SCENE_PUPPET_DISABLE_EFFECTS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    const bool skipPuppetEffects =
+        kDisablePuppetEffects && puppetAlbedoRendered;
+    const bool puecExperimentalSettingEnabled =
+        ctx.puppetEffectCompactionEnabled;
+    const bool puecRouteRequested =
+        puecExperimentalSettingEnabled ||
+        envFlag("SCENE_PUPPET_UV_ISLAND_COMPACTION", false);
+    const bool psteRouteRequested =
+        ctx.puppetSparseTemporalEffectsEnabled ||
+        envFlag("SCENE_PUPPET_SPARSE_TEMPORAL_EFFECT", false);
+    const bool psteRouteEnabled =
+        psteRouteRequested && puppetSparseEffectPlan != nullptr &&
+        puppetSparseEffectPlan->logicalSparseEligible;
+    const bool puecCandidateRegistered =
+        puppetEffectRuntimePlan != nullptr &&
+        findPuppetEffectCandidate(
+            puppetEffectRuntimePlan->planIdentitySha256).has_value();
+    const bool puecRouteEnabled =
+        puecRouteRequested && puecCandidateRegistered && !psteRouteEnabled;
+    const bool puecDirectSourceEnabled =
+        envFlag("SCENE_PUEC_DIRECT_SOURCE", true);
+
+    PuppetEffectCompactExecutionResult puppetCompactResult;
+    bool puppetCompactEffectsCommitted = false;
+    bool puppetCompactFinalUvPrepacked = false;
+    PuppetSparseEffectExecutionResult puppetSparseResult;
+    bool puppetSparsePrefixCommitted = false;
+    size_t puppetSparsePrefixEndPassIndex = 0;
+    auto adoptPuppetCompactResult = [&]() -> bool {
+        if (!puppetCompactResult.committed) return false;
+        current = puppetCompactResult.current;
+        currentRtName = puppetCompactResult.currentName;
+        drawPassIndex += static_cast<int>(
+            puppetCompactResult.drawCursorAdvance);
+        currentMotion = nil;
+        currentMotionCoverage = nil;
+        currentMotionPrefersReactiveMask = false;
+        currentIsStraightEffectSource = false;
+        maskSource = current;
+        puppetCompactEffectsCommitted = true;
+        return true;
+    };
+    auto adoptPuppetSparseResult = [&]() -> bool {
+        if (!puppetSparseResult.committed) return false;
+        current = puppetSparseResult.current;
+        currentRtName = puppetSparseResult.currentName;
+        drawPassIndex += static_cast<int>(
+            puppetSparseResult.drawCursorAdvance);
+        currentMotion = nil;
+        currentMotionCoverage = nil;
+        currentMotionPrefersReactiveMask = false;
+        currentIsStraightEffectSource = false;
+        maskSource = current;
+        puppetSparsePrefixCommitted = true;
+        puppetSparsePrefixEndPassIndex =
+            puppetSparseResult.prefixEndPassIndex;
+        cur.mainPing.restoreCacheHit(MainPingCachePlacement::StableExternal);
+        return true;
+    };
+
+    const ScenePass* puecDirectSourcePass =
+        obj.materialPasses.size() == 1
+            ? &obj.materialPasses.front()
+            : nullptr;
+    const bool puecDirectMaterialPrimaryOnly =
+        puecDirectSourcePass != nullptr &&
+        !puecDirectSourcePass->source.has_value() &&
+        !puecDirectSourcePass->target.has_value() &&
+        puecDirectSourcePass->binds.empty() &&
+        std::all_of(
+            puecDirectSourcePass->textures.begin(),
+            puecDirectSourcePass->textures.end(),
+            [](const auto& binding) { return binding.index == 0; });
+    const bool puecHasMotionDependency =
+        localShaderMotionRtEnabled || currentMotion != nil ||
+        ctx.objectDepthGeometryOutputEnabled;
+    const PuppetEffectDirectSourceDecision puecDirectDecision =
+        decidePuppetEffectDirectSource(PuppetEffectDirectSourceFacts{
+            .routeEnabled = puecRouteEnabled,
+            .directEmissionEnabled = puecDirectSourceEnabled,
+            .planAvailable = puppetEffectRuntimePlan != nullptr &&
+                             puppetEffectRuntimePlan->admitted,
+            .textureSpaceFinalRoute =
+                textureSpaceEffectPuppetFinalCandidate,
+            .finalSkinning = usePuppetFinalSkinning,
+            .exactlyOneMaterialPass = puecDirectSourcePass != nullptr,
+            .supportedMaterialShader =
+                puecDirectSourcePass != nullptr &&
+                puecDirectSourcePass->shaderName == "genericimage4",
+            .materialDataflowPrimaryOnly =
+                puecDirectMaterialPrimaryOnly,
+            .identitySourcePlacement =
+                !useBaseTexturePlacement && !baseTextureNeedsUvCrop,
+            .sourceAvailable =
+                current != nil && baseTexture != nil && current == baseTexture,
+            .destinationAvailable = pingTexA != nil,
+            .hasClipPasses = puppetHasClipPasses,
+            .hasDeferredFinalPass =
+                deferredFinalSceneEffectIndex.has_value(),
+            .hasMotionOutput = puecHasMotionDependency,
+            .usesSubrectCanvas = usesSubrectCanvas,
+        });
+    if (!skipMaterialAndEffects && !skipPuppetEffects &&
+        puecDirectDecision.allowed) {
+        PuppetEffectCompactExecutionRequest compactRequest;
+        compactRequest.plan = puppetEffectRuntimePlan;
+        compactRequest.source = current;
+        compactRequest.destinationPixelFormat = pingTexA.pixelFormat;
+        compactRequest.sourceName = baseTextureName;
+        compactRequest.sourceMaterialPass = puecDirectSourcePass;
+        compactRequest.objectAlpha = objectAlpha;
+        compactRequest.objectColor = objectColor4;
+        compactRequest.routeEnabled = puecRouteEnabled;
+        compactRequest.allowExperimentalCandidate =
+            puecExperimentalSettingEnabled;
+        compactRequest.directSourceEmission = true;
+        compactRequest.sourceTexturePreservesStraightAlpha =
+            m_textures.preservesAuthoredStraightAlpha(baseTextureName);
+        compactRequest.sourceIsStraightEffectSource =
+            pulseStraightEffectSource;
+        compactRequest.hasClipPasses = puppetHasClipPasses;
+        compactRequest.hasDeferredFinalPass =
+            deferredFinalSceneEffectIndex.has_value();
+        compactRequest.hasMotionOutput = puecHasMotionDependency;
+        compactRequest.usesSubrectCanvas = usesSubrectCanvas;
+        puppetCompactResult = executePuppetEffectCompact(
+            ctx, obj, cur, compactRequest);
+        adoptPuppetCompactResult();
     }
-    if (!skipMaterialAndEffects && materialPrepassCacheEnabled && obj.materialPasses.size() == 1 &&
-        (obj.puppetController == nullptr || puppetTexturePrepassCacheSafe) &&
-        !obj.textLayer && !puppetAlbedoRendered && !obj.alphaAnimation.has_value() &&
-        current && pingTexA) {
-        const ScenePass &pass = obj.materialPasses[0];
-        const PreparedObjectFacts* preparedFacts =
-            kPreparedPassBindings ? preparedObjectFactsFor(obj) : nullptr;
-        const bool usePreparedMaterialFacts =
-            preparedFacts && preparedFacts->materialPrepassFactsValid;
-        auto textureBindingDynamicForCache = [&](const std::string &name) {
-            if (name.empty())
-                return false;
-            if (name == "previous")
-                return true;
-            if (name == "$mediaPreviousThumbnail" || name == "$mediaThumbnail")
-                return true;
-            if (isRtName(name))
-                return true;
-            if (scene.videoControls.find(name) != scene.videoControls.end())
-                return true;
-            if (m_textures.spritesheetInfo(name).has_value())
-                return true;
-            return false;
-        };
 
-        bool bindingsStable = false;
-        if (usePreparedMaterialFacts &&
-            !preparedFacts->materialBindingsNeedRuntimeResolution) {
-            bindingsStable = preparedFacts->materialBindingsStableExceptSpritesheets;
-            if (bindingsStable) {
-                for (const std::string& name : preparedFacts->materialSpritesheetCandidateNames) {
-                    if (m_textures.spritesheetInfo(name).has_value()) {
-                        bindingsStable = false;
-                        break;
-                    }
-                }
-            }
-        } else {
-            bindingsStable = !pass.source.has_value() && !pass.target.has_value();
-            if (bindingsStable) {
-                for (const auto &tb : pass.textures) {
-                    const std::string tbName = effectiveTextureBindingName(tb, &scene.properties);
-                    if (textureBindingDynamicForCache(tbName)) {
-                        bindingsStable = false;
-                        break;
-                    }
-                }
-            }
-            if (bindingsStable) {
-                for (const auto &[slot, name] : pass.binds) {
-                    (void)slot;
-                    if (textureBindingDynamicForCache(name)) {
-                        bindingsStable = false;
-                        break;
-                    }
-                }
-            }
-        }
-
-        int untargetedNonDeferredEffectPasses = 0;
-        bool effectsKeepPingAStable = true;
-        bool stableDstCompatibleEffects = true;
-        for (size_t effectPassIndex = 0; effectPassIndex < obj.effectPasses.size(); ++effectPassIndex) {
-            const auto &effectPass = obj.effectPasses[effectPassIndex];
-            if (!scenePassEffectVisible(effectPass))
-                continue;
-            if (effectPass.type == PassType::Swap) {
-                // Even one authored Swap can redirect the following implicit
-                // write back into ping A and overwrite a material cache stored
-                // there. Conservatively select the independent stable cache;
-                // simulating full parity here is not worth a false-safe hit.
-                effectsKeepPingAStable = false;
-                continue;
-            }
-            if (deferredFinalSceneEffectIndex.has_value() && effectPassIndex == *deferredFinalSceneEffectIndex) {
-                continue;
-            }
-            if (effectPass.source.has_value()) {
-                stableDstCompatibleEffects = false;
-            }
-            if (effectPass.target.has_value()) {
-                effectsKeepPingAStable = false;
-                stableDstCompatibleEffects = false;
-                break;
-            }
-            for (const auto &tb : effectPass.textures) {
-                const std::string tbName = effectiveTextureBindingName(tb, &scene.properties);
-                if (tbName != "previous" && isRtName(tbName)) {
-                    stableDstCompatibleEffects = false;
-                    break;
-                }
-            }
-            for (const auto &[slot, name] : effectPass.binds) {
-                (void)slot;
-                if (name != "previous" && isRtName(name)) {
-                    stableDstCompatibleEffects = false;
-                    break;
-                }
-            }
-            untargetedNonDeferredEffectPasses++;
-            if (untargetedNonDeferredEffectPasses > 1) {
-                effectsKeepPingAStable = false;
-            }
-        }
-
-        const bool materialShaderCacheable = usePreparedMaterialFacts
-            ? preparedFacts->materialShaderCacheable
-            : (pass.shaderName.empty() || pass.shaderName == "flat" ||
-               pass.shaderName == "genericimage2" || pass.shaderName == "genericimage3" ||
-               pass.shaderName == "genericimage4");
-        const bool blendCacheable = usePreparedMaterialFacts
-            ? preparedFacts->materialBlendCacheable
-            : (pass.blending == WallpaperEngine::Data::Model::BlendingMode_Normal ||
-               pass.blending == WallpaperEngine::Data::Model::BlendingMode_Translucent ||
-               pass.blending == WallpaperEngine::Data::Model::BlendingMode_Additive);
-        const bool stableDstCacheEnabled = envFlag("SCENE_MATERIAL_PREPASS_CACHE_STABLE_RT", true);
-        const bool layerCompositeSourceNeedsStableMaterialCache =
-            imageLayerCompositeSource && untargetedNonDeferredEffectPasses > 0;
-        const bool materialDstCacheable =
-            (effectsKeepPingAStable && !layerCompositeSourceNeedsStableMaterialCache) ||
-            (stableDstCacheEnabled && stableDstCompatibleEffects);
-
-        // A Puppet cache hit is accepted only when the following effect chain
-        // leaves pingA intact. A multi-effect chain would require a dedicated
-        // persistent material-cache RT; saving one material encoder is not
-        // worth that extra graphics residency.
-        materialPrepassCacheCandidate =
-            bindingsStable && materialDstCacheable && materialShaderCacheable && blendCacheable &&
-            (!puppetTexturePrepassCacheSafe || effectsKeepPingAStable);
-        if (materialPrepassCacheTrace) {
-            sLog.out("[MaterialPrepassCacheTrace] obj=", obj.id, " stage=candidate",
-                     " compose=", materialPrepassCacheInCompose ? 1 : 0, " bindingsStable=", bindingsStable ? 1 : 0,
-                     " effectsKeepPingAStable=", effectsKeepPingAStable ? 1 : 0,
-                     " stableDstCache=", stableDstCacheEnabled ? 1 : 0,
-                     " stableDstCompatibleEffects=", stableDstCompatibleEffects ? 1 : 0,
-                     " layerSourceStable=", layerCompositeSourceNeedsStableMaterialCache ? 1 : 0,
-                     " materialShaderCacheable=", materialShaderCacheable ? 1 : 0,
-                     " blendCacheable=", blendCacheable ? 1 : 0, " shader=", pass.shaderName,
-                     " effectPasses=", (int)obj.effectPasses.size(),
-                     " untargetedNonDeferred=", untargetedNonDeferredEffectPasses);
-        }
-
-        if (materialPrepassCacheCandidate) {
-            auto hashBytes = [&](const void *data, size_t len) {
-                const uint8_t *p = static_cast<const uint8_t *>(data);
-                for (size_t i = 0; i < len; ++i) {
-                    materialPrepassCacheHash ^= (uint64_t)p[i];
-                    materialPrepassCacheHash *= 1099511628211ull;
-                }
-            };
-            auto hashValue = [&](const auto &value) { hashBytes(&value, sizeof(value)); };
-            auto hashString = [&](const std::string &s) {
-                const size_t n = s.size();
-                hashValue(n);
-                if (!s.empty())
-                    hashBytes(s.data(), s.size());
-            };
-            auto hashStringMap = [&](const std::map<std::string, int> &m) {
-                const size_t n = m.size();
-                hashValue(n);
-                for (const auto &[k, v] : m) {
-                    hashString(k);
-                    hashValue(v);
-                }
-            };
-            auto hashSetting = [&](const WallpaperEngine::Data::Model::UserSettingUniquePtr &setting) {
-                const bool hasSetting = (bool)setting;
-                hashValue(hasSetting);
-                if (!setting)
-                    return;
-                const bool hasValue = (bool)setting->value;
-                hashValue(hasValue);
-                if (setting->condition.has_value()) {
-                    const bool hasCondition = true;
-                    hashValue(hasCondition);
-                    hashString(setting->condition->name);
-                    hashString(setting->condition->condition);
-                } else {
-                    const bool hasCondition = false;
-                    hashValue(hasCondition);
-                }
-                if (!setting->value)
-                    return;
-
-                using DynamicValue = WallpaperEngine::Data::Model::DynamicValue;
-                const auto type = setting->value->getType();
-                hashValue(type);
-                switch (type) {
-                case DynamicValue::UnderlyingType::IVec4: {
-                    const auto v = setting->value->getIVec4();
-                    hashBytes(&v, sizeof(v));
-                } break;
-                case DynamicValue::UnderlyingType::IVec3: {
-                    const auto v = setting->value->getIVec3();
-                    hashBytes(&v, sizeof(v));
-                } break;
-                case DynamicValue::UnderlyingType::IVec2: {
-                    const auto v = setting->value->getIVec2();
-                    hashBytes(&v, sizeof(v));
-                } break;
-                case DynamicValue::UnderlyingType::Vec4: {
-                    const auto v = setting->value->getVec4();
-                    hashBytes(&v, sizeof(v));
-                } break;
-                case DynamicValue::UnderlyingType::Vec3: {
-                    const auto v = setting->value->getVec3();
-                    hashBytes(&v, sizeof(v));
-                } break;
-                case DynamicValue::UnderlyingType::Vec2: {
-                    const auto v = setting->value->getVec2();
-                    hashBytes(&v, sizeof(v));
-                } break;
-                case DynamicValue::UnderlyingType::Float: {
-                    const float v = setting->value->getFloat();
-                    hashValue(v);
-                } break;
-                case DynamicValue::UnderlyingType::Int: {
-                    const int v = setting->value->getInt();
-                    hashValue(v);
-                } break;
-                case DynamicValue::UnderlyingType::Boolean: {
-                    const bool v = setting->value->getBool();
-                    hashValue(v);
-                } break;
-                case DynamicValue::UnderlyingType::String: {
-                    hashString(setting->value->getString());
-                } break;
-                case DynamicValue::UnderlyingType::Null:
-                default:
-                    break;
-                }
-            };
-            auto hashSettingMap = [&](const WallpaperEngine::Data::Model::ShaderConstantMap &m) {
-                const size_t n = m.size();
-                hashValue(n);
-                for (const auto &[k, v] : m) {
-                    hashString(k);
-                    hashSetting(v);
-                }
-            };
-
-            materialPrepassCacheUseStableDst =
-                !effectsKeepPingAStable || layerCompositeSourceNeedsStableMaterialCache;
-            if (materialPrepassCacheUseStableDst) {
-                materialPrepassCacheDstName = "_rt_imageLayerMaterialCache_" + std::to_string(obj.id);
-                scene.rts.create(materialPrepassCacheDstName);
-                m_rts.configureExtent(
-                    materialPrepassCacheDstName,
-                    RenderTargetExtent{
-                        .physical = {scaledW, scaledH},
-                        .logical = {objW, objH},
-                        .domain = (scaledW < objW || scaledH < objH)
-                            ? RenderResolutionDomain::ObjectInternal
-                            : RenderResolutionDomain::AuthoredExact,
-                        .uniformSemantic = ResolutionUniformSemantic::AuthoredLogical,
-                        .resolutionEpoch = ctx.resolution.epoch,
-                    });
-                materialPrepassCacheDst = m_rts.getTexture(materialPrepassCacheDstName);
-                if (!materialPrepassCacheDst) {
-                    materialPrepassCacheCandidate = false;
-                }
-            } else {
-                materialPrepassCacheDst = pingTexA;
-                materialPrepassCacheDstName = pingA;
-            }
-
-            if (materialPrepassCacheCandidate) {
-                materialPrepassCacheHash = 0xcbf29ce484222325ull;
-                hashValue(materialPrepassCacheInCompose);
-                const int composeOwnerId = materialPrepassCacheInCompose ? ctx.activeComposeLayer->composeOwnerId : -1;
-                hashValue(composeOwnerId);
-                hashValue(materialPrepassCacheUseStableDst);
-                hashString(pass.shaderName);
-                hashValue(pass.blending);
-                hashValue(pass.alphaWriting);
-                hashValue(obj.colorBlendMode);
-                hashStringMap(pass.combos);
-                hashStringMap(pass.overrideCombos);
-                hashSettingMap(pass.constants);
-                hashSettingMap(pass.overrideConstants);
-                size_t textureCount = pass.textures.size();
-                hashValue(textureCount);
-                for (const auto &tb : pass.textures) {
-                    hashValue(tb.index);
-                    hashString(effectiveTextureBindingName(tb, &scene.properties));
-                    hashString(effectiveTextureBindingFallbackName(tb, &scene.properties));
-                    hashString(tb.userTexturePropertyName);
-                }
-                size_t bindCount = pass.binds.size();
-                hashValue(bindCount);
-                for (const auto &[slot, name] : pass.binds) {
-                    hashValue(slot);
-                    hashString(name);
-                }
-                hashString(baseTextureName);
-                hashValue(objectAlpha);
-                hashBytes(&objectColor4, sizeof(objectColor4));
-                hashBytes(&effectCanvasSize, sizeof(effectCanvasSize));
-                hashBytes(&croppedSize, sizeof(croppedSize));
-                hashBytes(&visibleOffsetInLogical, sizeof(visibleOffsetInLogical));
-                hashBytes(&effectGuardPadPx, sizeof(effectGuardPadPx));
-                hashBytes(&baseTextureUvMax, sizeof(baseTextureUvMax));
-                hashValue(useBaseTexturePlacement);
-                hashBytes(&objPosScale, sizeof(objPosScale));
-                hashBytes(&objPosOffset, sizeof(objPosOffset));
-                hashValue(usesSubrectCanvas);
-                hashValue(mainScale);
-                hashValue(scaledW);
-                hashValue(scaledH);
-                hashValue(ctx.resolution.epoch);
-
-                const auto cacheIt = m_materialPrepassCache.find(obj.id);
-                materialPrepassCacheHit = cacheIt != m_materialPrepassCache.end() && cacheIt->second.valid &&
-                                          cacheIt->second.hash == materialPrepassCacheHash &&
-                                          cacheIt->second.width == (int)materialPrepassCacheDst.width &&
-                                          cacheIt->second.height == (int)materialPrepassCacheDst.height;
-                if (materialPrepassCacheHit) {
-                    ctx.frameStats.materialCacheHits++;
-                    if (materialPrepassCacheInCompose) {
-                        ctx.frameStats.composeMaterialCacheHits++;
-                    }
-                    current = materialPrepassCacheDst;
-                    currentRtName = materialPrepassCacheDstName;
-                    currentIsStraightEffectSource =
-                        pulseStraightEffectSource &&
-                        !obj.materialPasses.empty() &&
-                        !obj.materialPasses.back().target.has_value() &&
-                        obj.materialPasses.back().shaderName.rfind("genericimage", 0) == 0;
-                    maskSource = current;
-                    cur.mainPing.restoreCacheHit(
-                        materialPrepassCacheUseStableDst
-                            ? MainPingCachePlacement::StableExternal
-                            : MainPingCachePlacement::SideA);
-                    drawPassIndex += (int)obj.materialPasses.size();
-                    writtenRTs.insert((__bridge const void *)current);
-                } else {
-                    ctx.frameStats.materialCacheMisses++;
-                    if (materialPrepassCacheInCompose) {
-                        ctx.frameStats.composeMaterialCacheMisses++;
-                    }
-                }
-            }
-        }
-    }
+    const MaterialPrepassCachePlan materialPrepassCache =
+        puppetCompactEffectsCommitted
+            ? MaterialPrepassCachePlan{}
+            : prepareMaterialPrepassCacheCtx(
+                ctx, obj, cur, pstate, skipMaterialAndEffects,
+                usePuppetFinalSkinning, textureSpaceEffectPuppetFinalCandidate,
+                imageLayerCompositeSource, deferredFinalSceneEffectIndex,
+                pulseStraightEffectSource,
+                EffectPassGeometry{
+                    usesSubrectCanvas,
+                    textureSpaceEffectPuppetFinalCandidate,
+                    croppedSize,
+                    effectCanvasSize,
+                    visibleOffsetInLogical,
+                    effectGuardPadPx,
+                },
+                baseTextureName, objectAlpha, objectColor4, baseTextureUvMax,
+                useBaseTexturePlacement, objPosScale, objPosOffset,
+                mainScale, scaledW, scaledH, objW, objH, pingA,
+                maskSource, currentIsStraightEffectSource);
 
     spImageStage.reset();
 
-    if (!skipMaterialAndEffects && !materialPrepassCacheHit) {
+    if (!skipMaterialAndEffects && !puppetCompactEffectsCommitted &&
+        !materialPrepassCache.hit) {
         Metal::OptionalSignpostScope spMaterialPasses(signpostProfile, "image.material_passes");
         // 1) material passes（v0.1：只支持 slot0；shader 未识别则 fallback）
         id<MTLRenderCommandEncoder> materialEnc = nil;
@@ -9932,7 +4678,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             }
 
             const bool useMaterialCacheDstForPass =
-                materialPrepassCacheCandidate && materialPrepassCacheUseStableDst && !pass.target.has_value();
+                materialPrepassCache.candidate && materialPrepassCache.useStableDst &&
+                !pass.target.has_value();
             const bool useTextEffectLocalPingForPass =
                 textEffectLocalRTActive &&
                 !pass.target.has_value() &&
@@ -9951,14 +4698,14 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 mainPingWritePlan ? ensureMainPingWritePlan(*mainPingWritePlan) : nil;
             const std::string dstName = pass.target.has_value()
                                             ? *pass.target
-                                            : (useMaterialCacheDstForPass ? materialPrepassCacheDstName
+                                            : (useMaterialCacheDstForPass ? materialPrepassCache.dstName
                                                                           : (useTextEffectLocalPingForPass
                                                                                  ? textEffectPingNameFor(nextTextEffectPing)
                                                                                  : mainPingName(mainPingWritePlan->destination)));
             id<MTLTexture> dst = pass.target.has_value()
                                      ? m_rts.getTexture(*pass.target)
                                      : (useMaterialCacheDstForPass
-                                            ? materialPrepassCacheDst
+                                            ? materialPrepassCache.dst
                                             : (useTextEffectLocalPingForPass ? nextTextEffectPing : mainPingDst));
 
             const auto mask = comboMaskForPass(pass);
@@ -10273,11 +5020,11 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 
         // Update shared state after material passes.
         maskSource = current;
-        if (materialPrepassCacheCandidate && current == materialPrepassCacheDst) {
+        if (materialPrepassCache.candidate && current == materialPrepassCache.dst) {
             auto &cache = m_materialPrepassCache[obj.id];
-            cache.hash = materialPrepassCacheHash;
-            cache.width = (int)materialPrepassCacheDst.width;
-            cache.height = (int)materialPrepassCacheDst.height;
+            cache.hash = materialPrepassCache.hash;
+            cache.width = (int)materialPrepassCache.dst.width;
+            cache.height = (int)materialPrepassCache.dst.height;
             cache.valid = true;
         }
 
@@ -10366,18 +5113,6 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             return shineViewportEffectGuardForPassCtx(obj, pass, dstRef);
         };
 
-    // SCENE_PUPPET_DISABLE_EFFECTS=1 — for puppet objects only, skip the
-    // effect pass chain entirely so the scene composite reads the albedo RT
-    // directly.  Use this to verify whether a visible glitch comes from the
-    // puppet mesh/skinning (still broken without effects) vs one of the
-    // effect passes such as foliagesway (fixed without effects).  Non-puppet
-    // objects are unaffected.
-    static const bool kDisablePuppetEffects = []() {
-        const char* s = ::getenv("SCENE_PUPPET_DISABLE_EFFECTS");
-        return (s && s[0] == '1' && s[1] == '\0');
-    }();
-    const bool skipPuppetEffects = kDisablePuppetEffects && puppetAlbedoRendered;
-
     static const float kShineRTScaleEnv = []() {
         const char* s = ::getenv("SCENE_SHINE_RT_SCALE");
         if (!s || !*s) return -1.0f;
@@ -10401,75 +5136,8 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         envFlag("SCENE_DEFERRED_FINAL_LOCAL_RT", true);
     static const bool kDeferredFinalLocalRTTrace =
         envFlag("SCENE_DEFERRED_FINAL_LOCAL_RT_TRACE", false);
-    const bool deferredFinalRoiEnabled =
-        ctx.deferredFinalRoiEnabled || envFlag("SCENE_DEFERRED_FINAL_ROI", false);
-    static const bool kDeferredFinalRoiGpuReduction =
-        envFlag("SCENE_DEFERRED_FINAL_ROI_GPU_REDUCTION", true);
-    static const bool kDeferredFinalRoiTrace =
-        envFlag("SCENE_DEFERRED_FINAL_ROI_TRACE", false);
-    static const bool kDeferredFinalRoiSceneScissor =
-        envFlag("SCENE_DEFERRED_FINAL_ROI_SCENE_SCISSOR", false);
-    static const int kDeferredFinalRoiMaxProbesPerFrame = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_MAX_PROBES_PER_FRAME").value_or(1);
-        return std::clamp(v, 0, 64);
-    }();
-    static const int kDeferredFinalRoiProbeInterval = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_PROBE_INTERVAL").value_or(30);
-        return std::clamp(v, 1, 240);
-    }();
-    static const int kDeferredFinalRoiMinUsefulProbeInterval = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_MIN_USEFUL_INTERVAL").value_or(16);
-        return std::clamp(v, 1, 60);
-    }();
-    static const int kDeferredFinalRoiWarmupProbeInterval = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_WARMUP_INTERVAL").value_or(8);
-        return std::clamp(v, 1, 120);
-    }();
-    static const float kDeferredFinalRoiMotionThreshold = []() {
-        const char* s = ::getenv("SCENE_DEFERRED_FINAL_ROI_MOTION_THRESHOLD");
-        if (!s || !*s) return 0.0015f;
-        char* end = nullptr;
-        const float v = std::strtof(s, &end);
-        if (end == s || !std::isfinite(v) || v < 0.0f) return 0.0015f;
-        return std::clamp(v, 0.0f, 0.1f);
-    }();
-    static const bool kDeferredFinalRoiBackoff =
-        envFlag("SCENE_DEFERRED_FINAL_ROI_BACKOFF", true);
-    static const int kDeferredFinalRoiBackoffMax = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_BACKOFF_MAX").value_or(600);
-        return std::clamp(v, 30, 3600);
-    }();
-    static const int kDeferredFinalRoiScanStep = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_SCAN_STEP").value_or(4);
-        return std::clamp(v, 1, 16);
-    }();
-    static const int kDeferredFinalRoiThreshold = []() {
-        const int v = envInt("SCENE_DEFERRED_FINAL_ROI_THRESHOLD").value_or(2);
-        return std::clamp(v, 0, 255);
-    }();
-    static const float kDeferredFinalRoiMaxUsefulRatio = []() {
-        const char* s = ::getenv("SCENE_DEFERRED_FINAL_ROI_MAX_RATIO");
-        if (!s || !*s) return 0.70f;
-        char* end = nullptr;
-        const float v = std::strtof(s, &end);
-        if (end == s || !std::isfinite(v)) return 0.70f;
-        return std::clamp(v, 0.05f, 1.0f);
-    }();
-    static const float kDeferredFinalRoiGuardEnv = []() {
-        const char* s = ::getenv("SCENE_DEFERRED_FINAL_ROI_GUARD");
-        if (!s || !*s) return -1.0f;
-        char* end = nullptr;
-        const float v = std::strtof(s, &end);
-        if (end == s || !std::isfinite(v) || v < 0.0f) return -1.0f;
-        return std::clamp(v, 0.0f, 1024.0f);
-    }();
-    const auto deferredFinalRoiGuardPx = [](int width, int height) -> int {
-        if (kDeferredFinalRoiGuardEnv >= 0.0f) {
-            return std::max(0, (int)std::lround(kDeferredFinalRoiGuardEnv));
-        }
-        const int longEdge = std::max(width, height);
-        return std::clamp((int)std::lround((float)longEdge * 0.06f), 64, 160);
-    };
+    const DeferredFinalRoiConfig deferredFinalRoi =
+        deferredFinalRoiConfig(ctx.deferredFinalRoiEnabled);
     static const float kDeferredFinalRTScaleEnv = []() {
         const char* s = ::getenv("SCENE_DEFERRED_FINAL_RT_SCALE");
         if (!s || !*s) return -1.0f;
@@ -10495,258 +5163,6 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
     };
     // makeLocalDeferredFinalVertices / mapLocalRoiScissorToScene now live in
     // ImageObjectDeferredFinalGeom.h (included above) -- pure capture-free helpers.
-    const auto cancelDeferredFinalRoiProbe = [](const std::string& roiKey) {
-        std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-        if (auto it = s_imageObjDeferredFinalLocalRoi.find(roiKey);
-            it != s_imageObjDeferredFinalLocalRoi.end()) {
-            it->second.probePending = false;
-        }
-    };
-    const auto scheduleDeferredFinalRoiReadback =
-        [&](const std::string& roiKey, id<MTLTexture> localRT, int width, int height) -> bool {
-            if (!cmd || !m_device || !localRT || width <= 0 || height <= 0) {
-                return false;
-            }
-            const int threshold = kDeferredFinalRoiThreshold;
-            const int guardPx = deferredFinalRoiGuardPx(width, height);
-            const float maxUsefulRatio = kDeferredFinalRoiMaxUsefulRatio;
-            const int backoffMax = kDeferredFinalRoiBackoff
-                ? kDeferredFinalRoiBackoffMax
-                : kDeferredFinalRoiProbeInterval;
-            const bool trace = kDeferredFinalRoiTrace;
-            const std::string roiKeyCopy = roiKey;
-            DeferredFinalLocalRoiProbeRect probeRect{0, 0, width, height, false};
-
-            if (kDeferredFinalRoiGpuReduction) {
-                id<MTLComputePipelineState> pipeline = deferredFinalLocalRoiTilePipeline(m_device);
-                if (pipeline) {
-                    constexpr NSUInteger kTileW = 16;
-                    constexpr NSUInteger kTileH = 16;
-                    const NSUInteger tilesX = ((NSUInteger)std::max(1, width) + kTileW - 1u) / kTileW;
-                    const NSUInteger tilesY = ((NSUInteger)std::max(1, height) + kTileH - 1u) / kTileH;
-                    const NSUInteger tileCount = tilesX * tilesY;
-                    const NSUInteger byteCount = tileCount * sizeof(DeferredFinalLocalRoiTileBounds);
-                    id<MTLBuffer> tileBuf = [m_device newBufferWithLength:byteCount
-                                                                   options:MTLResourceStorageModeShared];
-                    if (tileBuf) {
-                        endSceneEncoder(EncoderBreakReason::Probe);
-                    }
-                    id<MTLComputeCommandEncoder> compute = tileBuf ? [cmd computeCommandEncoder] : nil;
-                    if (compute) {
-                        DeferredFinalLocalRoiGpuParams params;
-                        params.width = (uint32_t)std::max(1, width);
-                        params.height = (uint32_t)std::max(1, height);
-                        params.threshold = (uint32_t)std::max(0, threshold);
-                        params.tilesX = (uint32_t)tilesX;
-                        [compute setComputePipelineState:pipeline];
-                        [compute setTexture:localRT atIndex:0];
-                        [compute setBuffer:tileBuf offset:0 atIndex:0];
-                        [compute setBytes:&params length:sizeof(params) atIndex:1];
-                        [compute dispatchThreadgroups:MTLSizeMake(tilesX, tilesY, 1)
-                                threadsPerThreadgroup:MTLSizeMake(kTileW, kTileH, 1)];
-                        [compute endEncoding];
-                        frameStats.otherEncoders++;
-
-                        __block id<MTLBuffer> tileBufBlock = tileBuf;
-                        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-                            const auto* tiles =
-                                (const DeferredFinalLocalRoiTileBounds*)tileBufBlock.contents;
-                            if (!tiles) {
-                                std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-                                if (auto it = s_imageObjDeferredFinalLocalRoi.find(roiKeyCopy);
-                                    it != s_imageObjDeferredFinalLocalRoi.end()) {
-                                    it->second.probePending = false;
-                                }
-                                return;
-                            }
-
-                            int minX = width;
-                            int minY = height;
-                            int maxX = -1;
-                            int maxY = -1;
-                            for (NSUInteger i = 0; i < tileCount; ++i) {
-                                const auto& t = tiles[i];
-                                if (t.maxX < t.minX || t.maxY < t.minY) continue;
-                                minX = std::min(minX, (int)t.minX);
-                                minY = std::min(minY, (int)t.minY);
-                                maxX = std::max(maxX, (int)t.maxX);
-                                maxY = std::max(maxY, (int)t.maxY);
-                            }
-
-                            const auto resolved = resolveDeferredFinalLocalRoiBounds(
-                                width, height, minX, minY, maxX, maxY, guardPx, maxUsefulRatio);
-                            const auto publishInfo = publishDeferredFinalLocalRoiBounds(
-                                roiKeyCopy, width, height, resolved,
-                                kDeferredFinalRoiProbeInterval, backoffMax,
-                                kDeferredFinalRoiMinUsefulProbeInterval,
-                                kDeferredFinalRoiWarmupProbeInterval,
-                                kDeferredFinalRoiMotionThreshold);
-                            if (trace) {
-                                sLog.out("[DeferredFinalROI] key=", roiKeyCopy,
-                                         " probe=gpu",
-                                         " found=", resolved.found ? 1 : 0,
-                                         " useful=", resolved.useful ? 1 : 0,
-                                         " guard=", guardPx,
-                                         " threshold=", threshold,
-                                         " tiles=", tilesX, "x", tilesY,
-                                         " ratio=", resolved.ratio,
-                                         " uselessStreak=", publishInfo.uselessProbeStreak,
-                                         " backoffFrames=", publishInfo.backoffFrames,
-                                         " stableStreak=", publishInfo.stableUsefulProbeStreak,
-                                         " movingStreak=", publishInfo.movingUsefulProbeStreak,
-                                         " usefulInterval=", publishInfo.usefulProbeInterval,
-                                         " motion=", publishInfo.usefulMotion,
-                                         " scissor=", resolved.rect.x, ",", resolved.rect.y,
-                                         " ", resolved.rect.width, "x", resolved.rect.height,
-                                         " size=", width, "x", height);
-                            }
-                        }];
-                        return true;
-                    }
-                }
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-                if (auto it = s_imageObjDeferredFinalLocalRoi.find(roiKey);
-                    it != s_imageObjDeferredFinalLocalRoi.end() &&
-                    it->second.valid &&
-                    it->second.useful &&
-                    it->second.width == width &&
-                    it->second.height == height) {
-                    const auto& r = it->second.scissor;
-                    const int expand = std::max(16, guardPx);
-                    const int x0 = std::max(0, (int)r.x - expand);
-                    const int y0 = std::max(0, (int)r.y - expand);
-                    const int x1 = std::min(width, (int)(r.x + r.width) + expand);
-                    const int y1 = std::min(height, (int)(r.y + r.height) + expand);
-                    if (x1 > x0 && y1 > y0 &&
-                        (x0 > 0 || y0 > 0 || x1 < width || y1 < height)) {
-                        probeRect = DeferredFinalLocalRoiProbeRect{x0, y0, x1 - x0, y1 - y0, true};
-                    }
-                }
-            }
-
-            const NSUInteger rawBytesPerRow = (NSUInteger)std::max(1, probeRect.width) * 4u;
-            const NSUInteger bytesPerRow = ((rawBytesPerRow + 255u) / 256u) * 256u;
-            const NSUInteger byteCount = bytesPerRow * (NSUInteger)std::max(1, probeRect.height);
-            id<MTLBuffer> buf = [m_device newBufferWithLength:byteCount
-                                                       options:MTLResourceStorageModeShared];
-            if (!buf) return false;
-
-            endSceneEncoder(EncoderBreakReason::Probe);
-            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-            if (!blit) return false;
-            [blit copyFromTexture:localRT
-                       sourceSlice:0
-                       sourceLevel:0
-                      sourceOrigin:MTLOriginMake((NSUInteger)probeRect.x, (NSUInteger)probeRect.y, 0)
-                        sourceSize:MTLSizeMake((NSUInteger)probeRect.width, (NSUInteger)probeRect.height, 1)
-                          toBuffer:buf
-                 destinationOffset:0
-            destinationBytesPerRow:bytesPerRow
-          destinationBytesPerImage:bytesPerRow * (NSUInteger)probeRect.height];
-            [blit endEncoding];
-            frameStats.blitEncoders++;
-
-            const int scanStep = kDeferredFinalRoiScanStep;
-            const DeferredFinalLocalRoiProbeRect probeRectCopy = probeRect;
-            __block id<MTLBuffer> bufBlock = buf;
-            [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-                const uint8_t* bytes = (const uint8_t*)bufBlock.contents;
-                if (!bytes) {
-                    std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-                    if (auto it = s_imageObjDeferredFinalLocalRoi.find(roiKeyCopy);
-                        it != s_imageObjDeferredFinalLocalRoi.end()) {
-                        it->second.probePending = false;
-                    }
-                    return;
-                }
-
-                int minX = width;
-                int minY = height;
-                int maxX = -1;
-                int maxY = -1;
-                auto scanBounds = [&](int step) {
-                    for (int y = 0; y < probeRectCopy.height; y += step) {
-                        const uint8_t* row = bytes + (size_t)y * (size_t)bytesPerRow;
-                        for (int x = 0; x < probeRectCopy.width; x += step) {
-                            const uint8_t* px = row + (size_t)x * 4u;
-                            const int coverage = std::max(std::max((int)px[0], (int)px[1]),
-                                                          std::max((int)px[2], (int)px[3]));
-                            if (coverage <= threshold) continue;
-                            const int fullX = probeRectCopy.x + x;
-                            const int fullY = probeRectCopy.y + y;
-                            minX = std::min(minX, fullX);
-                            minY = std::min(minY, fullY);
-                            maxX = std::max(maxX, std::min(width - 1, fullX + step - 1));
-                            maxY = std::max(maxY, std::min(height - 1, fullY + step - 1));
-                        }
-                    }
-                };
-                scanBounds(scanStep);
-                if (maxX < minX && maxY < minY && scanStep > 1) {
-                    scanBounds(1);
-                }
-
-                const bool found = maxX >= minX && maxY >= minY;
-                const int edgePad = std::max(1, scanStep);
-                const bool clippedByPartialProbe =
-                    probeRectCopy.partial && found &&
-                    (minX <= probeRectCopy.x + edgePad ||
-                     minY <= probeRectCopy.y + edgePad ||
-                     maxX >= probeRectCopy.x + probeRectCopy.width - 1 - edgePad ||
-                     maxY >= probeRectCopy.y + probeRectCopy.height - 1 - edgePad);
-                if (probeRectCopy.partial && (!found || clippedByPartialProbe)) {
-                    invalidateDeferredFinalLocalRoiForReprobe(roiKeyCopy);
-                    if (trace) {
-                        sLog.out("[DeferredFinalROI] key=", roiKeyCopy,
-                                 " probe=cpu",
-                                 " partial=1",
-                                 " found=", found ? 1 : 0,
-                                 " clipped=", clippedByPartialProbe ? 1 : 0,
-                                 " scanStep=", scanStep,
-                                 " source=", probeRectCopy.x, ",", probeRectCopy.y,
-                                 " ", probeRectCopy.width, "x", probeRectCopy.height,
-                                 " size=", width, "x", height,
-                                 " action=reprobe");
-                    }
-                    return;
-                }
-
-                const auto resolved = resolveDeferredFinalLocalRoiBounds(
-                    width, height, minX, minY, maxX, maxY, guardPx, maxUsefulRatio);
-                const auto publishInfo = publishDeferredFinalLocalRoiBounds(
-                    roiKeyCopy, width, height, resolved,
-                    kDeferredFinalRoiProbeInterval, backoffMax,
-                    kDeferredFinalRoiMinUsefulProbeInterval,
-                    kDeferredFinalRoiWarmupProbeInterval,
-                    kDeferredFinalRoiMotionThreshold);
-                if (trace) {
-                    sLog.out("[DeferredFinalROI] key=", roiKeyCopy,
-                             " probe=cpu",
-                             " found=", resolved.found ? 1 : 0,
-                             " useful=", resolved.useful ? 1 : 0,
-                             " guard=", guardPx,
-                             " threshold=", threshold,
-                             " scanStep=", scanStep,
-                             " partial=", probeRectCopy.partial ? 1 : 0,
-                             " source=", probeRectCopy.x, ",", probeRectCopy.y,
-                             " ", probeRectCopy.width, "x", probeRectCopy.height,
-                             " ratio=", resolved.ratio,
-                             " uselessStreak=", publishInfo.uselessProbeStreak,
-                             " backoffFrames=", publishInfo.backoffFrames,
-                             " stableStreak=", publishInfo.stableUsefulProbeStreak,
-                             " movingStreak=", publishInfo.movingUsefulProbeStreak,
-                             " usefulInterval=", publishInfo.usefulProbeInterval,
-                             " motion=", publishInfo.usefulMotion,
-                             " scissor=", resolved.rect.x, ",", resolved.rect.y,
-                             " ", resolved.rect.width, "x", resolved.rect.height,
-                             " size=", width, "x", height);
-                }
-            }];
-            return true;
-        };
     // isShineLocalRtTargetName now lives in ImageObjectEffectPredicates.h (included above).
     const auto effectTargetBaseScaleForName = [&](const std::string& name) {
         return effectTargetBaseScaleForNameCtx(ctx, name);
@@ -10814,20 +5230,6 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         }
         return std::clamp(v, 0.25f, 0.75f);
     }();
-    auto samplerModesForShader = [&](const std::string& shaderName)
-        -> const std::map<int, std::string>& {
-        auto it = s_imageObjSamplerModes.find(shaderName);
-        if (it != s_imageObjSamplerModes.end()) return it->second;
-        std::map<int, std::string> modes;
-        try {
-            modes = parseSamplerModes(assets.fragmentShader(shaderName));
-        } catch (...) {}
-        try {
-            const auto vertexModes = parseSamplerModes(assets.vertexShader(shaderName));
-            modes.insert(vertexModes.begin(), vertexModes.end());
-        } catch (...) {}
-        return s_imageObjSamplerModes.emplace(shaderName, std::move(modes)).first->second;
-    };
     const auto effectivePassTextureAtSlot = [&](const ScenePass& pass, int slot) {
         std::string name;
         for (const auto& tb : pass.textures) {
@@ -10864,7 +5266,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 break;
             }
             const int maskSlot = samplerComboSlot(candidate.shaderName, "MASK", -1);
-            const auto& samplerModes = samplerModesForShader(candidate.shaderName);
+            const auto& samplerModes = samplerModesForShaderCtx(ctx, candidate.shaderName);
             const auto modeIt = samplerModes.find(maskSlot);
             const std::string maskName = effectivePassTextureAtSlot(candidate, maskSlot);
             const auto explicitMaskDisabled = [&](const auto& combos) {
@@ -11183,12 +5585,228 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         }
     }
 
-    if (!skipMaterialAndEffects && !skipPuppetEffects) {
+    if (!skipMaterialAndEffects && !skipPuppetEffects &&
+        psteRouteEnabled && textureSpaceEffectPuppetFinalCandidate &&
+        usePuppetFinalSkinning && !puppetCompactEffectsCommitted && current) {
+        const bool staticMaterialSource = [&]() {
+            if (pstate.puppetAlbedoRendered || obj.materialPasses.size() != 1 ||
+                !baseTexture) {
+                return false;
+            }
+            const ScenePass& material = obj.materialPasses.front();
+            if (material.shaderName != "genericimage4" &&
+                material.shaderName != "genericimage3" &&
+                material.shaderName != "genericimage2" &&
+                material.shaderName != "flat") {
+                return false;
+            }
+            if (material.source || material.target || !material.binds.empty() ||
+                !material.constantAnimations.empty() ||
+                !material.timeStageConstantNames.empty() ||
+                !material.scriptSharedColorBindings.empty()) {
+                return false;
+            }
+            for (const auto& binding : material.textures) {
+                const std::string name = effectiveTextureBindingName(
+                    binding, &scene.properties);
+                if (name == "previous" || name == "$mediaThumbnail" ||
+                    name == "$mediaPreviousThumbnail" || isRtName(name) ||
+                    scene.videoControls.contains(name) ||
+                    m_textures.spritesheetInfo(name).has_value()) {
+                    return false;
+                }
+            }
+            return true;
+        }();
+        uint64_t sourceGeneration = 0;
+        if (materialPrepassCache.candidate &&
+            materialPrepassCache.hash != 0 &&
+            current == materialPrepassCache.dst) {
+            sourceGeneration = materialPrepassCache.hash;
+        } else if (staticMaterialSource) {
+            sourceGeneration = fnv1a64(
+                baseTextureName.data(), baseTextureName.size());
+            const uintptr_t identity =
+                reinterpret_cast<uintptr_t>(
+                    (__bridge const void*)baseTexture);
+            sourceGeneration ^=
+                fnv1a64(&identity, sizeof(identity)) +
+                0x9e3779b97f4a7c15ull +
+                (sourceGeneration << 6) + (sourceGeneration >> 2);
+        } else {
+            // Unknown content provenance is an exact miss, never a stale hit.
+            sourceGeneration = ctx.frameIndex + 1;
+        }
+        if (sourceGeneration == 0) sourceGeneration = 1;
+
+        PuppetSparseEffectExecutionRequest sparseRequest;
+        sparseRequest.plan = puppetSparseEffectPlan;
+        sparseRequest.source = current;
+        sparseRequest.sourceName = baseTextureName;
+        sparseRequest.sourceGeneration = sourceGeneration;
+        sparseRequest.objectAlpha = objectAlpha;
+        sparseRequest.objectColor = objectColor4;
+        sparseRequest.routeEnabled = psteRouteEnabled;
+        sparseRequest.hasClipPasses = puppetHasClipPasses;
+        sparseRequest.hasDeferredFinalPass =
+            deferredFinalSceneEffectIndex.has_value();
+        sparseRequest.hasMotionOutput = puecHasMotionDependency;
+        sparseRequest.usesSubrectCanvas = usesSubrectCanvas;
+        if (puppetSkinning.has_value() && puppetSkinning->boneCount > 0) {
+            const size_t boneCount = static_cast<size_t>(
+                puppetSkinning->boneCount);
+            const size_t requiredFloats = boneCount * 16u;
+            if (puppetSkinning->boneMatrices.size() >= requiredFloats &&
+                puppetSkinning->previousBoneMatrices.size() >=
+                    requiredFloats) {
+                sparseRequest.geometryBoneCount =
+                    static_cast<uint32_t>(boneCount);
+                for (size_t bone = 0; bone < boneCount; ++bone) {
+                    const float* currentBone =
+                        puppetSkinning->boneMatrices.data() + bone * 16u;
+                    const float* previousBone =
+                        puppetSkinning->previousBoneMatrices.data() +
+                        bone * 16u;
+                    if (std::memcmp(currentBone, previousBone,
+                                    sizeof(float) * 16u) != 0) {
+                        ++sparseRequest.changedBoneCount;
+                    }
+                }
+            }
+        }
+        puppetSparseResult = executePuppetSparseEffect(
+            ctx, obj, cur, sparseRequest);
+        adoptPuppetSparseResult();
+    }
+
+    if (!skipMaterialAndEffects && !skipPuppetEffects &&
+        textureSpaceEffectPuppetFinalCandidate && usePuppetFinalSkinning &&
+        !puppetCompactEffectsCommitted && !puppetSparsePrefixCommitted &&
+        puecRouteEnabled) {
+        PuppetEffectCompactExecutionRequest compactRequest;
+        compactRequest.plan = puppetEffectRuntimePlan;
+        compactRequest.source = current;
+        compactRequest.sourceName =
+            currentRtName.empty() ? baseTextureName : currentRtName;
+        compactRequest.objectAlpha = objectAlpha;
+        compactRequest.objectColor = objectColor4;
+        compactRequest.routeEnabled = puecRouteEnabled;
+        compactRequest.allowExperimentalCandidate =
+            puecExperimentalSettingEnabled;
+        compactRequest.hasClipPasses = puppetHasClipPasses;
+        compactRequest.hasDeferredFinalPass =
+            deferredFinalSceneEffectIndex.has_value();
+        compactRequest.hasMotionOutput = puecHasMotionDependency;
+        compactRequest.usesSubrectCanvas = usesSubrectCanvas;
+        puppetCompactResult = executePuppetEffectCompact(
+            ctx, obj, cur, compactRequest);
+        adoptPuppetCompactResult();
+    }
+
+    if (puppetCompactEffectsCommitted) {
+        const bool finalMaterialUsesOnlyPrimaryTexture = [&]() {
+            if (obj.materialPasses.size() != 1 ||
+                obj.materialPasses.front().shaderName != "genericimage4" ||
+                obj.materialPasses.front().source.has_value() ||
+                !obj.materialPasses.front().binds.empty()) {
+                return false;
+            }
+            return std::none_of(
+                obj.materialPasses.front().textures.begin(),
+                obj.materialPasses.front().textures.end(),
+                [](const TextureBinding& binding) {
+                    return binding.index != 0;
+                });
+        }();
+        if (finalMaterialUsesOnlyPrimaryTexture &&
+            envFlag("SCENE_PUEC_DIAGNOSTIC_OVERRIDES", false) &&
+            envFlag("SCENE_PUEC_FINAL_UV_VERTEX", false) &&
+            puppetSkinning.has_value() && puppetEffectRuntimePlan) {
+            std::vector<WESkinVertex> packedVertices =
+                puppetSkinning->vertexData();
+            bool packedVerticesValid = true;
+            const auto& runs =
+                puppetEffectRuntimePlan->topology.orderedRuns;
+            for (size_t runIndex = 0; runIndex < runs.size(); ++runIndex) {
+                if (runIndex >=
+                    puppetEffectRuntimePlan->orderedRunToGroup.size()) {
+                    packedVerticesValid = false;
+                    break;
+                }
+                const uint32_t groupIndex =
+                    puppetEffectRuntimePlan->orderedRunToGroup[runIndex];
+                const auto group = std::find_if(
+                    puppetEffectRuntimePlan->compact.groups.begin(),
+                    puppetEffectRuntimePlan->compact.groups.end(),
+                    [&](const PuppetEffectGroup& value) {
+                        return value.groupIndex == groupIndex;
+                    });
+                const auto& run = runs[runIndex];
+                const size_t begin = run.indexOffset;
+                const size_t end = begin + run.indexCount;
+                if (group == puppetEffectRuntimePlan->compact.groups.end() ||
+                    end > packedVertices.size()) {
+                    packedVerticesValid = false;
+                    break;
+                }
+                const float packedW = static_cast<float>(
+                    puppetEffectRuntimePlan->compact.packedWidth);
+                const float packedH = static_cast<float>(
+                    puppetEffectRuntimePlan->compact.packedHeight);
+                const float scaleX =
+                    static_cast<float>(puppetEffectRuntimePlan->logicalWidth) /
+                    packedW;
+                const float scaleY =
+                    static_cast<float>(puppetEffectRuntimePlan->logicalHeight) /
+                    packedH;
+                const float offsetX =
+                    static_cast<float>(group->storageRect.minX -
+                                       group->sourceFootprint.minX) /
+                    packedW;
+                const float offsetY =
+                    static_cast<float>(group->storageRect.minY -
+                                       group->sourceFootprint.minY) /
+                    packedH;
+                for (size_t vertexIndex = begin; vertexIndex < end;
+                     ++vertexIndex) {
+                    packedVertices[vertexIndex].u =
+                        packedVertices[vertexIndex].u * scaleX + offsetX;
+                    packedVertices[vertexIndex].v =
+                        packedVertices[vertexIndex].v * scaleY + offsetY;
+                }
+            }
+            if (packedVerticesValid) {
+                puppetSkinning->vertices = std::move(packedVertices);
+                puppetSkinning->cachedVertices = nullptr;
+                puppetCompactFinalUvPrepacked = true;
+            }
+        }
+        partitionFinalPuppetDraw =
+            puppetSkinning.has_value() &&
+            puppetEffectRuntimePlan != nullptr &&
+            puppetEffectRuntimePlan->topology.valid &&
+            !puppetEffectRuntimePlan->topology.orderedRuns.empty() &&
+            !puppetHasClipPasses;
+    }
+
+    if (!skipMaterialAndEffects && !skipPuppetEffects &&
+        !puppetCompactEffectsCommitted) {
         Metal::OptionalSignpostScope spEffectPasses(signpostProfile, "image.effect_passes");
     for (size_t effectPassIndex = 0; effectPassIndex < obj.effectPasses.size(); ++effectPassIndex) {
         const auto& pass = obj.effectPasses[effectPassIndex];
+        if (puppetSparsePrefixCommitted &&
+            effectPassIndex < puppetSparsePrefixEndPassIndex) {
+            traceEffectPass(effectPassIndex, pass, "skip",
+                            "reason=pste_prefix");
+            continue;
+        }
         if (!scenePassEffectVisible(pass)) {
             traceEffectPass(effectPassIndex, pass, "skip", "reason=hidden");
+            continue;
+        }
+        if (canBypassNeutralOpacityEffect(obj, effectPassIndex)) {
+            traceEffectPass(effectPassIndex, pass, "skip", "reason=certified_identity");
+            frameStats.effectIdentitySkips++;
             continue;
         }
         if (deferredFinalSceneEffectIndex.has_value() && effectPassIndex == *deferredFinalSceneEffectIndex) {
@@ -12210,7 +6828,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 	                        }
                         }
                 }
-                drawPassIndex++;
+                if (!pass.auxiliary) drawPassIndex++;
                 continue;
             }
         }
@@ -12403,12 +7021,32 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         pendingColorBlendBatchUnionScissor = pendingColorBlendBatchUnionScissor.has_value()
             ? std::optional<MTLScissorRect>(unionScissorRects(*pendingColorBlendBatchUnionScissor, *fullCompositeScissor))
             : fullCompositeScissor;
+        if (objectMotionGeometryIndex.has_value()) {
+            // The material/effect chain has already baked object alpha into
+            // this object-local ping texture (the batch flush deliberately
+            // passes objectAlpha=1). genericimage3 changes RGB blend semantics,
+            // but its visible contribution is still gated by source alpha and
+            // the remaining color-alpha factor.
+            (void)registerObjectMotionCoverageCtx(
+                ctx,
+                obj.id,
+                *objectMotionGeometryIndex,
+                current,
+                clipQuadVertices,
+                objectColor4.a);
+        }
         return;
     }
 
     flushPendingColorBlendBatch();
 
     if (obj.colorBlendMode > 0 && m_we) {
+        if (objectMotionGeometryIndex.has_value() && current != nil) {
+            pendingObjectMotionCoverageTexture = current;
+            pendingObjectMotionCoverageQuad = clipQuadVertices;
+            pendingObjectMotionCoverageAlphaScale = objectColor4.a;
+            pendingObjectMotionCoverageExact = true;
+        }
         ScenePass blendPass;
         blendPass.shaderName = "genericimage3";
         blendPass.type = PassType::Material;
@@ -12652,6 +7290,19 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 if (textureSpaceEffectPuppetFinalCandidate) {
                     combos["WE_FORCE_STRAIGHT_ALPHA_DOMAIN"] = 1;
                 }
+                if (puppetCompactEffectsCommitted &&
+                    !puppetCompactFinalUvPrepacked) {
+                    combos[Metal::kEffectDomainCombo] = 1;
+                    if (const int coordinateQuantization =
+                            envFlag("SCENE_PUEC_DIAGNOSTIC_OVERRIDES", false)
+                                ? envInt("SCENE_PUEC_COORD_QUANTIZATION")
+                                      .value_or(0)
+                                : 0;
+                        coordinateQuantization != 0) {
+                        combos["PUEC_COORD_QUANTIZATION"] =
+                            coordinateQuantization;
+                    }
+                }
                 applyPuppetCombos(combos);
             } else if (deferredFinalSceneEffectIndex.has_value() && !skipPuppetEffects) {
                 const ScenePass& deferredPass = obj.effectPasses[*deferredFinalSceneEffectIndex];
@@ -12813,8 +7464,66 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                 blend == Metal::BlendMode::Translucent) {
                 blendOverride = Metal::kWEBlendModeStraightTranslucent;
             }
+            Metal::EffectDomainDrawTransform finalEffectDomainTransform;
+            auto installFinalPuppetEffectDomainTransform =
+                [&](size_t runIndex) -> bool {
+                    m_activeEffectDomainTransform = nullptr;
+                    if (!puppetCompactEffectsCommitted) return true;
+                    if (puppetCompactFinalUvPrepacked) return true;
+                    if (!puppetEffectRuntimePlan ||
+                        runIndex >= puppetEffectRuntimePlan->orderedRunToGroup.size()) {
+                        return false;
+                    }
+                    const uint32_t groupIndex =
+                        puppetEffectRuntimePlan->orderedRunToGroup[runIndex];
+                    const auto found = std::find_if(
+                        puppetEffectRuntimePlan->compact.groups.begin(),
+                        puppetEffectRuntimePlan->compact.groups.end(),
+                        [&](const PuppetEffectGroup& group) {
+                            return group.groupIndex == groupIndex;
+                        });
+                    if (found == puppetEffectRuntimePlan->compact.groups.end() ||
+                        puppetEffectRuntimePlan->compact.packedWidth == 0 ||
+                        puppetEffectRuntimePlan->compact.packedHeight == 0) {
+                        return false;
+                    }
+                    const float packedW = static_cast<float>(
+                        puppetEffectRuntimePlan->compact.packedWidth);
+                    const float packedH = static_cast<float>(
+                        puppetEffectRuntimePlan->compact.packedHeight);
+                    finalEffectDomainTransform = {};
+                    finalEffectDomainTransform.active = true;
+                    finalEffectDomainTransform.textureUvTransform[0] = glm::vec4(
+                        static_cast<float>(puppetEffectRuntimePlan->logicalWidth) /
+                            packedW,
+                        static_cast<float>(puppetEffectRuntimePlan->logicalHeight) /
+                            packedH,
+                        static_cast<float>(found->storageRect.minX -
+                                           found->sourceFootprint.minX) /
+                            packedW,
+                        static_cast<float>(found->storageRect.minY -
+                                           found->sourceFootprint.minY) /
+                            packedH);
+                    const float logicalW = static_cast<float>(
+                        std::max(puppetEffectRuntimePlan->logicalWidth, 1u));
+                    const float logicalH = static_cast<float>(
+                        std::max(puppetEffectRuntimePlan->logicalHeight, 1u));
+                    finalEffectDomainTransform.logicalTextureResolution[0] =
+                        glm::vec4(logicalW, logicalH,
+                                  logicalW, logicalH);
+                    finalEffectDomainTransform.logicalStorageExtent[0] =
+                        glm::vec4(
+                            logicalW, logicalH,
+                            static_cast<float>(
+                                puppetEffectRuntimePlan->compact.packedWidth),
+                            static_cast<float>(
+                                puppetEffectRuntimePlan->compact.packedHeight));
+                    m_activeEffectDomainTransform =
+                        &finalEffectDomainTransform;
+                    return true;
+                };
             const bool sceneBlendCanUseRoiScissor =
-                kDeferredFinalRoiSceneScissor &&
+                deferredFinalRoi.sceneScissor &&
                 blendOverride.has_value() &&
                 (*blendOverride == (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Translucent ||
                  *blendOverride == (uint8_t)WallpaperEngine::Data::Model::BlendingMode_Additive ||
@@ -13152,59 +7861,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                         const std::string roiKey =
                             localName + ":" + finalScenePass->shaderName + ":" +
                             std::to_string(localW) + "x" + std::to_string(localH);
-                        std::optional<MTLScissorRect> localDrawScissor;
-                        bool roiProbeThisFrame = false;
-                        if (deferredFinalRoiEnabled) {
-                            std::lock_guard<std::mutex> lock(s_imageObjDeferredFinalLocalRoiMutex);
-                            auto& roiState = s_imageObjDeferredFinalLocalRoi[roiKey];
-                            roiState.frames++;
-                            const bool sizeChanged =
-                                roiState.valid &&
-                                (roiState.width != localW || roiState.height != localH);
-                            if (sizeChanged) {
-                                roiState.valid = false;
-                                roiState.useful = false;
-                                roiState.nextProbeFrame = 0;
-                                roiState.uselessProbeStreak = 0;
-                                roiState.stableUsefulProbeStreak = 0;
-                                roiState.movingUsefulProbeStreak = 0;
-                                roiState.usefulProbeInterval = 0;
-                            }
-                            const bool backoffExpired =
-                                roiState.nextProbeFrame == 0 ||
-                                roiState.frames >= roiState.nextProbeFrame;
-                            const uint64_t effectiveProbeInterval =
-                                (roiState.valid && roiState.useful && roiState.usefulProbeInterval > 0)
-                                    ? roiState.usefulProbeInterval
-                                    : (uint64_t)kDeferredFinalRoiProbeInterval;
-                            const bool dueForProbe =
-                                !roiState.valid ||
-                                (backoffExpired &&
-                                 roiState.frames - roiState.lastProbeFrame >=
-                                 effectiveProbeInterval);
-                            const bool probeBudgetAvailable =
-                                kDeferredFinalRoiMaxProbesPerFrame <= 0 ||
-                                frameStats.deferredFinalRoiProbes <
-                                    kDeferredFinalRoiMaxProbesPerFrame;
-                            if (!roiState.probePending && dueForProbe && probeBudgetAvailable) {
-                                roiProbeThisFrame = true;
-                                roiState.probePending = true;
-                                roiState.lastProbeFrame = roiState.frames;
-                                frameStats.deferredFinalRoiProbes++;
-                            } else {
-                                if (!roiState.probePending && dueForProbe && !probeBudgetAvailable) {
-                                    frameStats.deferredFinalRoiProbeBudgetSkips++;
-                                }
-                                const bool cachedRoiFresh =
-                                    !roiState.probePending && !dueForProbe;
-                                if (cachedRoiFresh &&
-                                    roiState.valid && roiState.useful &&
-                                    roiState.width == localW &&
-                                    roiState.height == localH) {
-                                    localDrawScissor = roiState.scissor;
-                                }
-                            }
-	                        }
+	                        const DeferredFinalRoiPlan roiPlan =
+	                            planDeferredFinalRoi(
+	                                deferredFinalRoi, roiKey, localW, localH, frameStats);
+	                        std::optional<MTLScissorRect> localDrawScissor = roiPlan.scissor;
 	                        endSceneEncoder(EncoderBreakReason::ObjectLocalPasses);
                         const auto localVertices = makeLocalDeferredFinalVertices(compositeClipQuad);
 	                        id<MTLTexture> localMotionRT = nil;
@@ -13311,11 +7971,12 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 				                                    frameStats.shaderMotionDeferredFinalCarriesCurrent++;
 				                                }
 				                            }
-	                            if (localDrawScissor.has_value()) {
-                                frameStats.deferredFinalRoiApplies++;
-                            }
-                            if (roiProbeThisFrame &&
-                                !scheduleDeferredFinalRoiReadback(roiKey, localRT, localW, localH)) {
+                            if (applyDeferredFinalRoiPlan(
+                                    deferredFinalRoi, roiPlan, roiKey, frameStats, true) &&
+                                !scheduleDeferredFinalRoiReadback(
+                                    deferredFinalRoi, roiKey, m_device, cmd, localRT,
+                                    localW, localH, frameStats,
+                                    [&]() { endSceneEncoder(EncoderBreakReason::Probe); })) {
                                 cancelDeferredFinalRoiProbe(roiKey);
                             }
 
@@ -13370,13 +8031,14 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                              " scale=", deferredFinalRTScale);
                                 }
                             }
-                            if (kDeferredFinalRoiTrace && localDrawScissor.has_value()) {
+                            if (deferredFinalRoi.trace && localDrawScissor.has_value()) {
                                 sLog.out("[DeferredFinalROI] apply key=", roiKey,
                                          " scissor=", localDrawScissor->x, ",", localDrawScissor->y,
                                          " ", localDrawScissor->width, "x", localDrawScissor->height);
                             }
-                        } else if (roiProbeThisFrame) {
-                            cancelDeferredFinalRoiProbe(roiKey);
+                        } else {
+                            (void)applyDeferredFinalRoiPlan(
+                                deferredFinalRoi, roiPlan, roiKey, frameStats, false);
                         }
                     }
                 }
@@ -13384,6 +8046,23 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
             applyUnbakedObjectColorCombo(sceneCompositeHasBakedObjectColor,
                                          *sceneCompositePass,
                                          combos);
+            if (objectMotionGeometryIndex.has_value() &&
+                sceneCompositePass == &kFinalCopyPass &&
+                !skinFinalCompositeActive() && texSlots[0] != nil) {
+                const std::string& sourceName =
+                    !texNames[0].empty() ? texNames[0] : baseTextureName;
+                const bool rawSourceNeedsAtlasTransform =
+                    !sceneCompositeHasBakedObjectColor &&
+                    !sourceName.empty() &&
+                    m_textures.spritesheetInfo(sourceName).has_value();
+                if (!rawSourceNeedsAtlasTransform) {
+                    pendingObjectMotionCoverageTexture = texSlots[0];
+                    pendingObjectMotionCoverageQuad = compositeClipQuad;
+                    pendingObjectMotionCoverageAlphaScale =
+                        sceneCompositeAlpha * sceneCompositeColor4.a;
+                    pendingObjectMotionCoverageExact = true;
+                }
+            }
             if (!currentMotionCarriedByDeferredFinal) {
                 emitCurrentMotionComposite();
             }
@@ -13494,9 +8173,10 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
 					                                                composeLocalSceneWriteMask,
 					                                                -1,
 					                                                1,
-					                                                true,
-					                                                "final_effect",
-					                                                skinFinalCompositeActive());
+	                                                true,
+	                                                "final_effect",
+	                                                skinFinalCompositeActive() ||
+                                                        ctx.objectDepthGeometryOutputEnabled);
 			                    finalMotionWrites = finalMotionPreflight != nullptr;
 			                    if (finalMotionWrites) {
 			                        finalMotionRT = localMotionTextureForColorTarget(finalMotionName, full);
@@ -13536,6 +8216,7 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                          " hasSkin=", puppetSkinning.has_value() ? 1 : 0);
                             }
                             bool drewWithMotion = false;
+                            size_t finalPartitionDrawCount = 0;
                             if (clippedFinalNow) {
                                 const PuppetClipGraphDrawResult clipResult =
                                     drawFinalPuppetClipGraph(
@@ -13549,35 +8230,88 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                                     skinFinalNow ? std::nullopt
                                                  : std::optional<std::array<WEQuadVertex, 6>>(compositeClipQuad);
                                 m_activePuppetSkinning = skinFinalNow ? &*puppetSkinning : nullptr;
-			                    drewWithMotion = drawWEFullscreen(
-			                        cmd, assets, scene, *sceneCompositePass, full, texSlots, &texNames, samplers,
-			                        combos, blendOverride, sceneCompositeAlpha, sceneCompositeColor4,
-			                        skinFinalNow ? std::optional<glm::mat4>(puppetModel) : std::nullopt,
-                                    std::nullopt,
-                                    skinFinalNow ? std::optional<glm::mat4>(puppetMvp) : std::nullopt,
-                                    sceneCompositeScissor,
-			                        applyAspectFitFinal ? std::optional<vector_float2>(objPosScale) : std::nullopt,
-			                        applyAspectFitFinal ? std::optional<vector_float2>(objPosOffset) : std::nullopt,
-		                        WEQuadSpace::Scene, finalCustomVertices,
-		                        preserve, fullKnownEmpty, timeSeconds,
-		                        &ctx.encoderBoundaryStats,
-		                        StandaloneEncoderSource::Motion,
-		                        fullKnownEmpty ? finalSceneClear : std::nullopt,
-			                        composeLocalSceneWriteMask,
-			                        nil,
-			                        finalMotionRT,
-			                        ctx.dtSeconds,
-			                        currentMotion,
-			                        finalMotionCoverageRT,
-			                        finalMotionPreflight);
+                                auto drawMotionPartition = [&](bool preserveColor,
+                                                               bool knownEmpty,
+                                                               std::optional<MTLClearColor> clearColor,
+                                                               bool preserveMotion) {
+                                    return drawWEFullscreen(
+                                        cmd, assets, scene, *sceneCompositePass, full,
+                                        texSlots, &texNames, samplers, combos,
+                                        blendOverride, sceneCompositeAlpha,
+                                        sceneCompositeColor4,
+                                        skinFinalNow
+                                            ? std::optional<glm::mat4>(puppetModel)
+                                            : std::nullopt,
+                                        std::nullopt,
+                                        skinFinalNow
+                                            ? std::optional<glm::mat4>(puppetMvp)
+                                            : std::nullopt,
+                                        sceneCompositeScissor,
+                                        applyAspectFitFinal
+                                            ? std::optional<vector_float2>(objPosScale)
+                                            : std::nullopt,
+                                        applyAspectFitFinal
+                                            ? std::optional<vector_float2>(objPosOffset)
+                                            : std::nullopt,
+                                        WEQuadSpace::Scene, finalCustomVertices,
+                                        preserveColor, knownEmpty, timeSeconds,
+                                        &ctx.encoderBoundaryStats,
+                                        StandaloneEncoderSource::Motion,
+                                        clearColor, composeLocalSceneWriteMask, nil,
+                                        finalMotionRT, ctx.dtSeconds, currentMotion,
+                                        finalMotionCoverageRT, finalMotionPreflight,
+                                        false, std::nullopt, nullptr, nullptr,
+                                        preserveMotion);
+                                };
+                                if (skinFinalNow && partitionFinalPuppetDraw) {
+                                    bool allSlices = true;
+                                    const auto& runs =
+                                        puppetEffectRuntimePlan->topology.orderedRuns;
+                                    for (size_t runIndex = 0;
+                                         runIndex < runs.size(); ++runIndex) {
+                                        const auto& run = runs[runIndex];
+                                        puppetSkinning->selectVertices(
+                                            run.indexOffset, run.indexCount);
+                                        if (!installFinalPuppetEffectDomainTransform(
+                                                runIndex)) {
+                                            allSlices = false;
+                                            break;
+                                        }
+                                        const bool first = runIndex == 0;
+                                        const bool drewSlice = drawMotionPartition(
+                                            first ? preserve : true,
+                                            first ? fullKnownEmpty : false,
+                                            first && fullKnownEmpty
+                                                ? std::optional<MTLClearColor>(finalSceneClear)
+                                                : std::nullopt,
+                                            !first);
+                                        m_activeEffectDomainTransform = nullptr;
+                                        allSlices = allSlices && drewSlice;
+                                        if (!drewSlice) break;
+                                        ++finalPartitionDrawCount;
+                                    }
+                                    puppetSkinning->selectAllVertices();
+                                    drewWithMotion =
+                                        allSlices && finalPartitionDrawCount == runs.size();
+                                } else {
+                                    drewWithMotion = drawMotionPartition(
+                                        preserve, fullKnownEmpty,
+                                        fullKnownEmpty
+                                            ? std::optional<MTLClearColor>(finalSceneClear)
+                                            : std::nullopt,
+                                        false);
+                                    finalPartitionDrawCount = drewWithMotion ? 1 : 0;
+                                }
                                 m_activePuppetSkinning = nullptr;
                             }
 			                    if (drewWithMotion) {
 			                        if (!clippedFinalNow) {
-			                            frameStats.renderEncoders++;
-	                            frameStats.sceneEncoders++;
-			                                ctx.encoderBoundaryStats.noteLegacyStandalone(
-			                                    StandaloneEncoderSource::Motion);
+                                    frameStats.renderEncoders += finalPartitionDrawCount;
+	                                frameStats.sceneEncoders += finalPartitionDrawCount;
+                                    for (size_t draw = 0; draw < finalPartitionDrawCount; ++draw) {
+                                        ctx.encoderBoundaryStats.noteLegacyStandalone(
+                                            StandaloneEncoderSource::Motion);
+                                    }
                                         }
 	                                    if (finalMotionCoverageWrites && finalMotionCoverageRT) {
 	                                        scheduleCoverageDump(cmd, finalMotionCoverageRT,
@@ -13624,18 +8358,60 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
                             skinFinalNow ? std::nullopt
                                          : std::optional<std::array<WEQuadVertex, 6>>(compositeClipQuad);
                         m_activePuppetSkinning = skinFinalNow ? &*puppetSkinning : nullptr;
-	                        wroteFull = enc &&
-	                            drawWEFullscreenIntoEncoder(enc, assets, scene, *sceneCompositePass, full, texSlots, &texNames, samplers,
-	                                                        combos, blendOverride, sceneCompositeAlpha, sceneCompositeColor4,
-                                                            skinFinalNow ? std::optional<glm::mat4>(puppetModel) : std::nullopt,
-	                                                        std::nullopt,
-                                                            skinFinalNow ? std::optional<glm::mat4>(puppetMvp) : std::nullopt,
-                                                            sceneCompositeScissor,
-	                                                        applyAspectFitFinal ? std::optional<vector_float2>(objPosScale) : std::nullopt,
-		                                                        applyAspectFitFinal ? std::optional<vector_float2>(objPosOffset) : std::nullopt,
-		                                                        WEQuadSpace::Scene, finalCustomVertices, timeSeconds, &sceneBindings,
-		                                                        composeLocalSceneWriteMask, -1, sceneTextureSpaceStrengthScale, sceneTextureSpacePositionScale, sceneTextureSpacePositionOffset, sceneTextureSpaceScalarScale,
-		                                                        finalPreflight);
+                        auto drawColorPartition = [&]() {
+                            return drawWEFullscreenIntoEncoder(
+                                enc, assets, scene, *sceneCompositePass, full,
+                                texSlots, &texNames, samplers, combos,
+                                blendOverride, sceneCompositeAlpha,
+                                sceneCompositeColor4,
+                                skinFinalNow
+                                    ? std::optional<glm::mat4>(puppetModel)
+                                    : std::nullopt,
+                                std::nullopt,
+                                skinFinalNow
+                                    ? std::optional<glm::mat4>(puppetMvp)
+                                    : std::nullopt,
+                                sceneCompositeScissor,
+                                applyAspectFitFinal
+                                    ? std::optional<vector_float2>(objPosScale)
+                                    : std::nullopt,
+                                applyAspectFitFinal
+                                    ? std::optional<vector_float2>(objPosOffset)
+                                    : std::nullopt,
+                                WEQuadSpace::Scene, finalCustomVertices,
+                                timeSeconds, &sceneBindings,
+                                composeLocalSceneWriteMask, -1,
+                                sceneTextureSpaceStrengthScale,
+                                sceneTextureSpacePositionScale,
+                                sceneTextureSpacePositionOffset,
+                                sceneTextureSpaceScalarScale,
+                                finalPreflight);
+                        };
+                        if (enc && skinFinalNow && partitionFinalPuppetDraw) {
+                            bool allSlices = true;
+                            size_t drawnSlices = 0;
+                            const auto& runs =
+                                puppetEffectRuntimePlan->topology.orderedRuns;
+                            for (const auto& run : runs) {
+                                const size_t runIndex = drawnSlices;
+                                puppetSkinning->selectVertices(
+                                    run.indexOffset, run.indexCount);
+                                if (!installFinalPuppetEffectDomainTransform(
+                                        runIndex)) {
+                                    allSlices = false;
+                                    break;
+                                }
+                                const bool drewSlice = drawColorPartition();
+                                m_activeEffectDomainTransform = nullptr;
+                                allSlices = allSlices && drewSlice;
+                                if (!drewSlice) break;
+                                ++drawnSlices;
+                            }
+                            puppetSkinning->selectAllVertices();
+                            wroteFull = allSlices && drawnSlices == runs.size();
+                        } else {
+                            wroteFull = enc && drawColorPartition();
+                        }
                         m_activePuppetSkinning = nullptr;
                     }
             }
@@ -13657,6 +8433,16 @@ void SceneRenderer::renderImageObjectImpl(RenderFrameContext& ctx,
         }
     }
     if (wroteFull) {
+        if (pendingObjectMotionCoverageExact &&
+            objectMotionGeometryIndex.has_value()) {
+            (void)registerObjectMotionCoverageCtx(
+                ctx,
+                obj.id,
+                *objectMotionGeometryIndex,
+                pendingObjectMotionCoverageTexture,
+                pendingObjectMotionCoverageQuad,
+                pendingObjectMotionCoverageAlphaScale);
+        }
         if (dumpObjectRt) {
             flushComposeDeferredSceneCompositesCtx(ctx);
             endSceneEncoder(EncoderBreakReason::Debug);

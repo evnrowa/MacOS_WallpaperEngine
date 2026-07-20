@@ -1053,253 +1053,253 @@ WEScriptRuntime::WEScriptRuntime(bool coverReveal, bool fireAnimationEvents) : m
 
         // ---- JS prelude: Vec types, console, localStorage, shared, createScriptProperties,
         //      engine, animation stub, host-proxy + module-wrapper helpers ----
-        NSString* prelude = @"\
-        globalThis.__hits={}; globalThis.__rechit=function(p){__hits[p]=(__hits[p]||0)+1;};\
-        function __vecNumString(v){v=Number(v);if(!isFinite(v)||Object.is(v,-0))v=0;return ''+v;}\
-        function __vecString(v,keys){var r=[];for(var i=0;i<keys.length;i++)r.push(__vecNumString(v[keys[i]]));return r.join(' ');}\
-        class Vec2{constructor(x,y){if(y===undefined&&x&&typeof x==='object'){if(Array.isArray(x)){y=x.length>1?x[1]:x[0];x=x[0];}else if('x'in x){y=('y'in x)?x.y:x.x;x=x.x;}}if(y===undefined)y=x;this.x=(x===undefined?0:x);this.y=(y===undefined?0:y);} add(o){return (typeof o==='number')?new Vec2(this.x+o,this.y+o):new Vec2(this.x+o.x,this.y+o.y);} subtract(o){return (typeof o==='number')?new Vec2(this.x-o,this.y-o):new Vec2(this.x-o.x,this.y-o.y);} multiply(o){return (typeof o==='number')?new Vec2(this.x*o,this.y*o):new Vec2(this.x*o.x,this.y*o.y);} divide(o){return (typeof o==='number')?new Vec2(this.x/o,this.y/o):new Vec2(this.x/o.x,this.y/o.y);} length(){return Math.sqrt(this.x*this.x+this.y*this.y);} normalize(){var l=this.length();return l>0?this.divide(l):new Vec2(0,0);} copy(){return new Vec2(this.x,this.y);} toString(){return __vecString(this,['x','y']);} valueOf(){return this.toString();} [Symbol.toPrimitive](){return this.toString();}}\
-        class Vec3{constructor(x,y,z){if(y===undefined&&z===undefined&&x&&typeof x==='object'){if(Array.isArray(x)){y=x.length>1?x[1]:x[0];z=x.length>2?x[2]:x[0];x=x[0];}else if('x'in x){y=('y'in x)?x.y:x.x;z=('z'in x)?x.z:x.x;x=x.x;}}if(y===undefined)y=x;if(z===undefined)z=x;this.x=(x===undefined?0:x);this.y=(y===undefined?0:y);this.z=(z===undefined?0:z);} add(o){return (typeof o==='number')?new Vec3(this.x+o,this.y+o,this.z+o):new Vec3(this.x+o.x,this.y+o.y,this.z+o.z);} subtract(o){return (typeof o==='number')?new Vec3(this.x-o,this.y-o,this.z-o):new Vec3(this.x-o.x,this.y-o.y,this.z-o.z);} multiply(o){return (typeof o==='number')?new Vec3(this.x*o,this.y*o,this.z*o):new Vec3(this.x*o.x,this.y*o.y,this.z*o.z);} divide(o){return (typeof o==='number')?new Vec3(this.x/o,this.y/o,this.z/o):new Vec3(this.x/o.x,this.y/o.y,this.z/o.z);} length(){return Math.sqrt(this.x*this.x+this.y*this.y+this.z*this.z);} normalize(){var l=this.length();return l>0?this.divide(l):new Vec3(0,0,0);} copy(){return new Vec3(this.x,this.y,this.z);} toString(){return __vecString(this,['x','y','z']);} valueOf(){return this.toString();} [Symbol.toPrimitive](){return this.toString();}}\
-        class Vec4{constructor(x,y,z,w){if(y===undefined&&z===undefined&&w===undefined&&x&&typeof x==='object'){if(Array.isArray(x)){y=x.length>1?x[1]:x[0];z=x.length>2?x[2]:x[0];w=x.length>3?x[3]:x[0];x=x[0];}else if('x'in x){y=('y'in x)?x.y:x.x;z=('z'in x)?x.z:x.x;w=('w'in x)?x.w:x.x;x=x.x;}}this.x=x||0;this.y=y||0;this.z=z||0;this.w=w||0;} toString(){return __vecString(this,['x','y','z','w']);} valueOf(){return this.toString();} [Symbol.toPrimitive](){return this.toString();}}\
-        globalThis.Vec2=Vec2; globalThis.Vec3=Vec3; globalThis.Vec4=Vec4;\
-        globalThis.WEColor={rgb2hsv:function(c){var r=c.x,g=c.y,b=c.z;var mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=mx-mn,h=0,s=mx===0?0:d/mx;if(d!==0){if(mx===r)h=((g-b)/d)%6;else if(mx===g)h=(b-r)/d+2;else h=(r-g)/d+4;h/=6;if(h<0)h+=1;}return new Vec3(h,s,mx);},hsv2rgb:function(c){var h=((c.x%1)+1)%1,s=c.y,v=c.z;var i=Math.floor(h*6),f=h*6-i,p=v*(1-s),q=v*(1-f*s),t=v*(1-(1-f)*s);switch(i%6){case 0:return new Vec3(v,t,p);case 1:return new Vec3(q,v,p);case 2:return new Vec3(p,v,t);case 3:return new Vec3(p,q,v);case 4:return new Vec3(t,p,v);default:return new Vec3(v,p,q);}}};\
-        globalThis.WEMath={mix:function(a,b,t){return a+(b-a)*t;},lerp:function(a,b,t){return a+(b-a)*t;},clamp:function(v,lo,hi){return Math.min(hi,Math.max(lo,v));},saturate:function(v){return Math.min(1,Math.max(0,v));},smoothStep:function(e0,e1,x){var d=(e1-e0);var t=d===0?0:Math.min(1,Math.max(0,(x-e0)/d));return t*t*(3-2*t);},deg2rad:function(d){return d*Math.PI/180;},rad2deg:function(r){return r*180/Math.PI;}};\
-        globalThis.WEVector={angleVector2:function(a){return new Vec2(Math.cos(a),Math.sin(a));},vectorAngle2:function(v){return Math.atan2(v.y,v.x);}};\
-        globalThis.console={log:function(){},warn:function(){},error:function(){},info:function(){}};\
-        globalThis.localStorage={__s:{},LOCATION_SCREEN:0,LOCATION_MACHINE:1,LOCATION_GLOBAL:2,\
-          getItem:function(k){return this.__s[k]!==undefined?this.__s[k]:null;},setItem:function(k,v){this.__s[k]=String(v);},\
-          get:function(k){return this.__s[k]!==undefined?this.__s[k]:null;},set:function(k,v){this.__s[k]=String(v);},\
-          removeItem:function(k){delete this.__s[k];},remove:function(k){delete this.__s[k];},clear:function(){this.__s={};}};\
-        /* timer/scheduler: setTimeout/setInterval pumped each frame by scene time so the\
-           wallpaper's event scheduler (basescript) + time-stage/clock controllers tick. */\
-        globalThis.__timers=[]; globalThis.__timerId=1; globalThis.__now=0;\
-        /* WE returns a CALLABLE cancel handle from engine.setTimeout/setInterval — the official\
-           media-cover template does `lastHideEvent = engine.setTimeout(...)` then `lastHideEvent()`\
-           to cancel the pending hide on the next track change; returning a bare id makes that call\
-           throw and the cover never re-shows. The handle carries __timerId so clearTimeout(handle)\
-           and legacy clearTimeout(id) both work. */\
-        globalThis.__setTimer=function(cb,ms,repeat){var id=__timerId++; if(typeof cb==='function'){var ctx=(typeof __currentScriptContext==='function')?__currentScriptContext():{obj:-1,prop:'',eff:-1};__timers.push({id:id,cb:cb,ctx:ctx,due:__now+(ms||0),interval:repeat?Math.max(1,ms||0):0});} var h=function(){__clearTimer(id);}; h.__timerId=id; return h;};\
-        globalThis.__clearTimer=function(h){var id=(h&&typeof h==='function'&&h.__timerId!==undefined)?h.__timerId:h;__timers=__timers.filter(function(t){return t.id!==id;});};\
-        globalThis.__pumpTimers=function(nowMs){__now=nowMs; var guard=0;\
-          while(guard++<2000){ var next=null; for(var i=0;i<__timers.length;i++){ if(__timers[i].due<=__now && (!next||__timers[i].due<next.due)) next=__timers[i]; }\
-            if(!next)break; try{if(typeof __runWithScriptContext==='function')__runWithScriptContext(next.ctx&&next.ctx.obj,next.ctx&&next.ctx.prop,next.ctx&&next.ctx.eff,next.cb);else next.cb();}catch(e){if(typeof __reportTimerError==='function')__reportTimerError(e&&e.stack?e.stack:String(e));} if(next.interval>0){next.due+=next.interval;}else{__clearTimer(next.id);} }};\
-        /* Injectable fake clock (SCENE_FAKE_CLOCK[_EPOCH], host sets __fakeClockBaseMs): when >0,\
-           override Date so the clock text is DETERMINISTIC = base + scene time (__now ticks under\
-           STEP_DT). Default (base 0) leaves the real Date untouched → byte-identical. */\
-        globalThis.__fakeClockBaseMs=(typeof globalThis.__fakeClockBaseMs==='number')?globalThis.__fakeClockBaseMs:0;\
-        if(globalThis.__fakeClockBaseMs>0){ var __RealDate=globalThis.Date;\
-          var __fakeNow=function(){return globalThis.__fakeClockBaseMs+(globalThis.__now||0);};\
-          var FakeDate=function(){ if(arguments.length===0){return new __RealDate(__fakeNow());}\
-            return new (Function.prototype.bind.apply(__RealDate,[null].concat([].slice.call(arguments))))(); };\
-          FakeDate.now=function(){return __fakeNow();}; FakeDate.parse=__RealDate.parse; FakeDate.UTC=__RealDate.UTC;\
-          FakeDate.prototype=__RealDate.prototype; globalThis.Date=FakeDate; }\
-        globalThis.__realUserProps={};\
-        globalThis.__currentScriptProperties={};\
-        globalThis.__sharedBacking={};\
-        globalThis.shared=globalThis.__sharedBacking;\
-        globalThis.thisScene=new Proxy({\
-          getLayer:function(n){var id=(typeof n==='number')?n:__resolveLayerId(String(n));if(id<0)return __makeHost('thisLayer',-1);return __makeHost('thisLayer',id);},\
-          getLayerCount:function(){return __layerCount();},\
-          createLayer:function(spec){return __createLayer(spec||{});},\
-          destroyLayer:function(layer){return __destroyLayer(layer);},\
-          sortLayer:function(layer,anchor,mode){return __sortLayer(layer,anchor,mode);}\
-        },{get:function(t,k){ if(typeof k==='symbol')return t[k]; if(k in t)return t[k]; __rechit('thisScene.'+String(k)); return function(){return 0;}; }, set:function(t,k,v){t[k]=v;return true;}});\
-        globalThis.__coerceScriptPropValue=function(name,v,kind){\
-          if(v&&typeof v==='object'&&!Array.isArray(v)){\
-            /* Condition-bound form: {user:{condition:'X',name:'prop'},value:dflt} -> value is */\
-            /* (userProps[prop]==X). xy's pausedIsOk binds m_col_condition ('0'=closed-only, */\
-            /* '1'=closed-or-paused) this way; falling back to the authored default made the */\
-            /* script never collapse on pause and desynced its open/close state machine. */\
-            if(v.user!==undefined&&v.user!==null&&typeof v.user==='object'&&v.user.name!==undefined){\
-              var up=globalThis.__realUserProps;\
-              if(up&&Object.prototype.hasOwnProperty.call(up,String(v.user.name))){\
-                var uv=up[String(v.user.name)];\
-                v=(v.user.condition!==undefined)?(String(uv)===String(v.user.condition)):uv;\
-              } else if(v.value!==undefined)v=v.value;\
-            }\
-            else if(v.user!==undefined&&globalThis.__realUserProps&&Object.prototype.hasOwnProperty.call(globalThis.__realUserProps,String(v.user)))v=globalThis.__realUserProps[String(v.user)];\
-            else if(v.value!==undefined)v=v.value;\
-          }\
-          var wantsColor=String(kind||'').toLowerCase()==='color'||String(name||'').toLowerCase().indexOf('color')>=0;\
-          if(wantsColor){\
-            if(v instanceof Vec3)return v;\
-            if(Array.isArray(v)&&v.length>=3)return new Vec3(Number(v[0])||0,Number(v[1])||0,Number(v[2])||0);\
-            if(v&&typeof v==='object'&&'x'in v&&'y'in v&&'z'in v)return new Vec3(Number(v.x)||0,Number(v.y)||0,Number(v.z)||0);\
-            if(typeof v==='string'){var p=v.trim().split(/[\\s,]+/);if(p.length>=3)return new Vec3(Number(p[0])||0,Number(p[1])||0,Number(p[2])||0);}\
-          }\
-          return v;\
-        };\
-        globalThis.createScriptProperties=function(){var vals={};\
-          var add=function(kind){return function(spec){ if(spec&&spec.name!==undefined){var __dv=(spec.value!==undefined)?spec.value:((spec.options&&spec.options.length&&spec.options[0]&&spec.options[0].value!==undefined)?spec.options[0].value:0); var __locals=globalThis.__currentScriptProperties||{}; if(Object.prototype.hasOwnProperty.call(__locals,String(spec.name)))__dv=__locals[String(spec.name)]; vals[spec.name]=__coerceScriptPropValue(spec.name,__dv,kind);} return props;};};\
-          var props=new Proxy(vals,{get:function(t,k){ if(typeof k==='symbol')return t[k];\
-            if(k==='addSlider')return add('slider'); if(k==='addText'||k==='addTextInput')return add('text'); if(k==='addCheckbox')return add('checkbox'); if(k==='addColor')return add('color'); if(k==='addCombo')return add('combo');\
-            if(k==='finish'||k==='apply'||k==='done'||k==='register'||k==='build'||k==='create')return function(){return props;};\
-            /* Missing scriptProperties members follow ordinary JavaScript semantics. */\
-            /* Returning numeric zero here turns author typos into valid transform writes */\
-            /* and can collapse an entire hierarchy (Arona's posX vs ScaleX typo). */\
-            if(k in t)return t[k]; return undefined; }, set:function(t,k,v){t[k]=v;return true;}});\
-          return props;};\
-        globalThis.__currentAnimEvent=null; globalThis.__animEventReported=false;\
-        globalThis.__beginAnimationEvent=function(name){globalThis.__currentAnimEvent=String(name||'');globalThis.__animEventReported=false;};\
-        globalThis.__patchAnimationScheduler=function(){try{var s=globalThis.shared&&globalThis.shared.aniScheduler;if(!s||s.__codexAnimPatch)return;\
-          var rn=s.reportAniEventName, re=s.reportAniEvent;\
-          if(typeof rn==='function')s.reportAniEventName=function(name){if(String(name||'')===String(globalThis.__currentAnimEvent||''))globalThis.__animEventReported=true;return rn.apply(this,arguments);};\
-          if(typeof re==='function')s.reportAniEvent=function(ev){if(ev&&String(ev.name||'')===String(globalThis.__currentAnimEvent||''))globalThis.__animEventReported=true;return re.apply(this,arguments);};\
-          s.__codexAnimPatch=true;}catch(e){}};\
-        globalThis.__endAnimationEvent=function(name){try{var n=String(name||'');var s=globalThis.shared&&globalThis.shared.aniScheduler;\
-          if(s&&typeof s.reportAniEventName==='function'&&!globalThis.__animEventReported)s.reportAniEventName(n);}catch(e){}globalThis.__currentAnimEvent=null;};\
-        globalThis.__animations=[];\
-        globalThis.__animKeyFromArg=function(arg){\
-          if(arg===undefined||arg===null||typeof arg==='number')return __curAnimKey();\
-          return 'named:'+String(arg);};\
-        globalThis.__makeAnimation=function(objId,key){\
-          var st={frame:0,rate:1,frameCount:(Math.round(__animFrameCount(objId,key))||0),playing:false,dir:1,ended:true,loop:false,touched:false,justStarted:false,events:[],objId:objId,key:key};\
-          var ani={ thisObject:__makeHost('thisObject',objId), thisLayer:__makeHost('thisLayer',objId), __st:st,\
-            deltaFunc:function(a,b){ if(a&&typeof a==='object'&&'x'in a){return new Vec3((b.x||0)-(a.x||0),(b.y||0)-(a.y||0),(b.z||0)-(a.z||0));} return (b||0)-(a||0); },\
-            easingFunc:function(t){ return t; },\
-            play:function(){var was=st.playing;if(st.ended&&st.frameCount>0&&st.frame>=st.frameCount-1.0001)st.frame=0;st.playing=true;st.ended=false;st.touched=true;if(!was)st.justStarted=true;return this;},\
-            pause:function(){st.playing=false;return this;},\
-            stop:function(){st.playing=false;st.frame=0;st.ended=true;st.justStarted=false;return this;},\
-            forward:function(replayable){var was=st.playing;st.dir=1;if(!was&&st.frameCount>0&&st.frame>=st.frameCount-0.0001)st.frame=0;st.playing=true;st.ended=false;st.replayable=!!replayable;st.loop=false;st.touched=true;if(!was)st.justStarted=true;return this;},\
-            backward:function(replayable){var was=st.playing;st.dir=-1;if(!was&&st.frame<=0.0001&&st.frameCount>0)st.frame=st.frameCount;st.playing=true;st.ended=false;st.replayable=!!replayable;st.loop=false;st.touched=true;if(!was)st.justStarted=true;return this;},\
-            setFrame:function(f){st.frame=f||0;return this;},\
-            getFrame:function(){return st.frame;},\
-            getFrameCount:function(){return st.frameCount;},\
-            setRate:function(r){st.rate=r||0;return this;},\
-            getRate:function(){return st.rate;},\
-            transition:function(){return this;},\
-            registerEvent:function(frame,name){st.events.push({frame:frame,name:name});return this;},\
-            get ended(){return st.ended;}, set ended(v){st.ended=!!v;},\
-            get rate(){return st.rate;}, set rate(v){st.rate=v;},\
-            get frame(){return st.frame;}, set frame(v){st.frame=v;},\
-            get frameCount(){return st.frameCount;}, set frameCount(v){st.frameCount=v;},\
-            get playing(){return st.playing;}, get name(){return ''+objId;} };\
-          __animations.push(ani); return ani;};\
-        globalThis.__textureAnimations={};\
-        globalThis.__refreshTextureAnimation=function(ani){\
-          if(!ani||!ani.__st)return ani; var st=ani.__st;\
-          var fc=Math.max(0,Math.round(__textureAnimationInfo(st.objId,'frameCount')||0));\
-          var duration=Math.max(0,Number(__textureAnimationInfo(st.objId,'duration')||0));\
-          if(fc>0){st.frameCount=fc;ani.duration=duration;st.rate=(duration>0)?fc/(duration*60.0):1;}\
-          return ani;};\
-        globalThis.__makeTextureAnimation=function(objId){\
-          var key=String(objId); var ani=__textureAnimations[key];\
-          if(!ani){ani=__makeAnimation(objId,'__texture');ani.__st.texture=true;ani.duration=0;\
-            ani.__st.playing=true;ani.__st.ended=false;ani.__st.touched=true;__textureAnimations[key]=ani;}\
-          return __refreshTextureAnimation(ani);};\
-        /* Advance self-driving getAnimation timelines once per frame and fire named events. */\
-        globalThis.__tickAnimations=function(dtSec){\
-          for(var i=0;i<__animations.length;i++){ var st=__animations[i].__st;\
-            if(st.texture)__refreshTextureAnimation(__animations[i]);\
-            if(st.playing&&st.frameCount>0){\
-              if(st.justStarted){ st.justStarted=false;\
-                for(var se=0;se<st.events.length;se++){ var sev=st.events[se];\
-                  if(Math.abs((sev.frame||0)-st.frame)<0.0001) __fireAnimationEvent(st.objId, sev.name); } }\
-              var prev=st.frame; st.frame+=st.dir*st.rate*60.0*dtSec;\
-              for(var e=0;e<st.events.length;e++){ var ev=st.events[e];\
-                if((prev<ev.frame&&st.frame>=ev.frame)||(prev>ev.frame&&st.frame<=ev.frame)) __fireAnimationEvent(st.objId, ev.name); }\
-              var endFrame=st.texture?Math.max(0,st.frameCount-1):st.frameCount;\
-              if(st.frame>=endFrame){ if(st.loop){st.frame=st.frame-st.frameCount;} else {st.frame=endFrame;st.playing=false;st.ended=true;} }\
-              else if(st.frame<=0){ if(st.loop){st.frame=st.frame+st.frameCount;} else {st.frame=0;st.playing=false;st.ended=true;} } }\
-            __pushAnimState(st.objId, st.key, st.frame, st.frameCount, st.playing?1:0, st.touched?1:0, st.ended?1:0); } };\
-        /* Chained-animation event bridge. The wallpaper's CAniTaskList sequences animations by\
-           NAMED events fired when a getAnimation timeline crosses an event keyframe — in real WE\
-           the ENGINE fires these (the author never calls ani.registerEvent). Without them only the\
-           animations directly bound to the initial trigger ('mStart') run; everything CHAINED behind\
-           an end event (e.g. the media cover's scale, gated behind 'mBgRoundedAniS') never starts.\
-           __wrapCAniClass wraps the author's CAniClass so each instance copies its {frame:event}\
-           map onto our getAnimation stub via registerEvent — then __tickAnimations fires the events\
-           as the timeline plays, advancing the chain. Gated by __fireAnimEvents (off => byte-identical).*/\
-        globalThis.__fireAnimEvents=(typeof globalThis.__fireAnimEvents!=='undefined')?globalThis.__fireAnimEvents:false;\
-        globalThis.__wrapCAniClass=function(Orig){\
-          if(typeof Orig!=='function'||!globalThis.__fireAnimEvents) return Orig;\
-          return new Proxy(Orig,{construct:function(target,args){\
-            var inst=Reflect.construct(target,args);\
-            try{ var ani=args[0], events=args[1];\
-              if(ani&&typeof ani.registerEvent==='function'&&events&&typeof events==='object'){\
-                for(var f in events){ var v=events[f]; var arr=Array.isArray(v)?v:[v];\
-                  for(var i=0;i<arr.length;i++){ if(typeof arr[i]==='string') ani.registerEvent(Number(f),arr[i]); } } }\
-              if(ani&&ani.__st){ ani.__st.touched=false; ani.__st.playing=false; ani.__st.ended=true; ani.__st.justStarted=false; }\
-            }catch(e){}\
-            return inst; }}); };\
-        /* Audio reactivity: engine.registerAudioBuffers(res) returns a PERMANENT object whose\
-           .average/.left/.right arrays the host refills each frame from the C++ FFT spectrum\
-           (scene.audio.spectrum16/32). The wallpaper's audio-viz + cover border read .average[band]. */\
-        globalThis.__audioBuffers=[]; globalThis.__audioSpec16=null; globalThis.__audioSpec32=null;\
-        globalThis.__makeAudioBuffer=function(res){ var n=(res===32)?32:16;\
-          var o={resolution:n, average:new Array(n).fill(0), left:new Array(n).fill(0), right:new Array(n).fill(0)};\
-          __audioBuffers.push(o); if(typeof globalThis.__audioBufferRegistered==='function') __audioBufferRegistered();\
-          return o; };\
-        globalThis.__pumpAudio=function(){ for(var i=0;i<__audioBuffers.length;i++){ var b=__audioBuffers[i];\
-          var src=(b.resolution>=32)?globalThis.__audioSpec32:globalThis.__audioSpec16; if(!src)continue;\
-          var n=Math.min(b.average.length, src.length);\
-          for(var k=0;k<n;k++){ var v=src[k]||0; b.average[k]=v; b.left[k]=v; b.right[k]=v; } } };\
-        /* canvasSize = the scene's authored ortho projection (scripts compute layer origins as\
-           slider * canvasSize, e.g. 486's 头位置/左眼白2 hand anchor and 闹钟 clock layout);\
-           screenResolution mirrors it until a real output-pixel feed exists. Values are injected\
-           by the host (__canvasW/H) right after the runtime is built. */\
-        globalThis.__timeOfDay=function(){var d=new Date();return (d.getHours()*3600+d.getMinutes()*60+d.getSeconds()+d.getMilliseconds()/1000)/86400;};\
-        globalThis.engine=new Proxy({frametime:0.016,isRunningInEditor:function(){return false;},\
-          get runtime(){return (globalThis.__now||0)/1000.0;},\
-          get canvasSize(){return new Vec2(globalThis.__canvasW||0,globalThis.__canvasH||0);},\
-          get screenResolution(){return new Vec2(globalThis.__screenW||globalThis.__canvasW||0,globalThis.__screenH||globalThis.__canvasH||0);},\
-          get timeOfDay(){return globalThis.__timeOfDay();},\
-          isScreensaver:function(){return false;},isWallpaper:function(){return true;},\
-          isPortrait:function(){return (globalThis.__canvasH||0)>(globalThis.__canvasW||0);},\
-          isLandscape:function(){return (globalThis.__canvasW||0)>=(globalThis.__canvasH||0);},\
-          isDesktopDevice:function(){return true;},isMobileDevice:function(){return false;},\
-          registerAsset:function(file){return String(file||'');},\
-          setTimeout:function(cb,ms){return __setTimer(cb,ms,false);},setInterval:function(cb,ms){return __setTimer(cb,ms,true);},\
-          clearTimeout:function(id){__clearTimer(id);},clearInterval:function(id){__clearTimer(id);},\
-          registerAudioBuffers:function(res){return __makeAudioBuffer(res);},AUDIO_RESOLUTION_16:16,AUDIO_RESOLUTION_32:32},\
-          {get:function(t,k){ if(typeof k==='symbol')return t[k]; if(k==='userProperties')return globalThis.__realUserProps; if(k in t)return t[k]; __rechit('MISSING engine.'+String(k)); return function(){return 0;}; }});\
-        globalThis.input=new Proxy({}, {get:function(t,k){\
-          if(typeof k==='symbol')return undefined;\
-          if(k==='cursorWorldPosition')return new Vec3(globalThis.__cursorWorldX||0,globalThis.__cursorWorldY||0,globalThis.__cursorWorldZ||0);\
-          if(k==='cursorPosition')return new Vec2(globalThis.__cursorNormX===undefined?0.5:globalThis.__cursorNormX,globalThis.__cursorNormY===undefined?0.5:globalThis.__cursorNormY);\
-          if(k==='cursorLeftDown'||k==='cursorPrimaryDown')return !!globalThis.__pointerButtonDown;\
-          if(k==='cursorRightDown'||k==='cursorMiddleDown')return false;\
-          __rechit('MISSING input.'+String(k)); return 0; }});\
-        /* WE engine builtin event classes (the engine fires these; we provide the shapes). */\
-        globalThis.MediaPlaybackEvent=function(){}; globalThis.MediaPlaybackEvent.PLAYBACK_STOPPED=0; globalThis.MediaPlaybackEvent.PLAYBACK_PLAYING=1; globalThis.MediaPlaybackEvent.PLAYBACK_PAUSED=2; globalThis.MediaPlaybackEvent.PLAYBACK_UNKNOWN=-1;\
-        globalThis.MediaThumbnailEvent=function(){}; globalThis.MediaPropertiesEvent=function(){}; globalThis.CursorEvent=function(){}; globalThis.AnimationEvent=function(){};\
-        /* Minimal 'video texture' stub for layers driven by WE's 'Video texture controls'\
-           script. Without it getVideoTexture() returns undefined and the script throws in\
-           init() AFTER its leading 'thisLayer.visible=false', leaving the layer stuck hidden.\
-           This stub reports a video steadily playing at mid-duration so update() runs to the\
-           end and keeps the layer visible (matching the JS-off authored state). Real video\
-           playback lives in the engine's video subsystem, not here. */\
-        globalThis.__makeVideoTexture=function(objId){ return { duration:10, rate:1, volume:1, width:0, height:0, fps:30, frameCount:0,\
-          play:function(){return this;}, pause:function(){return this;}, stop:function(){return this;},\
-          setCurrentTime:function(t){return this;}, getCurrentTime:function(){return this.duration*0.5;},\
-          setRate:function(r){this.rate=r;return this;}, setVolume:function(v){this.volume=v;return this;},\
-          getCurrentFrame:function(){return 0;}, getFrameCount:function(){return this.frameCount;},\
-          isPlaying:function(){return true;}, isPaused:function(){return false;}, isStopped:function(){return false;} }; };\
-        globalThis.__makeAnimationLayer=function(objId,arg){\
-          var idx=__animLayerIndex(objId,arg);\
-          var a=function(){};\
-          return new Proxy(a,{get:function(t,k){\
-            if(typeof k==='symbol')return undefined;\
-            if(k==='toString')return function(){return 'AnimationLayer';};\
-            if(k==='valueOf')return function(){return 0;};\
-            if(k==='constructor')return Object;\
-            if(k==='play')return function(){__animLayerSet(objId,idx,'command','play');return this;};\
-            if(k==='pause')return function(){__animLayerSet(objId,idx,'command','pause');return this;};\
-            if(k==='stop')return function(){__animLayerSet(objId,idx,'command','stop');return this;};\
-            if(k==='setFrame')return function(f){__animLayerSet(objId,idx,'frame',f||0);return this;};\
-            if(k==='getFrame')return function(){return __animLayerGet(objId,idx,'frame')||0;};\
-            if(k==='getFrameCount')return function(){return __animLayerGet(objId,idx,'frameCount')||0;};\
-            if(k==='isPlaying')return function(){return !!__animLayerGet(objId,idx,'playing');};\
-            if(k==='setRate')return function(r){__animLayerSet(objId,idx,'rate',r||0);return this;};\
-            if(k==='getRate')return function(){return __animLayerGet(objId,idx,'rate')||0;};\
-            if(k==='transition')return function(){return this;};\
-            if(k==='id'||k==='name'||k==='frame'||k==='frameCount'||k==='fps'||k==='duration'||k==='rate'||k==='blend'||k==='visible'||k==='playing'||k==='ended')return __animLayerGet(objId,idx,String(k));\
-            __rechit('MISSING AnimationLayer.'+String(k));return 0;},\
-            set:function(t,k,v){if(typeof k==='symbol')return true;if(k==='frame'||k==='rate'||k==='blend'||k==='visible'||k==='playing'||k==='ended')__animLayerSet(objId,idx,String(k),v);return true;}});};\
-        globalThis.__hostMethodFallback=/^(get|set|register|is|has|on|add|remove|play|stop|toggle|enable|disable|reset|update|create|destroy|clear|find|count|show|hide|start|init|apply|bind|unbind)/;\
-        globalThis.__makeHost=function(label,objId){ return new Proxy(function(){},{\
-          get:function(t,k){ if(typeof k==='symbol')return undefined; if(k==='__objId')return objId; if(k==='toString')return function(){return label;}; if(k==='valueOf')return function(){return 0;}; if(k==='constructor')return Object; if(k==='destroy')return function(){return __destroyLayer(objId);}; if(k==='play')return function(){__hostSet(label,objId,'playing',true);return this;}; if(k==='pause')return function(){__hostSet(label,objId,'playing',false);return this;}; if(k==='stop')return function(){__hostSet(label,objId,'playing',false);return this;}; if(k==='isPlaying')return function(){return !!__hostGet(label,objId,'playing');}; if(k==='getAnimation')return function(name){return __makeAnimation(objId,__animKeyFromArg(name));}; if(k==='getVideoTexture')return function(){return __makeVideoTexture(objId);}; if(k==='getParent')return function(){return __makeHost(label,__hostParentId(objId));}; if(k==='getTransformMatrix')return function(){return __hostTransformMatrix(objId);}; if(k==='getTextureAnimation')return function(){return __makeTextureAnimation(objId);}; if(k==='getAnimationLayer')return function(name){return __makeAnimationLayer(objId,name);}; if(k==='getAnimationLayerCount')return function(){return __animLayerCount(objId);}; if(typeof k==='string'&&__hostMethodFallback.test(k)){__rechit('MISSING '+label+'.'+String(k));return function(){return 0;};} return __hostGet(label,objId,String(k)); },\
-          set:function(t,k,v){ if(typeof k!=='symbol') __hostSet(label,objId,String(k),v); return true; }});};\
-        ";
+        NSString* prelude =
+            @"        globalThis.__hits={}; globalThis.__rechit=function(p){__hits[p]=(__hits[p]||0)+1;};"
+            @"        function __vecNumString(v){v=Number(v);if(!isFinite(v)||Object.is(v,-0))v=0;return ''+v;}"
+            @"        function __vecString(v,keys){var r=[];for(var i=0;i<keys.length;i++)r.push(__vecNumString(v[keys[i]]));return r.join(' ');}"
+            @"        class Vec2{constructor(x,y){if(y===undefined&&x&&typeof x==='object'){if(Array.isArray(x)){y=x.length>1?x[1]:x[0];x=x[0];}else if('x'in x){y=('y'in x)?x.y:x.x;x=x.x;}}if(y===undefined)y=x;this.x=(x===undefined?0:x);this.y=(y===undefined?0:y);} add(o){return (typeof o==='number')?new Vec2(this.x+o,this.y+o):new Vec2(this.x+o.x,this.y+o.y);} subtract(o){return (typeof o==='number')?new Vec2(this.x-o,this.y-o):new Vec2(this.x-o.x,this.y-o.y);} multiply(o){return (typeof o==='number')?new Vec2(this.x*o,this.y*o):new Vec2(this.x*o.x,this.y*o.y);} divide(o){return (typeof o==='number')?new Vec2(this.x/o,this.y/o):new Vec2(this.x/o.x,this.y/o.y);} length(){return Math.sqrt(this.x*this.x+this.y*this.y);} normalize(){var l=this.length();return l>0?this.divide(l):new Vec2(0,0);} copy(){return new Vec2(this.x,this.y);} toString(){return __vecString(this,['x','y']);} valueOf(){return this.toString();} [Symbol.toPrimitive](){return this.toString();}}"
+            @"        class Vec3{constructor(x,y,z){if(y===undefined&&z===undefined&&x&&typeof x==='object'){if(Array.isArray(x)){y=x.length>1?x[1]:x[0];z=x.length>2?x[2]:x[0];x=x[0];}else if('x'in x){y=('y'in x)?x.y:x.x;z=('z'in x)?x.z:x.x;x=x.x;}}if(y===undefined)y=x;if(z===undefined)z=x;this.x=(x===undefined?0:x);this.y=(y===undefined?0:y);this.z=(z===undefined?0:z);} add(o){return (typeof o==='number')?new Vec3(this.x+o,this.y+o,this.z+o):new Vec3(this.x+o.x,this.y+o.y,this.z+o.z);} subtract(o){return (typeof o==='number')?new Vec3(this.x-o,this.y-o,this.z-o):new Vec3(this.x-o.x,this.y-o.y,this.z-o.z);} multiply(o){return (typeof o==='number')?new Vec3(this.x*o,this.y*o,this.z*o):new Vec3(this.x*o.x,this.y*o.y,this.z*o.z);} divide(o){return (typeof o==='number')?new Vec3(this.x/o,this.y/o,this.z/o):new Vec3(this.x/o.x,this.y/o.y,this.z/o.z);} length(){return Math.sqrt(this.x*this.x+this.y*this.y+this.z*this.z);} normalize(){var l=this.length();return l>0?this.divide(l):new Vec3(0,0,0);} copy(){return new Vec3(this.x,this.y,this.z);} toString(){return __vecString(this,['x','y','z']);} valueOf(){return this.toString();} [Symbol.toPrimitive](){return this.toString();}}"
+            @"        class Vec4{constructor(x,y,z,w){if(y===undefined&&z===undefined&&w===undefined&&x&&typeof x==='object'){if(Array.isArray(x)){y=x.length>1?x[1]:x[0];z=x.length>2?x[2]:x[0];w=x.length>3?x[3]:x[0];x=x[0];}else if('x'in x){y=('y'in x)?x.y:x.x;z=('z'in x)?x.z:x.x;w=('w'in x)?x.w:x.x;x=x.x;}}this.x=x||0;this.y=y||0;this.z=z||0;this.w=w||0;} toString(){return __vecString(this,['x','y','z','w']);} valueOf(){return this.toString();} [Symbol.toPrimitive](){return this.toString();}}"
+            @"        globalThis.Vec2=Vec2; globalThis.Vec3=Vec3; globalThis.Vec4=Vec4;"
+            @"        globalThis.WEColor={rgb2hsv:function(c){var r=c.x,g=c.y,b=c.z;var mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=mx-mn,h=0,s=mx===0?0:d/mx;if(d!==0){if(mx===r)h=((g-b)/d)%6;else if(mx===g)h=(b-r)/d+2;else h=(r-g)/d+4;h/=6;if(h<0)h+=1;}return new Vec3(h,s,mx);},hsv2rgb:function(c){var h=((c.x%1)+1)%1,s=c.y,v=c.z;var i=Math.floor(h*6),f=h*6-i,p=v*(1-s),q=v*(1-f*s),t=v*(1-(1-f)*s);switch(i%6){case 0:return new Vec3(v,t,p);case 1:return new Vec3(q,v,p);case 2:return new Vec3(p,v,t);case 3:return new Vec3(p,q,v);case 4:return new Vec3(t,p,v);default:return new Vec3(v,p,q);}}};"
+            @"        globalThis.WEMath={mix:function(a,b,t){return a+(b-a)*t;},lerp:function(a,b,t){return a+(b-a)*t;},clamp:function(v,lo,hi){return Math.min(hi,Math.max(lo,v));},saturate:function(v){return Math.min(1,Math.max(0,v));},smoothStep:function(e0,e1,x){var d=(e1-e0);var t=d===0?0:Math.min(1,Math.max(0,(x-e0)/d));return t*t*(3-2*t);},deg2rad:function(d){return d*Math.PI/180;},rad2deg:function(r){return r*180/Math.PI;}};"
+            @"        globalThis.WEVector={angleVector2:function(a){return new Vec2(Math.cos(a),Math.sin(a));},vectorAngle2:function(v){return Math.atan2(v.y,v.x);}};"
+            @"        globalThis.console={log:function(){},warn:function(){},error:function(){},info:function(){}};"
+            @"        globalThis.localStorage={__s:{},LOCATION_SCREEN:0,LOCATION_MACHINE:1,LOCATION_GLOBAL:2,"
+            @"          getItem:function(k){return this.__s[k]!==undefined?this.__s[k]:null;},setItem:function(k,v){this.__s[k]=String(v);},"
+            @"          get:function(k){return this.__s[k]!==undefined?this.__s[k]:null;},set:function(k,v){this.__s[k]=String(v);},"
+            @"          removeItem:function(k){delete this.__s[k];},remove:function(k){delete this.__s[k];},clear:function(){this.__s={};}};"
+            @"        /* timer/scheduler: setTimeout/setInterval pumped each frame by scene time so the"
+            @"           wallpaper's event scheduler (basescript) + time-stage/clock controllers tick. */"
+            @"        globalThis.__timers=[]; globalThis.__timerId=1; globalThis.__now=0;"
+            @"        /* WE returns a CALLABLE cancel handle from engine.setTimeout/setInterval — the official"
+            @"           media-cover template does `lastHideEvent = engine.setTimeout(...)` then `lastHideEvent()`"
+            @"           to cancel the pending hide on the next track change; returning a bare id makes that call"
+            @"           throw and the cover never re-shows. The handle carries __timerId so clearTimeout(handle)"
+            @"           and legacy clearTimeout(id) both work. */"
+            @"        globalThis.__setTimer=function(cb,ms,repeat){var id=__timerId++; if(typeof cb==='function'){var ctx=(typeof __currentScriptContext==='function')?__currentScriptContext():{obj:-1,prop:'',eff:-1};__timers.push({id:id,cb:cb,ctx:ctx,due:__now+(ms||0),interval:repeat?Math.max(1,ms||0):0});} var h=function(){__clearTimer(id);}; h.__timerId=id; return h;};"
+            @"        globalThis.__clearTimer=function(h){var id=(h&&typeof h==='function'&&h.__timerId!==undefined)?h.__timerId:h;__timers=__timers.filter(function(t){return t.id!==id;});};"
+            @"        globalThis.__pumpTimers=function(nowMs){__now=nowMs; var guard=0;"
+            @"          while(guard++<2000){ var next=null; for(var i=0;i<__timers.length;i++){ if(__timers[i].due<=__now && (!next||__timers[i].due<next.due)) next=__timers[i]; }"
+            @"            if(!next)break; try{if(typeof __runWithScriptContext==='function')__runWithScriptContext(next.ctx&&next.ctx.obj,next.ctx&&next.ctx.prop,next.ctx&&next.ctx.eff,next.cb);else next.cb();}catch(e){if(typeof __reportTimerError==='function')__reportTimerError(e&&e.stack?e.stack:String(e));} if(next.interval>0){next.due+=next.interval;}else{__clearTimer(next.id);} }};"
+            @"        /* Injectable fake clock (SCENE_FAKE_CLOCK[_EPOCH], host sets __fakeClockBaseMs): when >0,"
+            @"           override Date so the clock text is DETERMINISTIC = base + scene time (__now ticks under"
+            @"           STEP_DT). Default (base 0) leaves the real Date untouched → byte-identical. */"
+            @"        globalThis.__fakeClockBaseMs=(typeof globalThis.__fakeClockBaseMs==='number')?globalThis.__fakeClockBaseMs:0;"
+            @"        if(globalThis.__fakeClockBaseMs>0){ var __RealDate=globalThis.Date;"
+            @"          var __fakeNow=function(){return globalThis.__fakeClockBaseMs+(globalThis.__now||0);};"
+            @"          var FakeDate=function(){ if(arguments.length===0){return new __RealDate(__fakeNow());}"
+            @"            return new (Function.prototype.bind.apply(__RealDate,[null].concat([].slice.call(arguments))))(); };"
+            @"          FakeDate.now=function(){return __fakeNow();}; FakeDate.parse=__RealDate.parse; FakeDate.UTC=__RealDate.UTC;"
+            @"          FakeDate.prototype=__RealDate.prototype; globalThis.Date=FakeDate; }"
+            @"        globalThis.__realUserProps={};"
+            @"        globalThis.__currentScriptProperties={};"
+            @"        globalThis.__sharedBacking={};"
+            @"        globalThis.shared=globalThis.__sharedBacking;"
+            @"        globalThis.thisScene=new Proxy({"
+            @"          getLayer:function(n){var id=(typeof n==='number')?n:__resolveLayerId(String(n));if(id<0)return __makeHost('thisLayer',-1);return __makeHost('thisLayer',id);},"
+            @"          getLayerCount:function(){return __layerCount();},"
+            @"          createLayer:function(spec){return __createLayer(spec||{});},"
+            @"          destroyLayer:function(layer){return __destroyLayer(layer);},"
+            @"          sortLayer:function(layer,anchor,mode){return __sortLayer(layer,anchor,mode);}"
+            @"        },{get:function(t,k){ if(typeof k==='symbol')return t[k]; if(k in t)return t[k]; __rechit('thisScene.'+String(k)); return function(){return 0;}; }, set:function(t,k,v){t[k]=v;return true;}});"
+            @"        globalThis.__coerceScriptPropValue=function(name,v,kind){"
+            @"          if(v&&typeof v==='object'&&!Array.isArray(v)){"
+            @"            /* Condition-bound form: {user:{condition:'X',name:'prop'},value:dflt} -> value is */"
+            @"            /* (userProps[prop]==X). xy's pausedIsOk binds m_col_condition ('0'=closed-only, */"
+            @"            /* '1'=closed-or-paused) this way; falling back to the authored default made the */"
+            @"            /* script never collapse on pause and desynced its open/close state machine. */"
+            @"            if(v.user!==undefined&&v.user!==null&&typeof v.user==='object'&&v.user.name!==undefined){"
+            @"              var up=globalThis.__realUserProps;"
+            @"              if(up&&Object.prototype.hasOwnProperty.call(up,String(v.user.name))){"
+            @"                var uv=up[String(v.user.name)];"
+            @"                v=(v.user.condition!==undefined)?(String(uv)===String(v.user.condition)):uv;"
+            @"              } else if(v.value!==undefined)v=v.value;"
+            @"            }"
+            @"            else if(v.user!==undefined&&globalThis.__realUserProps&&Object.prototype.hasOwnProperty.call(globalThis.__realUserProps,String(v.user)))v=globalThis.__realUserProps[String(v.user)];"
+            @"            else if(v.value!==undefined)v=v.value;"
+            @"          }"
+            @"          var wantsColor=String(kind||'').toLowerCase()==='color'||String(name||'').toLowerCase().indexOf('color')>=0;"
+            @"          if(wantsColor){"
+            @"            if(v instanceof Vec3)return v;"
+            @"            if(Array.isArray(v)&&v.length>=3)return new Vec3(Number(v[0])||0,Number(v[1])||0,Number(v[2])||0);"
+            @"            if(v&&typeof v==='object'&&'x'in v&&'y'in v&&'z'in v)return new Vec3(Number(v.x)||0,Number(v.y)||0,Number(v.z)||0);"
+            @"            if(typeof v==='string'){var p=v.trim().split(/[\\s,]+/);if(p.length>=3)return new Vec3(Number(p[0])||0,Number(p[1])||0,Number(p[2])||0);}"
+            @"          }"
+            @"          return v;"
+            @"        };"
+            @"        globalThis.createScriptProperties=function(){var vals={};"
+            @"          var add=function(kind){return function(spec){ if(spec&&spec.name!==undefined){var __dv=(spec.value!==undefined)?spec.value:((spec.options&&spec.options.length&&spec.options[0]&&spec.options[0].value!==undefined)?spec.options[0].value:0); var __locals=globalThis.__currentScriptProperties||{}; if(Object.prototype.hasOwnProperty.call(__locals,String(spec.name)))__dv=__locals[String(spec.name)]; vals[spec.name]=__coerceScriptPropValue(spec.name,__dv,kind);} return props;};};"
+            @"          var props=new Proxy(vals,{get:function(t,k){ if(typeof k==='symbol')return t[k];"
+            @"            if(k==='addSlider')return add('slider'); if(k==='addText'||k==='addTextInput')return add('text'); if(k==='addCheckbox')return add('checkbox'); if(k==='addColor')return add('color'); if(k==='addCombo')return add('combo');"
+            @"            if(k==='finish'||k==='apply'||k==='done'||k==='register'||k==='build'||k==='create')return function(){return props;};"
+            @"            /* Missing scriptProperties members follow ordinary JavaScript semantics. */"
+            @"            /* Returning numeric zero here turns author typos into valid transform writes */"
+            @"            /* and can collapse an entire hierarchy (Arona's posX vs ScaleX typo). */"
+            @"            if(k in t)return t[k]; return undefined; }, set:function(t,k,v){t[k]=v;return true;}});"
+            @"          return props;};"
+            @"        globalThis.__currentAnimEvent=null; globalThis.__animEventReported=false;"
+            @"        globalThis.__beginAnimationEvent=function(name){globalThis.__currentAnimEvent=String(name||'');globalThis.__animEventReported=false;};"
+            @"        globalThis.__patchAnimationScheduler=function(){try{var s=globalThis.shared&&globalThis.shared.aniScheduler;if(!s||s.__codexAnimPatch)return;"
+            @"          var rn=s.reportAniEventName, re=s.reportAniEvent;"
+            @"          if(typeof rn==='function')s.reportAniEventName=function(name){if(String(name||'')===String(globalThis.__currentAnimEvent||''))globalThis.__animEventReported=true;return rn.apply(this,arguments);};"
+            @"          if(typeof re==='function')s.reportAniEvent=function(ev){if(ev&&String(ev.name||'')===String(globalThis.__currentAnimEvent||''))globalThis.__animEventReported=true;return re.apply(this,arguments);};"
+            @"          s.__codexAnimPatch=true;}catch(e){}};"
+            @"        globalThis.__endAnimationEvent=function(name){try{var n=String(name||'');var s=globalThis.shared&&globalThis.shared.aniScheduler;"
+            @"          if(s&&typeof s.reportAniEventName==='function'&&!globalThis.__animEventReported)s.reportAniEventName(n);}catch(e){}globalThis.__currentAnimEvent=null;};"
+            @"        globalThis.__animations=[];"
+            @"        globalThis.__animKeyFromArg=function(arg){"
+            @"          if(arg===undefined||arg===null||typeof arg==='number')return __curAnimKey();"
+            @"          return 'named:'+String(arg);};"
+            @"        globalThis.__makeAnimation=function(objId,key){"
+            @"          var st={frame:0,rate:1,frameCount:(Math.round(__animFrameCount(objId,key))||0),playing:false,dir:1,ended:true,loop:false,touched:false,justStarted:false,events:[],objId:objId,key:key};"
+            @"          var ani={ thisObject:__makeHost('thisObject',objId), thisLayer:__makeHost('thisLayer',objId), __st:st,"
+            @"            deltaFunc:function(a,b){ if(a&&typeof a==='object'&&'x'in a){return new Vec3((b.x||0)-(a.x||0),(b.y||0)-(a.y||0),(b.z||0)-(a.z||0));} return (b||0)-(a||0); },"
+            @"            easingFunc:function(t){ return t; },"
+            @"            play:function(){var was=st.playing;if(st.ended&&st.frameCount>0&&st.frame>=st.frameCount-1.0001)st.frame=0;st.playing=true;st.ended=false;st.touched=true;if(!was)st.justStarted=true;return this;},"
+            @"            pause:function(){st.playing=false;return this;},"
+            @"            stop:function(){st.playing=false;st.frame=0;st.ended=true;st.justStarted=false;return this;},"
+            @"            forward:function(replayable){var was=st.playing;st.dir=1;if(!was&&st.frameCount>0&&st.frame>=st.frameCount-0.0001)st.frame=0;st.playing=true;st.ended=false;st.replayable=!!replayable;st.loop=false;st.touched=true;if(!was)st.justStarted=true;return this;},"
+            @"            backward:function(replayable){var was=st.playing;st.dir=-1;if(!was&&st.frame<=0.0001&&st.frameCount>0)st.frame=st.frameCount;st.playing=true;st.ended=false;st.replayable=!!replayable;st.loop=false;st.touched=true;if(!was)st.justStarted=true;return this;},"
+            @"            setFrame:function(f){st.frame=f||0;return this;},"
+            @"            getFrame:function(){return st.frame;},"
+            @"            getFrameCount:function(){return st.frameCount;},"
+            @"            setRate:function(r){st.rate=r||0;return this;},"
+            @"            getRate:function(){return st.rate;},"
+            @"            transition:function(){return this;},"
+            @"            registerEvent:function(frame,name){st.events.push({frame:frame,name:name});return this;},"
+            @"            get ended(){return st.ended;}, set ended(v){st.ended=!!v;},"
+            @"            get rate(){return st.rate;}, set rate(v){st.rate=v;},"
+            @"            get frame(){return st.frame;}, set frame(v){st.frame=v;},"
+            @"            get frameCount(){return st.frameCount;}, set frameCount(v){st.frameCount=v;},"
+            @"            get playing(){return st.playing;}, get name(){return ''+objId;} };"
+            @"          __animations.push(ani); return ani;};"
+            @"        globalThis.__textureAnimations={};"
+            @"        globalThis.__refreshTextureAnimation=function(ani){"
+            @"          if(!ani||!ani.__st)return ani; var st=ani.__st;"
+            @"          var fc=Math.max(0,Math.round(__textureAnimationInfo(st.objId,'frameCount')||0));"
+            @"          var duration=Math.max(0,Number(__textureAnimationInfo(st.objId,'duration')||0));"
+            @"          if(fc>0){st.frameCount=fc;ani.duration=duration;st.rate=(duration>0)?fc/(duration*60.0):1;}"
+            @"          return ani;};"
+            @"        globalThis.__makeTextureAnimation=function(objId){"
+            @"          var key=String(objId); var ani=__textureAnimations[key];"
+            @"          if(!ani){ani=__makeAnimation(objId,'__texture');ani.__st.texture=true;ani.duration=0;"
+            @"            ani.__st.playing=true;ani.__st.ended=false;ani.__st.touched=true;__textureAnimations[key]=ani;}"
+            @"          return __refreshTextureAnimation(ani);};"
+            @"        /* Advance self-driving getAnimation timelines once per frame and fire named events. */"
+            @"        globalThis.__tickAnimations=function(dtSec){"
+            @"          for(var i=0;i<__animations.length;i++){ var st=__animations[i].__st;"
+            @"            if(st.texture)__refreshTextureAnimation(__animations[i]);"
+            @"            if(st.playing&&st.frameCount>0){"
+            @"              if(st.justStarted){ st.justStarted=false;"
+            @"                for(var se=0;se<st.events.length;se++){ var sev=st.events[se];"
+            @"                  if(Math.abs((sev.frame||0)-st.frame)<0.0001) __fireAnimationEvent(st.objId, sev.name); } }"
+            @"              var prev=st.frame; st.frame+=st.dir*st.rate*60.0*dtSec;"
+            @"              for(var e=0;e<st.events.length;e++){ var ev=st.events[e];"
+            @"                if((prev<ev.frame&&st.frame>=ev.frame)||(prev>ev.frame&&st.frame<=ev.frame)) __fireAnimationEvent(st.objId, ev.name); }"
+            @"              var endFrame=st.texture?Math.max(0,st.frameCount-1):st.frameCount;"
+            @"              if(st.frame>=endFrame){ if(st.loop){st.frame=st.frame-st.frameCount;} else {st.frame=endFrame;st.playing=false;st.ended=true;} }"
+            @"              else if(st.frame<=0){ if(st.loop){st.frame=st.frame+st.frameCount;} else {st.frame=0;st.playing=false;st.ended=true;} } }"
+            @"            __pushAnimState(st.objId, st.key, st.frame, st.frameCount, st.playing?1:0, st.touched?1:0, st.ended?1:0); } };"
+            @"        /* Chained-animation event bridge. The wallpaper's CAniTaskList sequences animations by"
+            @"           NAMED events fired when a getAnimation timeline crosses an event keyframe — in real WE"
+            @"           the ENGINE fires these (the author never calls ani.registerEvent). Without them only the"
+            @"           animations directly bound to the initial trigger ('mStart') run; everything CHAINED behind"
+            @"           an end event (e.g. the media cover's scale, gated behind 'mBgRoundedAniS') never starts."
+            @"           __wrapCAniClass wraps the author's CAniClass so each instance copies its {frame:event}"
+            @"           map onto our getAnimation stub via registerEvent — then __tickAnimations fires the events"
+            @"           as the timeline plays, advancing the chain. Gated by __fireAnimEvents (off => byte-identical).*/"
+            @"        globalThis.__fireAnimEvents=(typeof globalThis.__fireAnimEvents!=='undefined')?globalThis.__fireAnimEvents:false;"
+            @"        globalThis.__wrapCAniClass=function(Orig){"
+            @"          if(typeof Orig!=='function'||!globalThis.__fireAnimEvents) return Orig;"
+            @"          return new Proxy(Orig,{construct:function(target,args){"
+            @"            var inst=Reflect.construct(target,args);"
+            @"            try{ var ani=args[0], events=args[1];"
+            @"              if(ani&&typeof ani.registerEvent==='function'&&events&&typeof events==='object'){"
+            @"                for(var f in events){ var v=events[f]; var arr=Array.isArray(v)?v:[v];"
+            @"                  for(var i=0;i<arr.length;i++){ if(typeof arr[i]==='string') ani.registerEvent(Number(f),arr[i]); } } }"
+            @"              if(ani&&ani.__st){ ani.__st.touched=false; ani.__st.playing=false; ani.__st.ended=true; ani.__st.justStarted=false; }"
+            @"            }catch(e){}"
+            @"            return inst; }}); };"
+            @"        /* Audio reactivity: engine.registerAudioBuffers(res) returns a PERMANENT object whose"
+            @"           .average/.left/.right arrays the host refills each frame from the C++ FFT spectrum"
+            @"           (scene.audio.spectrum16/32). The wallpaper's audio-viz + cover border read .average[band]. */"
+            @"        globalThis.__audioBuffers=[]; globalThis.__audioSpec16=null; globalThis.__audioSpec32=null;"
+            @"        globalThis.__makeAudioBuffer=function(res){ var n=(res===32)?32:16;"
+            @"          var o={resolution:n, average:new Array(n).fill(0), left:new Array(n).fill(0), right:new Array(n).fill(0)};"
+            @"          __audioBuffers.push(o); if(typeof globalThis.__audioBufferRegistered==='function') __audioBufferRegistered();"
+            @"          return o; };"
+            @"        globalThis.__pumpAudio=function(){ for(var i=0;i<__audioBuffers.length;i++){ var b=__audioBuffers[i];"
+            @"          var src=(b.resolution>=32)?globalThis.__audioSpec32:globalThis.__audioSpec16; if(!src)continue;"
+            @"          var n=Math.min(b.average.length, src.length);"
+            @"          for(var k=0;k<n;k++){ var v=src[k]||0; b.average[k]=v; b.left[k]=v; b.right[k]=v; } } };"
+            @"        /* canvasSize = the scene's authored ortho projection (scripts compute layer origins as"
+            @"           slider * canvasSize, e.g. 486's 头位置/左眼白2 hand anchor and 闹钟 clock layout);"
+            @"           screenResolution mirrors it until a real output-pixel feed exists. Values are injected"
+            @"           by the host (__canvasW/H) right after the runtime is built. */"
+            @"        globalThis.__timeOfDay=function(){var d=new Date();return (d.getHours()*3600+d.getMinutes()*60+d.getSeconds()+d.getMilliseconds()/1000)/86400;};"
+            @"        globalThis.engine=new Proxy({frametime:0.016,isRunningInEditor:function(){return false;},"
+            @"          get runtime(){return (globalThis.__now||0)/1000.0;},"
+            @"          get canvasSize(){return new Vec2(globalThis.__canvasW||0,globalThis.__canvasH||0);},"
+            @"          get screenResolution(){return new Vec2(globalThis.__screenW||globalThis.__canvasW||0,globalThis.__screenH||globalThis.__canvasH||0);},"
+            @"          get timeOfDay(){return globalThis.__timeOfDay();},"
+            @"          isScreensaver:function(){return false;},isWallpaper:function(){return true;},"
+            @"          isPortrait:function(){return (globalThis.__canvasH||0)>(globalThis.__canvasW||0);},"
+            @"          isLandscape:function(){return (globalThis.__canvasW||0)>=(globalThis.__canvasH||0);},"
+            @"          isDesktopDevice:function(){return true;},isMobileDevice:function(){return false;},"
+            @"          registerAsset:function(file){return String(file||'');},"
+            @"          setTimeout:function(cb,ms){return __setTimer(cb,ms,false);},setInterval:function(cb,ms){return __setTimer(cb,ms,true);},"
+            @"          clearTimeout:function(id){__clearTimer(id);},clearInterval:function(id){__clearTimer(id);},"
+            @"          registerAudioBuffers:function(res){return __makeAudioBuffer(res);},AUDIO_RESOLUTION_16:16,AUDIO_RESOLUTION_32:32},"
+            @"          {get:function(t,k){ if(typeof k==='symbol')return t[k]; if(k==='userProperties')return globalThis.__realUserProps; if(k in t)return t[k]; __rechit('MISSING engine.'+String(k)); return function(){return 0;}; }});"
+            @"        globalThis.input=new Proxy({}, {get:function(t,k){"
+            @"          if(typeof k==='symbol')return undefined;"
+            @"          if(k==='cursorWorldPosition')return new Vec3(globalThis.__cursorWorldX||0,globalThis.__cursorWorldY||0,globalThis.__cursorWorldZ||0);"
+            @"          if(k==='cursorPosition')return new Vec2(globalThis.__cursorNormX===undefined?0.5:globalThis.__cursorNormX,globalThis.__cursorNormY===undefined?0.5:globalThis.__cursorNormY);"
+            @"          if(k==='cursorLeftDown'||k==='cursorPrimaryDown')return !!globalThis.__pointerButtonDown;"
+            @"          if(k==='cursorRightDown'||k==='cursorMiddleDown')return false;"
+            @"          __rechit('MISSING input.'+String(k)); return 0; }});"
+            @"        /* WE engine builtin event classes (the engine fires these; we provide the shapes). */"
+            @"        globalThis.MediaPlaybackEvent=function(){}; globalThis.MediaPlaybackEvent.PLAYBACK_STOPPED=0; globalThis.MediaPlaybackEvent.PLAYBACK_PLAYING=1; globalThis.MediaPlaybackEvent.PLAYBACK_PAUSED=2; globalThis.MediaPlaybackEvent.PLAYBACK_UNKNOWN=-1;"
+            @"        globalThis.MediaThumbnailEvent=function(){}; globalThis.MediaPropertiesEvent=function(){}; globalThis.CursorEvent=function(){}; globalThis.AnimationEvent=function(){};"
+            @"        /* Minimal 'video texture' stub for layers driven by WE's 'Video texture controls'"
+            @"           script. Without it getVideoTexture() returns undefined and the script throws in"
+            @"           init() AFTER its leading 'thisLayer.visible=false', leaving the layer stuck hidden."
+            @"           This stub reports a video steadily playing at mid-duration so update() runs to the"
+            @"           end and keeps the layer visible (matching the JS-off authored state). Real video"
+            @"           playback lives in the engine's video subsystem, not here. */"
+            @"        globalThis.__makeVideoTexture=function(objId){ return { duration:10, rate:1, volume:1, width:0, height:0, fps:30, frameCount:0,"
+            @"          play:function(){return this;}, pause:function(){return this;}, stop:function(){return this;},"
+            @"          setCurrentTime:function(t){return this;}, getCurrentTime:function(){return this.duration*0.5;},"
+            @"          setRate:function(r){this.rate=r;return this;}, setVolume:function(v){this.volume=v;return this;},"
+            @"          getCurrentFrame:function(){return 0;}, getFrameCount:function(){return this.frameCount;},"
+            @"          isPlaying:function(){return true;}, isPaused:function(){return false;}, isStopped:function(){return false;} }; };"
+            @"        globalThis.__makeAnimationLayer=function(objId,arg){"
+            @"          var idx=__animLayerIndex(objId,arg);"
+            @"          var a=function(){};"
+            @"          return new Proxy(a,{get:function(t,k){"
+            @"            if(typeof k==='symbol')return undefined;"
+            @"            if(k==='toString')return function(){return 'AnimationLayer';};"
+            @"            if(k==='valueOf')return function(){return 0;};"
+            @"            if(k==='constructor')return Object;"
+            @"            if(k==='play')return function(){__animLayerSet(objId,idx,'command','play');return this;};"
+            @"            if(k==='pause')return function(){__animLayerSet(objId,idx,'command','pause');return this;};"
+            @"            if(k==='stop')return function(){__animLayerSet(objId,idx,'command','stop');return this;};"
+            @"            if(k==='setFrame')return function(f){__animLayerSet(objId,idx,'frame',f||0);return this;};"
+            @"            if(k==='getFrame')return function(){return __animLayerGet(objId,idx,'frame')||0;};"
+            @"            if(k==='getFrameCount')return function(){return __animLayerGet(objId,idx,'frameCount')||0;};"
+            @"            if(k==='isPlaying')return function(){return !!__animLayerGet(objId,idx,'playing');};"
+            @"            if(k==='setRate')return function(r){__animLayerSet(objId,idx,'rate',r||0);return this;};"
+            @"            if(k==='getRate')return function(){return __animLayerGet(objId,idx,'rate')||0;};"
+            @"            if(k==='transition')return function(){return this;};"
+            @"            if(k==='id'||k==='name'||k==='frame'||k==='frameCount'||k==='fps'||k==='duration'||k==='rate'||k==='blend'||k==='visible'||k==='playing'||k==='ended')return __animLayerGet(objId,idx,String(k));"
+            @"            __rechit('MISSING AnimationLayer.'+String(k));return 0;},"
+            @"            set:function(t,k,v){if(typeof k==='symbol')return true;if(k==='frame'||k==='rate'||k==='blend'||k==='visible'||k==='playing'||k==='ended')__animLayerSet(objId,idx,String(k),v);return true;}});};"
+            @"        globalThis.__hostMethodFallback=/^(get|set|register|is|has|on|add|remove|play|stop|toggle|enable|disable|reset|update|create|destroy|clear|find|count|show|hide|start|init|apply|bind|unbind)/;"
+            @"        globalThis.__makeHost=function(label,objId){ return new Proxy(function(){},{"
+            @"          get:function(t,k){ if(typeof k==='symbol')return undefined; if(k==='__objId')return objId; if(k==='toString')return function(){return label;}; if(k==='valueOf')return function(){return 0;}; if(k==='constructor')return Object; if(k==='destroy')return function(){return __destroyLayer(objId);}; if(k==='play')return function(){__hostSet(label,objId,'playing',true);return this;}; if(k==='pause')return function(){__hostSet(label,objId,'playing',false);return this;}; if(k==='stop')return function(){__hostSet(label,objId,'playing',false);return this;}; if(k==='isPlaying')return function(){return !!__hostGet(label,objId,'playing');}; if(k==='getAnimation')return function(name){return __makeAnimation(objId,__animKeyFromArg(name));}; if(k==='getVideoTexture')return function(){return __makeVideoTexture(objId);}; if(k==='getParent')return function(){return __makeHost(label,__hostParentId(objId));}; if(k==='getTransformMatrix')return function(){return __hostTransformMatrix(objId);}; if(k==='getTextureAnimation')return function(){return __makeTextureAnimation(objId);}; if(k==='getAnimationLayer')return function(name){return __makeAnimationLayer(objId,name);}; if(k==='getAnimationLayerCount')return function(){return __animLayerCount(objId);}; if(typeof k==='string'&&__hostMethodFallback.test(k)){__rechit('MISSING '+label+'.'+String(k));return function(){return 0;};} return __hostGet(label,objId,String(k)); },"
+            @"          set:function(t,k,v){ if(typeof k!=='symbol') __hostSet(label,objId,String(k),v); return true; }});};"
+            @"        ";
         // Inject the fake-clock base BEFORE the prelude runs (0 = disabled → Date left untouched).
         b.ctx[@"__fakeClockBaseMs"] = @((double)SceneRuntime::sceneFakeClockBaseMs().value_or(0));
         // Chained getAnimation event firing (SCENE_JS_ANIM_EVENTS): off by default → byte-identical;

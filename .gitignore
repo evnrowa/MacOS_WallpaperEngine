@@ -14,3 +14,6 @@ __pycache__/
 /tmp_samples/
 /tmp_scene_debug/
 /regression_golden/
+
+# Development documentation and audit evidence are not part of the public minimal tree.
+/docs/

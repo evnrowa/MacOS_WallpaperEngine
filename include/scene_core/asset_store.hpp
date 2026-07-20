@@ -43,6 +43,12 @@ class MemoryStore final : public AssetStore {
   public:
     void put (std::string path, std::vector<std::byte> bytes);
     void put_text (std::string path, std::string_view text);
+    // Atomically replace the complete in-memory namespace. Every path is
+    // normalized before the single locked swap, so readers observe either the
+    // previous complete overlay or the next complete overlay, never a prefix.
+    void replace (std::map<std::string, std::vector<std::byte>> files);
+    void clear () noexcept;
+    [[nodiscard]] std::size_t size () const noexcept;
 
     [[nodiscard]] ByteAsset load (std::string_view path) const override;
     [[nodiscard]] bool contains (std::string_view path) const noexcept override;

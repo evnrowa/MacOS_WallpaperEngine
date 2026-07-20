@@ -5,6 +5,9 @@
 // behavior is unchanged — only the declaration form changed from a local lambda to a named function.
 
 #include <string>
+#include <vector>
+
+#include "ScenePass.h"
 
 namespace SceneRuntime {
 
@@ -54,6 +57,32 @@ inline bool isShineViewportScissorShader(const std::string& shaderName) {
 inline bool isShineLocalRtTargetName(const std::string& name) {
     return name == "_rt_HalfCompoBuffer1" ||
            name == "_rt_HalfCompoBuffer2";
+}
+
+inline bool passUsesImageLayerCompositeDependency(const ScenePass& pass) {
+    auto isImageLayerCompositeRt = [](const std::string& name) {
+        static const std::string kPrefix = "_rt_imageLayerComposite_";
+        return name.rfind(kPrefix, 0) == 0;
+    };
+    if (pass.source.has_value() && isImageLayerCompositeRt(*pass.source)) return true;
+    if (pass.target.has_value() && isImageLayerCompositeRt(*pass.target)) return true;
+    for (const auto& tex : pass.textures) {
+        if (isImageLayerCompositeRt(tex.name)) return true;
+    }
+    for (const auto& [slot, name] : pass.binds) {
+        (void)slot;
+        if (isImageLayerCompositeRt(name)) return true;
+    }
+    return false;
+}
+
+inline bool passesUseImageLayerCompositeDependency(const std::vector<ScenePass>& passes) {
+    for (const auto& pass : passes) {
+        if (!scenePassEffectVisible(pass)) continue;
+        if (pass.type == PassType::Swap) continue;
+        if (passUsesImageLayerCompositeDependency(pass)) return true;
+    }
+    return false;
 }
 
 }  // namespace SceneRuntime

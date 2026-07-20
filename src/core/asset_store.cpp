@@ -110,6 +110,31 @@ void MemoryStore::put_text (std::string path, std::string_view text) {
     put (std::move (path), std::move (bytes));
 }
 
+void MemoryStore::replace (std::map<std::string, std::vector<std::byte>> files) {
+    std::map<std::string, std::shared_ptr<const std::vector<std::byte>>> replacement;
+    for (auto& [path, bytes] : files) {
+        const std::string normalized = normalize_asset_path (path);
+        auto storage = std::make_shared<const std::vector<std::byte>> (std::move (bytes));
+        if (!replacement.emplace (normalized, std::move (storage)).second) {
+            throw Error (ErrorCode::invalid_path,
+                         "duplicate normalized memory asset path: " + normalized,
+                         normalized);
+        }
+    }
+    std::lock_guard lock (mutex_);
+    files_.swap (replacement);
+}
+
+void MemoryStore::clear () noexcept {
+    std::lock_guard lock (mutex_);
+    files_.clear ();
+}
+
+std::size_t MemoryStore::size () const noexcept {
+    std::lock_guard lock (mutex_);
+    return files_.size ();
+}
+
 ByteAsset MemoryStore::load (std::string_view path) const {
     const std::string normalized = normalize_asset_path (path);
     std::lock_guard lock (mutex_);

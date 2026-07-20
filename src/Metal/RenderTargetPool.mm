@@ -31,6 +31,9 @@ static MTLPixelFormat metalPixelFormat(SceneRuntime::RenderTargetPixelFormat for
         case RenderTargetPixelFormat::R16Float: return MTLPixelFormatR16Float;
         case RenderTargetPixelFormat::RG16Float: return MTLPixelFormatRG16Float;
         case RenderTargetPixelFormat::R32Float: return MTLPixelFormatR32Float;
+        case RenderTargetPixelFormat::RGBA16Float: return MTLPixelFormatRGBA16Float;
+        case RenderTargetPixelFormat::RGBA32Float: return MTLPixelFormatRGBA32Float;
+        case RenderTargetPixelFormat::R11G11B10Float: return MTLPixelFormatRG11B10Float;
         case RenderTargetPixelFormat::BGRA8Unorm:
         default: return MTLPixelFormatBGRA8Unorm;
     }
@@ -169,6 +172,9 @@ std::pair<int, int> RenderTargetPool::computeExpectedSize(const std::string& res
     }
     float scale = 1.0f;
     if (auto spec = m_registry.getSpec(resolvedName)) {
+        if (spec->fixedWidth > 0 && spec->fixedHeight > 0) {
+            return {(int)spec->fixedWidth, (int)spec->fixedHeight};
+        }
         scale = spec->scale;
     } else if (resolvedName == "_rt_4FrameBuffer") {
         scale = 0.25f;
@@ -597,6 +603,12 @@ id<MTLTexture> RenderTargetPool::ensureTextureForResolvedName(const std::string&
 
     int w = std::max(1, (int)std::lround(baseW * scale));
     int h = std::max(1, (int)std::lround(baseH * scale));
+
+    if (auto registered = m_registry.getSpec(resolvedName);
+        registered && registered->fixedWidth > 0 && registered->fixedHeight > 0) {
+        w = (int)registered->fixedWidth;
+        h = (int)registered->fixedHeight;
+    }
 
     if (auto fs = m_fixedSizes.find(resolvedName); fs != m_fixedSizes.end()) {
         w = std::max(1, fs->second.first);

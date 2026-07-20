@@ -78,6 +78,9 @@ struct EvaluatedRenderStrategy {
     /// True when materialEnc + effect passes can be skipped entirely
     /// (deferred effect reads baseTexture directly in scene composite).
     bool skipMaterialAndEffects = false;
+    /// True when an opt-in, load-time-certified neutral opacity pass was
+    /// removed from this object's effect schedule.
+    bool neutralOpacityBypassed = false;
 };
 
 struct EvaluatedLayerNode {

@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -373,6 +376,74 @@ inline void scheduleObjectRtDump(id<MTLCommandBuffer> cmd,
                              pixelFormat,
                              pathStr,
                              label);
+    }];
+}
+
+// Diagnostic-only exact payload dump for small RGBA32F render targets.  This
+// intentionally writes decimal float values rather than a display image so
+// offline optimizer gates can compare every table entry without quantization.
+inline void scheduleRgba32FloatJsonDump(id<MTLCommandBuffer> cmd,
+                                        id<MTLTexture> tex,
+                                        std::string path,
+                                        std::string label) {
+    if (!cmd || !tex || tex.sampleCount != 1 ||
+        tex.pixelFormat != MTLPixelFormatRGBA32Float ||
+        tex.width == 0 || tex.height == 0 || path.empty()) {
+        return;
+    }
+    label = sanitizedMotionDumpLabel(std::move(label));
+    const NSUInteger width = tex.width;
+    const NSUInteger height = tex.height;
+    const NSUInteger payloadBytesPerRow = width * sizeof(float) * 4;
+    const NSUInteger bytesPerRow = (payloadBytesPerRow + 255u) & ~255u;
+    id<MTLBuffer> staging =
+        [tex.device newBufferWithLength:bytesPerRow * height
+                                options:MTLResourceStorageModeShared];
+    if (!staging) return;
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    if (!blit) return;
+    blit.label = @"namedRTFloatJsonDump";
+    [blit copyFromTexture:tex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(width, height, 1)
+                 toBuffer:staging
+        destinationOffset:0
+   destinationBytesPerRow:bytesPerRow
+ destinationBytesPerImage:bytesPerRow * height];
+    [blit endEncoding];
+
+    __block id<MTLBuffer> stagingBlock = staging;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+        const auto* bytes = static_cast<const uint8_t*>(stagingBlock.contents);
+        if (!bytes) return;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            sLog.error("[NamedRTDump] failed path=", path);
+            return;
+        }
+        out << "{\n  \"schema\": \"scene_macos.rgba32f-table.v1\",\n"
+            << "  \"label\": \"" << label << "\",\n"
+            << "  \"width\": " << width << ",\n"
+            << "  \"height\": " << height << ",\n"
+            << "  \"values\": [\n" << std::setprecision(9);
+        bool first = true;
+        for (NSUInteger y = 0; y < height; ++y) {
+            const float* row = reinterpret_cast<const float*>(bytes + y * bytesPerRow);
+            for (NSUInteger x = 0; x < width; ++x) {
+                if (!first) out << ",\n";
+                first = false;
+                const float* value = row + x * 4;
+                out << "    [" << value[0] << ", " << value[1] << ", "
+                    << value[2] << ", " << value[3] << "]";
+            }
+        }
+        out << "\n  ]\n}\n";
+        out.close();
+        sLog.out("[NamedRTDump] wrote ", path,
+                 " label=", label,
+                 " size=", (int)width, "x", (int)height);
     }];
 }
 

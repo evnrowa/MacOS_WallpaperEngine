@@ -1577,6 +1577,7 @@ class EvaluationState {
         strat.effectDrawPassCount = data.effectDrawPassCount;
         strat.directToSceneEligible = data.directToSceneEligible;
         strat.skipMaterialAndEffects = data.skipMaterialAndEffects;
+        strat.neutralOpacityBypassed = data.neutralOpacityBypassed;
         return strat;
     }
 
@@ -1972,6 +1973,7 @@ json evaluatedNodeJson(const EvaluatedLayerNode& node) {
             {"effectDrawPassCount", node.strategy.effectDrawPassCount},
             {"directToSceneEligible", node.strategy.directToSceneEligible},
             {"skipMaterialAndEffects", node.strategy.skipMaterialAndEffects},
+            {"neutralOpacityBypassed", node.strategy.neutralOpacityBypassed},
         };
     }
 

@@ -10,6 +10,7 @@
 #include "ShaderStringUtils.h"
 #include "ShaderSamplerDefaults.h"
 #include "ShaderSourceRewrites.h"
+#include "EffectDomainTransform.h"
 #include "ShaderLightingRewrites.h"
 #include "MslPostProcess.h"
 #include "MetalEnvFlag.h"
@@ -20,6 +21,7 @@
 #include <charconv>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
@@ -1128,6 +1130,12 @@ std::string WEEffectPipelineCache::preprocessGLSL(const std::string& shaderBase,
         out = std::string("#ifndef BLENDMODE\n#define BLENDMODE 0\n#endif\n") + out;
     }
 
+    // PUEC keeps authored logical UVs in the vertex/varying path and applies
+    // storage mapping only at statically proven texture samples.  Run this
+    // after includes and compatibility rewrites so every reachable sample is
+    // visible, but before shaderHeader() prepends #version.
+    (void)rewriteEffectDomainTextureSamples(out, isVertex, combos);
+
     // Final header injection.
     return shaderHeader(isVertex, combos) + out;
 }
@@ -1776,7 +1784,14 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
         const std::string expandedVsRaw = expandIncludes(vsRaw, assets);
         const std::string expandedFsRaw = expandIncludes(fsRaw, assets);
         out.fragmentMayDiscard = glslSourceContainsIdentifierToken(expandedFsRaw, "discard");
-        out.temporalUnsafeWithoutMotion = glslSourceContainsAnyIdentifierToken(
+        // Scan executable uses rather than declarations.  Scene-level shader
+        // metadata already follows this contract; using the broader raw-source
+        // scan here caused declaration-only uniforms (notably effects/444's
+        // unused g_Time) to reseed Temporal history every frame.  That in turn
+        // prevented the chained FI schedule from ever obtaining two real
+        // colors even though both MetalFX encoders and all resources existed.
+        out.temporalUnsafeWithoutMotion =
+            glslExecutableSourceContainsAnyIdentifierToken(
             expandedVsRaw + "\n" + expandedFsRaw,
             {"g_Time",
              "g_Frametime",
@@ -1804,11 +1819,34 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
     for (const auto& [name, value] : comboDefaults) {
         combosWithDefaults.emplace(name, value);
     }
+    // Process-scoped, explicit opt-in for offline effect experiments.  The
+    // override is accepted only when the shader itself declares the combo in
+    // [COMBO] metadata, so arbitrary macros cannot be injected and unmodified
+    // shaders retain their authored/default variant.  Example:
+    //   SCENE_EFFECT_EXPERIMENT_COMBO=WE_FRAME_UNIFORM_LIFT_GPU=1
+    if (const char* raw = std::getenv("SCENE_EFFECT_EXPERIMENT_COMBO"); raw && raw[0]) {
+        const std::string value(raw);
+        const size_t equals = value.find('=');
+        if (equals != std::string::npos && equals > 0 && equals + 1 < value.size()) {
+            const std::string name = value.substr(0, equals);
+            char* end = nullptr;
+            const long parsed = std::strtol(value.c_str() + equals + 1, &end, 10);
+            // An explicit caller value is authoritative. Product-derived
+            // passes own this combo, including a runtime quality fallback to
+            // zero; the process override remains only a legacy fixture input
+            // when the caller did not provide the combo.
+            if (end && *end == '\0' && comboDefaults.contains(name) &&
+                !combos.contains(name)) {
+                combosWithDefaults[name] = (int)parsed;
+            }
+        }
+    }
     const auto combosEffective = sanitizeCombosForAudio(shaderBase, combosWithDefaults, vsRaw, fsRaw);
 
     // Preprocess GLSL.
     std::string vs = preprocessGLSL(shaderBase, vsRaw, true, combosEffective, assets, m_godraysSamplePairingEnabled);
     std::string fs = preprocessGLSL(shaderBase, fsRaw, false, combosEffective, assets, m_godraysSamplePairingEnabled);
+    out.effectDomainRemappedTextureMask = effectDomainRemapMaskFromSource(fs);
 
     const bool shaderMotionInjectionRequested =
         hasMotionOutput &&
@@ -2439,6 +2477,30 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
             return out;
         }
         out.vertexBufferIndex = (uint32_t)chosen;
+        used[(size_t)chosen] = true;
+
+        const bool needsParticleMotionStream =
+            shaderBase == "genericparticle" &&
+            std::any_of(out.vertexInputs.begin(), out.vertexInputs.end(),
+                        [](const WEVertexInput& input) {
+                            return input.name == "a_TemporalMotionPixels";
+                        });
+        if (needsParticleMotionStream) {
+            int motionChosen = -1;
+            for (int idx = 30; idx >= 0; --idx) {
+                if (!used[(size_t)idx]) {
+                    motionChosen = idx;
+                    break;
+                }
+            }
+            if (motionChosen < 0) {
+                out.ok = false;
+                out.error = "No free particle motion vertex buffer index available";
+                return out;
+            }
+            out.particleMotionVertexBufferIndex =
+                static_cast<uint32_t>(motionChosen);
+        }
     }
 
     MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
@@ -2523,6 +2585,7 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
             if (name == "a_Color") return 2u;
             if (name == "a_TexCoordVec4C1") return 3u;
             if (name == "a_TexCoordC2") return 4u;
+            if (name == "a_TemporalMotionPixels") return 5u;
             return std::nullopt;
         };
 
@@ -2537,10 +2600,17 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
             "a_Color",
             "a_TexCoordVec4C1",
             "a_TexCoordC2",
+            "a_TemporalMotionPixels",
         };
         for (const auto& name : names) {
             const auto off = offsetForName(name);
-            if (!off.has_value()) continue;
+            const bool separateMotionAttribute =
+                name == "a_TemporalMotionPixels";
+            if (!off.has_value() && !separateMotionAttribute) continue;
+            if (separateMotionAttribute &&
+                out.particleMotionVertexBufferIndex == UINT32_MAX) {
+                continue;
+            }
             uint32_t loc = 0;
             if (auto it = reflected.find(name); it != reflected.end()) {
                 loc = it->second;
@@ -2556,13 +2626,27 @@ WEPipeline WEEffectPipelineCache::compilePipeline(const std::string& shaderBase,
             else fmt = MTLVertexFormatFloat4;
 
             vd.attributes[loc].format = fmt;
-            vd.attributes[loc].offset = sizeof(float) * (*off);
-            vd.attributes[loc].bufferIndex = out.vertexBufferIndex;
+            if (name == "a_TemporalMotionPixels") {
+                vd.attributes[loc].format = MTLVertexFormatFloat2;
+                vd.attributes[loc].offset = 0;
+                vd.attributes[loc].bufferIndex =
+                    out.particleMotionVertexBufferIndex;
+            } else {
+                vd.attributes[loc].offset = sizeof(float) * (*off);
+                vd.attributes[loc].bufferIndex = out.vertexBufferIndex;
+            }
         }
 
         vd.layouts[out.vertexBufferIndex].stride = sizeof(float) * strideFloats;
         vd.layouts[out.vertexBufferIndex].stepFunction = MTLVertexStepFunctionPerVertex;
         vd.layouts[out.vertexBufferIndex].stepRate = 1;
+        if (out.particleMotionVertexBufferIndex != UINT32_MAX) {
+            vd.layouts[out.particleMotionVertexBufferIndex].stride =
+                sizeof(float) * 2;
+            vd.layouts[out.particleMotionVertexBufferIndex].stepFunction =
+                MTLVertexStepFunctionPerVertex;
+            vd.layouts[out.particleMotionVertexBufferIndex].stepRate = 1;
+        }
     } else {
         // Default vertex layout: float3 position + float2 texcoord in one buffer.
         // When SKINNING is enabled, also includes uvec4 blend indices + vec4 blend weights.
@@ -2752,14 +2836,55 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
     }
     const ShaderSourceEntry& src = srcIt->second;
 
+    // The experiment combo must participate in every cache layer.  Applying
+    // it only inside compilePipeline would let the normal hot/disk key return a
+    // baseline PSO before compilation sees the override.
+    struct ExperimentComboOverride {
+        std::string name;
+        int value = 0;
+        bool valid = false;
+    };
+    static const ExperimentComboOverride experimentCombo = [] {
+        ExperimentComboOverride result;
+        const char* raw = std::getenv("SCENE_EFFECT_EXPERIMENT_COMBO");
+        if (!raw || !raw[0]) return result;
+        const std::string text(raw);
+        const size_t equals = text.find('=');
+        if (equals == std::string::npos || equals == 0 || equals + 1 >= text.size()) {
+            return result;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(text.c_str() + equals + 1, &end, 10);
+        if (!end || *end != '\0') return result;
+        result.name = text.substr(0, equals);
+        result.value = (int)parsed;
+        result.valid = true;
+        return result;
+    }();
+    std::optional<std::map<std::string, int>> experimentCombos;
+    const std::map<std::string, int>* effectiveCombos = &combos;
+    const void* effectiveStableCombosKey = stableCombosKey;
+    if (experimentCombo.valid && !combos.contains(experimentCombo.name)) {
+        const auto declared = parseComboDefaults(src.vsRaw + "\n" + src.fsRaw);
+        if (declared.contains(experimentCombo.name)) {
+            experimentCombos = combos;
+            (*experimentCombos)[experimentCombo.name] = experimentCombo.value;
+            effectiveCombos = &*experimentCombos;
+            // The caller's pointer identifies its authored map, not the
+            // process-level override variant.
+            effectiveStableCombosKey = nullptr;
+        }
+    }
+    const auto& cacheCombos = *effectiveCombos;
+
     const uint8_t effectiveWriteMask = (uint8_t)writeMask.value_or(0xF);
     const uint32_t effectivePixelFormat = (uint32_t)colorPixelFormat;
     const uint32_t effectiveDepthPixelFormat = (uint32_t)depthPixelFormat;
     const ShaderMathVariant mathVariant = requestedShaderMathVariant(shaderBase);
-    if (stableCombosKey) {
+    if (effectiveStableCombosKey) {
         for (const auto& hot : m_hotPipelineLookups) {
             if (hot.pipeline &&
-                hot.stableCombosKey == stableCombosKey &&
+                hot.stableCombosKey == effectiveStableCombosKey &&
                 hot.sourceHash == src.sourceHash &&
                 hot.colorPixelFormat == effectivePixelFormat &&
                 hot.blendMode == blendMode &&
@@ -2775,7 +2900,7 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
             }
         }
     }
-    const uint64_t combosHash = hashComboMap(combos);
+    const uint64_t combosHash = hashComboMap(cacheCombos);
     for (const auto& hot : m_hotPipelineLookups) {
         if (hot.pipeline &&
             hot.sourceHash == src.sourceHash &&
@@ -2790,7 +2915,7 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
             hot.mathVariant == mathVariant &&
             hot.combosHash == combosHash &&
             hot.shaderBase == shaderBase &&
-            hot.combos == combos) {
+            hot.combos == cacheCombos) {
             return hot.pipeline;
         }
     }
@@ -2799,7 +2924,7 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
         if (!pipeline) return;
         HotPipelineLookup hot;
         hot.shaderBase = shaderBase;
-        hot.combos = combos;
+        hot.combos = cacheCombos;
         hot.combosHash = combosHash;
         hot.sourceHash = src.sourceHash;
         hot.colorPixelFormat = effectivePixelFormat;
@@ -2811,7 +2936,7 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
         hot.hasMotionCoverageOutput = hasMotionCoverageOutput;
         hot.depthPixelFormat = effectiveDepthPixelFormat;
         hot.mathVariant = mathVariant;
-        hot.stableCombosKey = stableCombosKey;
+        hot.stableCombosKey = effectiveStableCombosKey;
         hot.pipeline = pipeline;
         static constexpr size_t kMaxHotLookups = 96;
         if (m_hotPipelineLookups.size() < kMaxHotLookups) {
@@ -2822,7 +2947,7 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
         }
     };
 
-    Key key{shaderBase, makeDefinesKey(combos), src.sourceHash, effectivePixelFormat,
+    Key key{shaderBase, makeDefinesKey(cacheCombos), src.sourceHash, effectivePixelFormat,
             blendMode, effectiveWriteMask, framebufferFetchTexSlot, sampleCount,
             hasMotionOutput, hasMotionCoverageOutput, effectiveDepthPixelFormat,
             mathVariant};
@@ -2834,7 +2959,7 @@ const WEPipeline* WEEffectPipelineCache::get(const std::string& shaderBase,
 
     WEPipeline p;
     try {
-        p = compilePipeline(shaderBase, combos, src.vsRaw, src.fsRaw, assets,
+        p = compilePipeline(shaderBase, cacheCombos, src.vsRaw, src.fsRaw, assets,
                             colorPixelFormat, blendMode, (MTLColorWriteMask)key.writeMask,
                             framebufferFetchTexSlot, sampleCount, hasMotionOutput,
                             hasMotionCoverageOutput, depthPixelFormat, mathVariant);

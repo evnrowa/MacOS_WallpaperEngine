@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <string>
@@ -42,6 +43,11 @@ enum class PassType {
 
 // ScenePass：数据层对齐 MaterialParser / EffectParser / ObjectParser 的“pass 事实语义”
 struct ScenePass {
+    enum class CertifiedIdentityClass {
+        None = 0,
+        NeutralOpacity = 1,
+    };
+
     // 来源：MaterialParser::parsePass("shader") -> MaterialPass.shader
     //       对于 command pass：不强制存在（此时 type != Material）
     std::string shaderName;
@@ -81,6 +87,22 @@ struct ScenePass {
     //       渲染侧：CImage.cpp 处理 target，并对无 material 的 copy 创建虚拟 pass
     std::optional<std::string> source;
     std::optional<std::string> target;
+
+    // Absolute index in the owning SceneObject::effectPasses vector.  When
+    // present, this pass receives a value-only snapshot of that source pass's
+    // material/override constants once per frame, after scripts/properties have
+    // been evaluated and before any draw is encoded.  No script or animation is
+    // duplicated.  This is used by explicit offline-generated helper passes;
+    // normal authored passes leave it unset.
+    std::optional<size_t> constantSourceEffectPass;
+    // An explicit-target helper pass that must not advance the image chain's
+    // logical draw cursor or participate in first/last blend relocation.
+    // Default false; exported WE passes retain their historical behavior.
+    bool auxiliary = false;
+    // Set only by SceneLoader after the complete fragment and vertex entry
+    // bodies match a conservative built-in semantic template. The renderer
+    // never infers identity from a filename alone.
+    CertifiedIdentityClass certifiedIdentityClass = CertifiedIdentityClass::None;
 
     // 来源：EffectParser::parseEffectPasses: command -> Command_Copy / Command_Swap
     //       MaterialParser::parsePasses 对应 type == Material

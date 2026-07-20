@@ -15,7 +15,8 @@ namespace Metal {
 enum class GpuTimingFrameClass : std::uint8_t {
     Real = 0,
     RealFI,
-    Interp,
+    Replay,
+    StaticReplay,
     Spatial,
     Temporal,
     Count,

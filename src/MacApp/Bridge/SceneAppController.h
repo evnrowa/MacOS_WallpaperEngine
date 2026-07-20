@@ -94,7 +94,7 @@ FOUNDATION_EXPORT NSNotificationName const SceneAppControllerPreviewDidCloseNoti
 
 @property(nonatomic, copy, nullable) NSURL* assetsDirectoryURL;
 
-- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale metalfxPolicy:(NSInteger)metalfxPolicy outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts textSupersampling:(BOOL)textSupersampling;
+- (void)updateRenderOptionsWithMaxFps:(double)maxFps adaptiveFrameRate:(BOOL)adaptiveFrameRate metalfxScale:(float)scale metalfxPolicy:(NSInteger)metalfxPolicy outputScalingMode:(NSInteger)outputScalingMode aggressiveOptimization:(BOOL)aggressiveOptimization dynamicDistortionQuality:(NSInteger)dynamicDistortionQuality maskBoundaryReconstructionQuality:(NSInteger)maskBoundaryReconstructionQuality antiAliasingSampleCount:(NSInteger)antiAliasingSampleCount frameInterpolation:(BOOL)frameInterpolation shaderMotionInjection:(BOOL)shaderMotionInjection dynamicResolution:(BOOL)dynamicResolution loadActionDontCare:(BOOL)loadActionDontCare godraysSamplePairing:(BOOL)godraysSamplePairing deferredFinalRoi:(BOOL)deferredFinalRoi lazyImagePingRts:(BOOL)lazyImagePingRts puppetEffectCompaction:(BOOL)puppetEffectCompaction puppetSparseTemporalEffects:(BOOL)puppetSparseTemporalEffects textSupersampling:(BOOL)textSupersampling;
 - (double)currentMaxFps;
 - (BOOL)isAdaptiveFrameRateEnabled;
 - (float)currentMetalfxScale;
@@ -111,6 +111,8 @@ FOUNDATION_EXPORT NSNotificationName const SceneAppControllerPreviewDidCloseNoti
 - (BOOL)isGodraysSamplePairingEnabled;
 - (BOOL)isDeferredFinalRoiEnabled;
 - (BOOL)isLazyImagePingRtsEnabled;
+- (BOOL)isPuppetEffectCompactionEnabled;
+- (BOOL)isPuppetSparseTemporalEffectsEnabled;
 - (BOOL)isTextSupersamplingEnabled;
 
 // Web wallpapers use a separate WebKit presentation path. This controls the

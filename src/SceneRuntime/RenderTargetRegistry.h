@@ -21,6 +21,9 @@ enum class RenderTargetPixelFormat : uint8_t {
     R16Float,
     RG16Float,
     R32Float,
+    RGBA16Float,
+    RGBA32Float,
+    R11G11B10Float,
 };
 
 enum class RenderTargetStorageMode : uint8_t {
@@ -66,6 +69,10 @@ class RenderTargetRegistry {
         uint8_t sampleCount = 1;
         RenderTargetLifetimeClass lifetimeClass = RenderTargetLifetimeClass::Scene;
         RenderTargetClearSemantics clearSemantics = RenderTargetClearSemantics::Preserve;
+        // Zero keeps the historical drawable-relative scale behavior.  Both
+        // dimensions must be non-zero to request an absolute-size target.
+        uint32_t fixedWidth = 0;
+        uint32_t fixedHeight = 0;
     };
 
     // 来源：FBOProvider::create(name, ...) 注册一个可被 find 的名字

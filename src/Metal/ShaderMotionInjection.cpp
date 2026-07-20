@@ -5,6 +5,7 @@
 #include "ShaderMotionInjection.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
@@ -17,6 +18,9 @@ namespace Metal {
 
 static bool shaderMotionInjectionSupported(const std::string& shaderBase,
                                            const std::map<std::string, int>& combos) {
+    if (isParticleReactiveZeroMotionShaderBase(shaderBase)) {
+        return true;
+    }
     if (comboValueOr(combos, "SKINNING", 0) != 0 &&
         (shaderBase == "genericimage2" ||
          shaderBase == "genericimage3" ||
@@ -102,7 +106,8 @@ static bool shaderMotionInjectionSupported(const std::string& shaderBase,
 }
 
 bool shaderMotionOutputPrefersReactiveMask(const std::string& shaderBase) {
-    return isEffectShaderBase(shaderBase, "effects/pulse") ||
+    return isParticleReactiveZeroMotionShaderBase(shaderBase) ||
+           isEffectShaderBase(shaderBase, "effects/pulse") ||
            isProceduralNoiseShaderBase(shaderBase) ||
            isShineCombineShaderBase(shaderBase) ||
            isAudioResponsiveOscilloscopeShaderBase(shaderBase) ||
@@ -165,20 +170,60 @@ static std::optional<size_t> findMainClosingBrace(const std::string& src) {
     return std::nullopt;
 }
 
-static bool injectMotionVisibilityMask(std::string& fs, bool includeCoverageOutput) {
+static bool injectMotionVisibilityMask(std::string& fs,
+                                       bool includeCoverageOutput,
+                                       bool forceFullCoverage = false) {
     const auto closeBrace = findMainClosingBrace(fs);
     if (!closeBrace.has_value()) return false;
     const std::string visibilityMask = includeCoverageOutput
-        ? "\n\t{\n"
-          "\t\tfloat weMotionVisibility = clamp(out_FragColor.a, 0.0, 1.0);\n"
-          "\t\twe_MotionCoverage = weMotionVisibility;\n"
-          "\t}\n"
+        ? (forceFullCoverage
+              ? "\n\t{\n"
+                "\t\twe_MotionCoverage = 1.0;\n"
+                "\t}\n"
+              : "\n\t{\n"
+                "\t\tfloat weMotionVisibility = clamp(out_FragColor.a, 0.0, 1.0);\n"
+                "\t\twe_MotionCoverage = weMotionVisibility;\n"
+                "\t}\n")
         : "\n\t{\n"
           "\t\tfloat weMotionVisibility = clamp(out_FragColor.a, 0.0, 1.0);\n"
           "\t\twe_Motion *= weMotionVisibility;\n"
           "\t}\n";
     fs.insert(*closeBrace, visibilityMask);
     return true;
+}
+
+static bool particleSparseMotionRequested() {
+    const char* value = std::getenv("SCENE_FI_PARTICLE_MOTION");
+    return value && value[0] == '1' && value[1] == '\0';
+}
+
+// genericparticle already expands every sprite to six vertices on the CPU.
+// A second, tightly-packed float2 stream therefore carries one exact
+// previous-current pixel displacement per emitted vertex without growing the
+// normal particle vertex format. Unsupported/birth vertices contain zero and
+// remain covered by the existing reactive footprint for Temporal; the FI
+// admission ledger bounds how much of an interval may use that fallback.
+static bool injectParticleSparseMotion(std::string& vs, std::string& fs) {
+    const std::string positionDecl = "attribute vec3 a_Position;";
+    const std::string motionDecl =
+        "attribute vec3 a_Position;\n"
+        "attribute vec2 a_TemporalMotionPixels;\n"
+        "varying vec2 we_ParticleMotionPixels;";
+    if (!replaceFirst(vs, positionDecl, motionDecl)) return false;
+    if (!replaceFirst(vs,
+                      "void main() {",
+                      "void main() {\n\twe_ParticleMotionPixels = "
+                      "a_TemporalMotionPixels;")) {
+        return false;
+    }
+    if (!replaceFirst(fs,
+                      "void main() {",
+                      "varying vec2 we_ParticleMotionPixels;\n\nvoid main() {")) {
+        return false;
+    }
+    return replaceFirst(fs,
+                        "we_Motion = vec2(0.0);",
+                        "we_Motion = we_ParticleMotionPixels;");
 }
 
 static bool injectPuppetSkinningMotion(std::string& vs, std::string& fs) {
@@ -639,13 +684,7 @@ bool injectShaderMotionOutput(std::string& vs,
     if (previousMotionTextureBinding) *previousMotionTextureBinding = -1;
     if (!shaderMotionInjectionSupported(shaderBase, combos)) return false;
     const bool zeroReactiveMotion =
-        shaderMotionOutputPrefersReactiveMask(shaderBase) &&
-        (isEffectShaderBase(shaderBase, "effects/pulse") ||
-         isProceduralNoiseShaderBase(shaderBase) ||
-         isShineCombineShaderBase(shaderBase) ||
-         isAudioResponsiveOscilloscopeShaderBase(shaderBase) ||
-         isLightshaftsShaderBase(shaderBase) ||
-         isProceduralReactiveZeroMotionShaderBase(shaderBase));
+        shaderMotionOutputPrefersReactiveMask(shaderBase);
     const int previousMotionBinding =
         zeroReactiveMotion ? -1 : choosePreviousMotionTextureBinding(fs);
     if (!zeroReactiveMotion && previousMotionBinding < 0) return false;
@@ -654,7 +693,12 @@ bool injectShaderMotionOutput(std::string& vs,
                                        includeCoverageOutput,
                                        !zeroReactiveMotion)) return false;
     bool injected = false;
-    if (comboValueOr(combos, "SKINNING", 0) != 0 &&
+    if (isParticleReactiveZeroMotionShaderBase(shaderBase)) {
+        injected = shaderBase == "genericparticle" &&
+                           particleSparseMotionRequested()
+                       ? injectParticleSparseMotion(vs, fs)
+                       : true;
+    } else if (comboValueOr(combos, "SKINNING", 0) != 0 &&
         (shaderBase == "genericimage2" ||
          shaderBase == "genericimage3" ||
          shaderBase == "genericimage4")) {
@@ -692,7 +736,10 @@ bool injectShaderMotionOutput(std::string& vs,
         if (previousMotionTextureBinding) {
             *previousMotionTextureBinding = static_cast<int8_t>(previousMotionBinding);
         }
-        (void)injectMotionVisibilityMask(fs, includeCoverageOutput);
+        (void)injectMotionVisibilityMask(
+            fs,
+            includeCoverageOutput,
+            isParticleReactiveZeroMotionShaderBase(shaderBase));
     }
     return injected;
 }

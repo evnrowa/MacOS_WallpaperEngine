@@ -26,6 +26,10 @@
 
 namespace SceneRuntime {
 
+namespace EffectOptimization {
+struct EffectOptimizationPlan;
+}
+
 // JS scripting runtime (SCENE_JS_RUNTIME=1). Forward-declared; the full type lives in
 // Script/WEScriptRuntime.h and is only built by the renderer (the .mm that links JSC).
 class WEScriptRuntime;
@@ -57,6 +61,11 @@ struct CapturedScript {
 // 事实来源：本结构对应 parseScene -> parseObjects -> parseImage 的输出形态，
 // 并把渲染侧用到的 RT 命名体系（FBOProvider/CImage pingpong）提前登记。
 struct SceneRuntime {
+    // Narrow immutable import decision. The renderer never scans registries,
+    // lowers shaders or manages the derived cache; it only consumes the
+    // already-finalized pass vectors in this SceneRuntime.
+    std::shared_ptr<const EffectOptimization::EffectOptimizationPlan>
+        effectOptimizationPlan;
     // Scene-space coordinate system (Wallpaper Engine orthogonal projection size).
     // Many particle presets and object origins are authored in this unit (pixels in ortho space).
     // Defaults match a common 16:9 authoring size when not specified by the scene.
